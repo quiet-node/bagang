@@ -464,6 +464,28 @@ fn the_server_tells_the_agent_that_an_accounts_name_institution_and_last_digits_
 }
 
 #[test]
+fn both_tools_that_list_refused_transactions_say_that_the_totals_can_be_too_low_or_too_high() {
+    let (folders, server) = engine();
+    let reader = create_key(&folders, "reader", "read-only");
+    let mut client = Client2025::connect(&server, &reader);
+    let listed = client.request("tools/list", json!({})).message();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    for name in ["accounts_and_sync_status", "overview"] {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        let description = tool["description"].as_str().unwrap();
+        for words in [
+            "counts the refused bank transactions still open, per connection and reason, each count with a warning",
+            "A refused transaction, also a refund or a deposit, can be missing from the totals or counted with an earlier amount and date, so the totals can be too low or too high.",
+        ] {
+            assert!(
+                description.contains(words),
+                "{name}: {words}: {description}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_2026_07_28_client_writes_previews_and_reads_back_without_a_session() {
     let (folders, server) = engine();
     let full = create_key(&folders, "claude", "full");
@@ -882,6 +904,8 @@ fn a_read_only_key_reads_the_overview_and_a_sorter_is_refused() {
         "while it is not empty the totals can still be too low, so always pass that on with the totals.",
         "`not_updating`",
         "While it is not empty the totals can be too low, so always pass that on with the totals too.",
+        "`refused`",
+        "While `refused` is not empty, always pass that on with the totals as well.",
     ] {
         assert!(description.contains(words), "{words}: {description}");
     }
@@ -909,6 +933,15 @@ fn a_read_only_key_reads_the_overview_and_a_sorter_is_refused() {
     );
     assert_eq!(read["data"]["spending"], json!([]));
     assert_eq!(read["data"]["pending"], json!({"total": 0, "count": 0}));
+    assert_eq!(read["data"]["refused"], json!([]));
+    seed::refusal(&folders, &bank.to_string());
+    let (short, is_error) = client.call("overview", period.clone());
+    assert!(!is_error, "{short}");
+    assert_eq!(short["data"]["refused"][0]["connection"], bank, "{short}");
+    assert_eq!(short["data"]["refused"][0]["count"], 1, "{short}");
+    let (status, is_error) = client.call("accounts_and_sync_status", json!({}));
+    assert!(!is_error, "{status}");
+    assert_eq!(status["data"]["refused"], short["data"]["refused"]);
     let (refused, is_error) = tool_2026(&server, &sorter, "overview", period);
     assert!(is_error);
     assert_eq!(refused["error"]["code"], "not_allowed");

@@ -1,6 +1,6 @@
 name: Nightly macOS tests
 
-# The tests of ci.yml run on Linux only for a pull request. This run tests the default branch on macOS each night, and on demand. It blocks no pull request; a failed run shows as a red run of this workflow (ADR-0026 decision 22). A scheduled run always uses the default branch.
+# The tests of ci.yml run on Linux and on macOS for a pull request. This run tests the default branch on macOS each night as well, and on demand. It blocks no pull request; a failed run shows as a red run of this workflow (ADR-0026 decision 22). A scheduled run always uses the default branch.
 on:
   schedule:
     - cron: "41 4 * * *"

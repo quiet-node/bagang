@@ -15,7 +15,7 @@ Never include real financial data, bank credentials, keys, tokens, or other secr
 
 ## Supported versions
 
-No code is released yet, so no version is supported yet. Today the repository holds the design documents, an empty Rust package, and CI. A report about the design is welcome.
+Releases below 1.0.0 are pre-releases. A security fix goes into the default branch and reaches you with the next release ([ADR-0022](docs/decisions/0022-release-pipeline.md) decision 10), so only the newest release has every fix, and an older one gets none of its own. A report about the design is welcome too.
 
 ## Known limits
 

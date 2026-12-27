@@ -124,7 +124,7 @@ pub(crate) async fn import_csv(
     .await
 }
 
-/// Excludes an import in one owner batch: its links are kept and stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and writes no batch. The owner undo command undoes the batch (#35). An owner command.
+/// Excludes an import in one owner batch: its links are kept and stop being live, so a purchase it reported is then counted as often as the live source that reports the most of it, and not at all when none does (ADR-0024 decision 14, ADR-0006 decision 17). Excluding an excluded import changes nothing and writes no batch. The owner undo command undoes the batch (#35). An owner command.
 pub(crate) async fn exclude_import(
     database: &Database,
     caller: Caller,

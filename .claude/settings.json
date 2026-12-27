@@ -38,8 +38,11 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash",
+            "command": "env",
             "args": [
+              "-u",
+              "SHELLOPTS",
+              "bash",
               "${CLAUDE_PROJECT_DIR}/.claude/hooks/stop-checks.sh"
             ],
             "timeout": 1800
@@ -53,8 +56,11 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash",
+            "command": "env",
             "args": [
+              "-u",
+              "SHELLOPTS",
+              "bash",
               "${CLAUDE_PROJECT_DIR}/.claude/hooks/stop-checks.sh"
             ],
             "timeout": 1800

@@ -100,5 +100,5 @@ The rules that bind Rust code in this repository, each quoted from the record or
 
 - The tests that ADR-0026 decisions 1 to 12 require for every area the change touches exist and pass with `cargo test --locked <filter>` ([ADR-0026](../../../docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 25, item 3). Money areas follow the money-correctness skill as well.
 - Light gate while implementing ([CLAUDE.md](../../../CLAUDE.md), Commands): `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked <filter>` scoped to the new code.
-- Full gate while hardening: the `run:` commands of every job of `.github/workflows/ci.yml` except `required`, with the tool versions that `ci.yml` pins, exactly as written there.
+- Full gate while hardening: the `run:` commands of `.github/workflows/fail-before-pass.yml` and of every job of `.github/workflows/ci.yml` except `required`, with the tool versions that the two files pin, exactly as written there.
 - Every question in [checklist.md](checklist.md) is answered by reading the changed code. Its searches only point at code to read: an empty result proves nothing.

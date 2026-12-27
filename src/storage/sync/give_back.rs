@@ -51,7 +51,7 @@ pub(in crate::storage) struct Settled {
 }
 
 impl Settled {
-    /// Leaves the link of `reported` where it is, because the bank changed the purchase, and with it every link that shares a transaction with it: moving one of those back could bring back a purchase or an amount the bank no longer reports, or a second link of one feed.
+    /// Leaves the link of `reported` where it is, because the bank changed the purchase, because it reported a purchase anew on the transaction the link is on now, or because another link of its feed has the place it would move back to, and with it every link that shares a transaction with it: moving one of those back could part the older report of a purchase from the newer one, or bring back a purchase or an amount the bank no longer reports, or a second link of one feed.
     fn stays(&mut self, reported: &Reported) {
         let moves = self.links.remove(reported).unwrap_or_default();
         for transaction in moves.transactions {
@@ -72,6 +72,19 @@ impl Settled {
                 {
                     changed.extend(moves.transactions);
                 }
+            }
+        }
+    }
+
+    /// Leaves every link that is on `transaction` now where it is, because the bank reported a purchase there anew: such a link is an older report of that purchase, and a later correction or withdrawal has to reach both.
+    fn reported_anew(&mut self, transaction: TransactionId) {
+        for reported in self.on.get(&transaction).cloned().unwrap_or_default() {
+            if self
+                .links
+                .get(&reported)
+                .is_some_and(|moves| moves.transactions.last() == Some(&transaction))
+            {
+                self.stays(&reported);
             }
         }
     }
@@ -123,6 +136,9 @@ impl Journal<'_> {
                 let reported = (ConnectionId(row.get(8)?), row.get(9)?, row.get(10)?);
                 if by_bank {
                     settled.stays(&reported);
+                    if field.is_none() {
+                        settled.reported_anew(on);
+                    }
                 } else if undone || settled.links.contains_key(&reported) {
                     let link = LinkId(row.get(7)?);
                     settled.moved(reported, link, on, field.is_none());
@@ -149,7 +165,7 @@ impl Journal<'_> {
         Ok(settled)
     }
 
-    /// Moves the link of each purchase that `import` reports, or an equal one, back to the transaction it was on before the exclusions `settled` starts at (ADR-0006 decision 17). A link stays when the bank changed its purchase since, when only an exclusion that still stands moved it, when its feed reports that transaction again, or when another link of its feed was on that transaction too. Returns the transactions whose purchases have to be settled then.
+    /// Moves the link of each purchase that `import` reports, or an equal one, back to the transaction it was on before the exclusions `settled` starts at (ADR-0006 decision 17). A link stays when the bank changed its purchase since or reported it anew on the transaction the link is on, when only an exclusion that still stands moved it, when its feed reports that transaction again, or when another link of its feed was on that transaction too. Returns the transactions whose purchases have to be settled then.
     ///
     /// A link moves back as every link moves, by a new link, so the newest link of an identifier always joins the transaction that holds its purchase.
     pub(in crate::storage) fn move_links_back(

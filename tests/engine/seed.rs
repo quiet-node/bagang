@@ -56,6 +56,31 @@ pub fn synced(folders: &Folders, bank: &str) {
     assert_eq!(changed, 1);
 }
 
+/// Stores an open refusal of a purchase that the connection `bank` sent for an account the engine does not know.
+pub fn refusal(folders: &Folders, bank: &str) {
+    let bank: i64 = bank.parse().unwrap();
+    in_batch(folders, "provider_sync", |tx, batch, _| {
+        let refused = json!({
+            "connection": bank,
+            "source_identifier": format!("SENTINEL-{batch}"),
+            "provider_account": "SENTINEL-ACCOUNT",
+            "amount_text": "12.34",
+            "posted_date": "2026-03-02",
+            "reason": "unknown_account",
+        });
+        tx.execute(
+            "INSERT INTO refused_transactions (provider_connection_id, source_identifier, provider_account, amount_text, posted_date, reason, refused_batch_id) VALUES (?1, ?2, 'SENTINEL-ACCOUNT', '12.34', '2026-03-02', 'unknown_account', ?3)",
+            params![bank, format!("SENTINEL-{batch}"), batch],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO journal_entries (batch_id, refused_transaction_id, new_value) VALUES (?1, ?2, ?3)",
+            params![batch, tx.last_insert_rowid(), refused.to_string()],
+        )
+        .unwrap();
+    });
+}
+
 /// Stores a file import into `account` that added a transaction for each of `added` and reported again each transaction of `linked`, and returns its identifier as a command takes it.
 pub fn import(folders: &Folders, account: &str, added: &[Row], linked: &[i64]) -> String {
     let account: i64 = account.parse().unwrap();

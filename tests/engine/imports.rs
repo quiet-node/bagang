@@ -114,6 +114,7 @@ fn the_overview_drops_what_only_an_excluded_import_supplied_and_the_owner_s_undo
             "uncategorized": {"total": 0, "count": 0},
             "still_loading": [],
             "not_updating": [],
+            "refused": [],
         })
     );
 
@@ -133,6 +134,7 @@ fn the_overview_drops_what_only_an_excluded_import_supplied_and_the_owner_s_undo
             "uncategorized": {"total": 0, "count": 0},
             "still_loading": [],
             "not_updating": [],
+            "refused": [],
         })
     );
 

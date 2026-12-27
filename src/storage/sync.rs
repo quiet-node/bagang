@@ -1412,7 +1412,7 @@ impl Journal<'_> {
         )?)
     }
 
-    /// Settles each purchase that `import` reports, as [`Self::settle_copies`] does, one copy of each purchase in every round. A round looks for the purchases counted too often once for all of them, because that search reads every link, so the work grows with the number of different purchases in the import and not with its square. Equal purchases share the rounds: the work grows with the square of how often one purchase repeats.
+    /// Settles each purchase that `import` reports, as [`Self::settle_copies`] does, one copy of each purchase in every round. A round looks for the purchases counted too often once for all of them, because that search can pass over every transaction, so the work grows with the number of different purchases in the import and not with its square. Equal purchases share the rounds: the work grows with the cube of how often one purchase repeats, because each round compares every pair of its copies.
     pub(super) fn settle_import(&mut self, import: super::ImportId) -> Result<(), StorageError> {
         let reached = self.reached_by(import)?;
         self.settle_reached(reached)
@@ -1454,7 +1454,7 @@ impl Journal<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Settles `purchase` after a change of what its sources report: while more of its copies are counted than the live source that reports the most of them reports (ADR-0006 decision 6), the feeds' links to one copy move to others that those feeds do not report, so that copy is no longer counted. Two copies that no feed reports both are joined; when there are none, the links of the least reported copy are shared out. A file's link never moves, so a copy that a file reports stays, and its feeds' links move away from it only while a copy without a file is left to remove.
+    /// Settles `purchase` after a change of what its sources report: while more of its copies are counted than the live source that reports the most of them reports (ADR-0006 decision 6), the feeds' links to one copy move to others that those feeds do not report, so that copy is no longer counted. Two copies that no feed reports both are joined, into one that a feed reports before one that only files do, so that the reports of one purchase stay together and a later correction or withdrawal reaches each of them; when there are none, the links of the least reported copy are shared out. A file's link never moves, so a copy that a file reports stays, and its feeds' links move away from it only while a copy without a file is left to remove.
     ///
     /// The category of a copy no longer counted goes to the copy that took its links or, when that one holds another category, to an equal copy that holds none (ADR-0006 decision 11).
     fn settle_copies(&mut self, purchase: &Purchase) -> Result<(), StorageError> {
@@ -1502,6 +1502,7 @@ impl Journal<'_> {
                     from.files > 0,
                     from.live(),
                     Reverse(from.transaction),
+                    to.feeds.is_empty(),
                     Reverse(to.live()),
                     to.transaction,
                 )
@@ -1554,14 +1555,14 @@ impl Journal<'_> {
         )
     }
 
-    /// Gives `to`, when it has no category, `category`, which `from` held, with the batch or the rule that set it, journaled as carried from `from` so that undoing that batch or rule also reaches `to` (ADR-0023 decision 28).
+    /// Gives `to`, when it has no category, `category`, which `from` held, with the batch or the rule that set it, journaled as carried from `from` so that undoing that batch or rule also reaches `to` (ADR-0023 decision 28). A correction that says the syncs again carries nothing: it gives each category at its end.
     fn carry(
         &mut self,
         from: TransactionId,
         category: Category,
         to: TransactionId,
     ) -> Result<(), StorageError> {
-        let Some((category, set_by)) = category else {
+        let Some((category, set_by)) = category.filter(|_| self.removed_then.is_none()) else {
             return Ok(());
         };
         let held: Option<i64> = self.tx.query_row(

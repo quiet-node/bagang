@@ -1939,13 +1939,10 @@ async fn a_finished_sign_in_is_never_followed_by_advice_to_connect_again() {
     ] {
         assert_eq!(error.code(), "sign_in_not_waiting");
         let hint = error.hint();
-        assert!(hint.contains("this sign-in worked"), "{hint}");
-        assert!(
-            hint.contains("do not connect the bank again unless removed_at holds a time"),
-            "{hint}"
+        assert_eq!(
+            hint,
+            "this sign-in worked, so nothing is left to answer or cancel: bagang sync-status --owner shows its connection"
         );
-        assert!(hint.contains("bagang sync-status --owner"), "{hint}");
-        assert!(!hint.contains("bagang bank connect"), "{hint}");
     }
 }
 
