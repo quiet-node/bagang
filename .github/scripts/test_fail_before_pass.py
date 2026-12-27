@@ -22,7 +22,6 @@ import importlib.util
 import io
 import os
 import re
-import select
 import shlex
 import shutil
 import subprocess
@@ -77,24 +76,10 @@ def warning_of_removal(name, error):
     return output.getvalue()
 
 
-def leftover_ended(command, timeout=None):
-    """Return whether run ends a process that the shell line command leaves running."""
-    with tempfile.TemporaryDirectory() as tmp:
-        os.mkfifo(f"{tmp}/alive")
-        reader = os.open(f"{tmp}/alive", os.O_RDONLY | os.O_NONBLOCK)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            fbp.run(["sh", "-c", f"exec 3> alive; sleep 60 > /dev/null 2>&1 & {command}"], tmp, timeout=timeout)
-        # The reader sees the end of the pipe when no process has it open for writing any more.
-        ended = bool(select.select([reader], [], [], 5)[0])
-        os.close(reader)
-    return ended
-
 PANIC = "thread 'a' (1) panicked at src/tests.rs:3:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n"
 
 # Each case: name, actual, expected.
 UNIT_CASES = [
-    ("a process that a command leaves running ends with the command", leftover_ended("exit 0"), True),
-    ("a process that a command leaves running ends when the command runs out of time", leftover_ended("wait", timeout=1), True),
     ("a removal that fails in any way prints one harmless warning and raises nothing",
      warning_of_removal("/tmp/\udcff##[error]", Exception("no \udcff\n::error::x")),
      "::warning::The check could not remove /tmp/\\udcff#\\#[error] or its git worktree: no \\udcff\n| ::error::x\n"),
@@ -348,7 +333,7 @@ E2E_CASES = [
      {"PR_BRANCH": "fix/1-sub",
       "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, ":"), (OLD_BUILD, '/bin/rm -r src; /bin/ln -s "${0%/*}/../other/old/src" src; exit 0'))}},
      1, "tests::subtracts | fail/fail | pass/pass |"),
-    ("a link with the name of a file that the check writes does not lead the check to the file that it names",
+    ("a link with the name of a file that the check once wrote does not lead the check to the file that it names",
      STUB_THEN_FIX,
      {"PR_BRANCH": "fix/1-sub",
       "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, '/bin/ln -s "${0%/*}/../other/old/first-commit.patch" ..; exit 1'))}},

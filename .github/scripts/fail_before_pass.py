@@ -45,8 +45,7 @@ side name a folder that is gone. A warning says when the removal failed; it does
 code. The code that the script builds and runs can put something else in place of the temporary
 folder, such as a link. The script looks for that before each step that writes or deletes there: it
 stops with exit code 2, or, at the removal, leaves what is there and prints the warning. It does not
-notice a change between that look and the step. When a command that it runs is over, the script ends
-the processes that the command left running in its process group.
+notice a change between that look and the step.
 
 The script needs Python 3.12 or later.
 
@@ -54,12 +53,10 @@ Exit codes: 0 when the check passes or skips, 1 when it refuses the pull request
 2 when the check could not run.
 """
 
-import contextlib
 import json
 import os
 import re
 import shlex
-import signal
 import subprocess
 import sys
 import tempfile
@@ -202,22 +199,15 @@ def render_table(rows):
 def run(command, cwd, env=None, check=False, timeout=None):
     """Run a command and return the completed process, text decoded leniently.
 
-    A command that runs past timeout seconds is killed and raises subprocess.TimeoutExpired. What
-    the command leaves running in its process group is killed too, so that it changes no later step.
+    A command that runs past timeout seconds is killed and raises subprocess.TimeoutExpired.
     """
-    with subprocess.Popen(
-        command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-        env=env, process_group=0,
-    ) as process:
-        try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        finally:
-            # An error says that no process is left, or none that this script may kill.
-            with contextlib.suppress(OSError):
-                os.killpg(process.pid, signal.SIGKILL)
-    if check and process.returncode != 0:
-        raise CheckError(f"`{' '.join(command)}` failed: {stdout}{stderr}")
-    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    result = subprocess.run(
+        command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, timeout=timeout,
+    )
+    if check and result.returncode != 0:
+        raise CheckError(f"`{' '.join(command)}` failed: {result.stdout}{result.stderr}")
+    return result
 
 
 def quoted(word):
