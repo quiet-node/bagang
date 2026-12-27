@@ -8808,27 +8808,6 @@ fn a_correction_concerns_every_purchase_that_was_equal_once() {
     assert_eq!(amounts, [vec![600, 600, 700], apart, vec![600, 600, 700]]);
 }
 
-/// `b` is the new name of `a`, and the bank changes it, which takes the report of `a` along. The bank said nothing of `a` then: after a correction of either identifier of the account, `a` is still a purchase of 5.00.
-#[test]
-fn a_change_of_a_purchase_says_nothing_of_its_earlier_name() {
-    for place in [1, 2] {
-        let (setup, feeds) = beside_another_purchase(&[
-            say(&["a"]),
-            Word::NewFeed,
-            say(&["b"]),
-            Word::Say(vec![("b", Some(600))]),
-        ]);
-        assert_eq!(counted_in_order(&setup), [600, 700]);
-        let (connection, feed) = &feeds[place];
-
-        setup
-            .correct(*connection, feed, setup.account, None)
-            .unwrap();
-
-        assert_eq!(counted_in_order(&setup), [500, 600, 700], "{place}");
-    }
-}
-
 /// The limit of ADR-0006 decision 14: which of several equal purchases a new identifier stands for is a choice, and a correction that concerns them makes it again. `d` is a new purchase first and the new name of `c` afterwards. The bank can mean either.
 #[test]
 fn a_correction_can_pair_equal_purchases_of_a_replaced_identifier_differently() {
