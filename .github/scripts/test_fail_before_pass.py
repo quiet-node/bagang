@@ -129,6 +129,8 @@ UNIT_CASES = [
     ("a crash on old code", fbp.judge(["crashed", "crashed"], ["pass", "pass"], False), "the old side's verdict is crashed"),
     ("an unimplemented panic on old code", fbp.judge(["unimplemented", "unimplemented"], ["pass", "pass"], False), "the old side's verdict is unimplemented"),
     ("a failure at the head", fbp.judge(["fail", "fail"], ["pass", "fail"], False), "the test does not pass at the head (pass, fail)"),
+    ("a closed standard output does not change the exit code of a check that could not run",
+     subprocess.run(["/bin/sh", "-c", 'exec "$0" "$1" >&-', sys.executable, str(CHECK)], env={}).returncode, 2),
     ("a guard does not excuse a refused verdict", fbp.judge(["absent", "absent"], ["pass", "pass"], True), "the old side's verdict is absent"),
 ]
 
@@ -229,6 +231,11 @@ def cargo_that(*actions):
     )
 
 
+def once(lines):
+    """Return shell lines that run these lines and end the stub with exit code 1, but only the first time."""
+    return f'if [ ! -e "${{0%/*}}/once" ]; then echo > "${{0%/*}}/once"; {lines}; exit 1; fi'
+
+
 # The builds at the head, of the head's test on the old side, and of the old side.
 HEAD_BUILD, OLD_BUILD_OF_SUB, OLD_BUILD = '*"/repo "*', '*"/old "*"sub("*', '*"/old "*'
 # A first commit with a stub, then the fix with its test: the old side needs a second attempt.
@@ -314,8 +321,18 @@ E2E_CASES = [
      STUB_THEN_FIX,
      {"PR_BRANCH": "fix/1-sub",
       "STUBS": {"git": REAL_GIT, "cargo": cargo_that(
-          (OLD_BUILD_OF_SUB, '/bin/rm -r "$CARGO_TARGET_DIR"; /bin/ln -s "${0%/*}/../other/old" "$CARGO_TARGET_DIR"; exit 1'))}},
-     2, "a link is in place of "),
+          (OLD_BUILD_OF_SUB, once('/bin/rm -rf "$CARGO_TARGET_DIR"; /bin/ln -s "${0%/*}/../other/old" "$CARGO_TARGET_DIR"')))}},
+     0, "| fail/fail | pass/pass |"),
+    ("a link inside the folder of the old side's builds does not lead the next build to the folder of someone else",
+     STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub",
+      "STUBS": {"git": REAL_GIT, "cargo": cargo_that(
+          (OLD_BUILD_OF_SUB, once('/bin/mkdir -p "$CARGO_TARGET_DIR"; /bin/rm -rf "$CARGO_TARGET_DIR/debug"; /bin/ln -s "${0%/*}/../other/old" "$CARGO_TARGET_DIR/debug"')))}},
+     0, "| fail/fail | pass/pass |"),
+    ("a folder of the old side's builds that cannot be deleted does not stop the next attempt",
+     STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, once('/bin/mkdir -p "$CARGO_TARGET_DIR/debug"; /bin/chmod 555 "$CARGO_TARGET_DIR"')))}},
+     0, "| fail/fail | pass/pass |"),
     ("an error text that the output cannot encode does not change the exit code",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
      {"PR_BRANCH": "fix/1-add", "PYTHONIOENCODING": "ascii:strict",
@@ -347,7 +364,7 @@ E2E_CASES = [
     ("a temporary folder that is gone does not stop the next attempt",
      STUB_THEN_FIX,
      {"PR_BRANCH": "fix/1-sub",
-      "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, 'if [ ! -e "${0%/*}/once" ]; then echo > "${0%/*}/once"; /bin/rm -r "${PWD%/*}"; exit 1; fi'))}},
+      "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, once('/bin/rm -r "${PWD%/*}"')))}},
      0, "| fail/fail | pass/pass |"),
     ("a link in place of the old checkout before the first attempt does not lead the check to the folder of someone else",
      STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, ":"), (OLD_BUILD, f"{LINK_OLD}; exit 0"))}},

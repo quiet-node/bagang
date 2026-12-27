@@ -40,12 +40,13 @@ the old side and pass both times at the head. A test listed under
 `Guard tests:` in the description, with a reason, may pass on the old side.
 
 The old side lives in a temporary folder, as a git worktree that the script makes anew before each
-step that writes in it. Both are removed when the script ends, so the commands it prints for the old
-side name a folder that is gone. A warning says when the removal failed; it does not change the exit
-code. The code that the script builds and runs can put something else in place of the temporary
-folder, such as a link. The script looks for that before each step that writes or deletes there: it
-stops with exit code 2, or, at the removal, leaves what is there and prints the warning. It does not
-notice a change between that look and the step.
+step that writes in it. Each of its builds starts with an empty target directory. All of it is
+removed when the script ends, so the commands it prints for the old side name a folder that is gone.
+A warning says when the removal failed; it does not change the exit code. The code that the script
+builds and runs can put something else in place of the temporary folder, such as a link. The script
+looks for that before each step that writes or deletes there: it stops with exit code 2, or, at the
+removal, leaves what is there and prints the warning. It does not notice a change between that look
+and the step.
 
 The script needs Python 3.12 or later.
 
@@ -57,6 +58,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -333,15 +335,15 @@ class OwnFolder(tempfile.TemporaryDirectory):
 def fresh_worktree(repo, folder, commit):
     """Check out commit in a new detached worktree in the temporary folder and return its path.
 
-    The last checkout is moved aside until the folder is removed: a move follows no link that built
-    code put in it or in its place, and cannot fail on what that code left in it.
+    The last checkout and the last build are moved aside and deleted, so that nothing that built code
+    left there is in the way of the next build. The move and the deletion follow no link in them or in
+    their place. What cannot be deleted stays until the folder is removed.
     """
     directory = Path(folder.name) / "old"
     folder.require()
-    if os.path.lexists(directory):
-        directory.rename(f"{directory}-{time.time_ns()}")
-    if os.path.islink(directory.with_name("old-target")):
-        raise CheckError(f"a link is in place of {directory.with_name('old-target')}, the folder for the old side's builds")
+    for last in (directory, directory.with_name("old-target")):
+        if os.path.lexists(last):
+            shutil.rmtree(last.rename(f"{last}-{time.time_ns()}"), ignore_errors=True)
     # Forced twice, git replaces the first record whose path leads to this directory, also a locked one. That is its
     # record of the last checkout, unless built code put a link at the path of another worktree. Git can be set to
     # ignore upper and lower case there.
@@ -607,5 +609,7 @@ def main():
 
 if __name__ == "__main__":
     # A character that the output cannot encode is printed escaped and does not end the script with an error.
-    sys.stdout.reconfigure(errors="backslashreplace")
+    # Python has no output at all when it starts with a closed one.
+    if sys.stdout:
+        sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())
