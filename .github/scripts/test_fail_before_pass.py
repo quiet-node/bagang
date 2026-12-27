@@ -299,6 +299,13 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "WORKTREE_AWAY": "true"}, 0, "| fail/fail | pass/pass |"),
     ("another worktree whose folder is away stays registered when the old side needs a second attempt",
      STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub", "WORKTREE_AWAY": "true"}, 0, "| fail/fail | pass/pass |"),
+    ("a path of another worktree that a build leads to the old checkout stops the check before git drops its record",
+     STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub", "WORKTREE_AWAY": "true",
+      "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, '/bin/ln -s "$PWD" "${0%/*}/../away"; exit 1'))}},
+     2, "/away leads to "),
+    ("a Python older than 3.12 stops the check",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "OLD_PYTHON": "true"}, 2, "needs Python 3.12 or later"),
     ("a link in place of the temporary folder between two attempts does not lead the check to the folder of someone else",
      STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, f"{LINK_OTHER}; exit 1"))}},
      "2, temporary files left, git worktrees changed", "could not run"),
@@ -659,6 +666,13 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
             # Another worktree whose folder is not there, as on a disk that is not mounted.
             git(repo, "worktree", "add", "--detach", str(Path(tmp) / "away"))
             (Path(tmp) / "away").rename(Path(tmp) / "moved")
+        if "OLD_PYTHON" in environment:
+            # Before Python 3.12, TemporaryDirectory does not know `delete`. Python imports this file when it starts.
+            (Path(tmp) / "sitecustomize.py").write_text(
+                "import tempfile\n\ndef init(self, suffix=None, prefix=None, dir=None, ignore_cleanup_errors=False):\n    pass\n\n"
+                "tempfile.TemporaryDirectory.__init__ = init\n"
+            )
+            environment = {**environment, "PYTHONPATH": tmp}
         if "GH_LABELS" in environment:
             # A gh that prints the labels of each ticket, as `gh issue view <n> --json labels` does.
             bin_dir = Path(tmp) / "bin"

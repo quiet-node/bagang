@@ -311,7 +311,10 @@ class OwnFolder(tempfile.TemporaryDirectory):
     def __init__(self):
         # The name is the folder's real path, by which git lists the worktree in it. Python does not delete
         # the folder by itself when the script ends: something else can be at its path then.
-        super().__init__(prefix="fail-before-pass-", dir=os.path.realpath(tempfile.gettempdir()), delete=False)
+        try:
+            super().__init__(prefix="fail-before-pass-", dir=os.path.realpath(tempfile.gettempdir()), delete=False)
+        except TypeError as error:  # An older Python does not know `delete`, and has made no folder yet.
+            raise CheckError("it needs Python 3.12 or later") from error
         self.open()
 
     def open(self):
@@ -337,7 +340,12 @@ def fresh_worktree(repo, folder, commit):
     folder.require()
     if os.path.lexists(directory):
         directory.rename(f"{directory}-{time.time_ns()}")
-    # Forced twice, git replaces its record of the last checkout, also a locked one.
+    # Forced twice, git replaces the first record whose path leads to this directory, also a locked one. That is its
+    # record of the last checkout, unless built code put a link at the path of another worktree.
+    for field in git_fields(repo, "worktree", "list", "--porcelain", "-z"):
+        path = field.removeprefix("worktree ")
+        if path not in (field, str(directory)) and os.path.realpath(path) == str(directory):
+            raise CheckError(f"{path} leads to {directory}, so git could drop its record of the worktree there")
     git(repo, "worktree", "add", "--detach", "--force", "--force", str(directory), commit)
     return directory
 
