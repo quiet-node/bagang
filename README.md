@@ -363,7 +363,13 @@ This keeps your data folder and the practice folder `~/bagang-sandbox`, with the
 
 **Give the agent its key** as the variable `BAGANG_API_KEY` in that agent's own settings. Do not write the key itself in the file above, and do not put it in your shell profile, which every program you start from a terminal reads. An agent you start from the window of step 6 has that window's key. The first time you start Claude Code in that folder it asks whether to use the server in the file: say yes. `/mcp` then shows whether `bagang` is connected. Another agent has its own place for the address and the header: see its documentation.
 
-**Start Claude Code with nothing but Bagang** when it only has to sort. Run this in the folder with the file above, in a window that has the key:
+**Start Claude Code with nothing but Bagang** when it only has to sort. The `read-only` key of step 6 cannot sort, so make one that can:
+
+```bash
+bagang key create my-sorter --kind sorter
+```
+
+Put it into this window as in step 6, with `read -rs BAGANG_API_KEY` and then `export BAGANG_API_KEY`. Then run this in the folder with the file above:
 
 ```bash
 CLAUDE_CODE_DISABLE_ARTIFACT=1 claude -p "Sort my 10 oldest purchases that have no category in Bagang. Make no rules. Show me a table, and the batch number." \
@@ -374,9 +380,9 @@ CLAUDE_CODE_DISABLE_ARTIFACT=1 claude -p "Sort my 10 oldest purchases that have 
 - `--strict-mcp-config` loads only the server in the file. Without it, the services connected to your Claude account come along, and through them the agent could send your purchases somewhere else.
 - `CLAUDE_CODE_DISABLE_ARTIFACT=1` switches off Claude's own way to publish a page.
 
-Tried with Claude Code 2.1.358 on Linux on 2026-12-27: it had the ten Bagang tools and no other. Its options can change ([list](https://code.claude.com/docs/en/cli-reference)), so ask it for the names of its tools before the first sorting. The purchases it reads still go to the company that runs the model, and that is up to 50 at a time, even when it sorts only 10.
+Tried with Claude Code 2.1.358 on Linux on 2026-12-27: it had the ten Bagang tools and no other. Its options can change ([list](https://code.claude.com/docs/en/cli-reference)), so ask it for the names of its tools before the first sorting. A `sorter` key cannot undo: to take a sorting back, use a `full` key. The purchases the agent reads still go to the company that runs the model, and that is up to 50 at a time, even when it sorts only 10.
 
-**A new category needs your yes.** An agent can only ask for one, or for a change to one. `bagang request list` shows what waits, and `bagang request approve 1` or `bagang request decline 1` answers the request with the `id` 1.
+**A new category waits for a yes.** An agent with a `full` key can ask for one, or for a change to one. `bagang request list` shows the requests, and `bagang request approve 1` or `bagang request decline 1` answers the waiting one with the `id` 1. Where the agent's program can show a question, Bagang asks there instead, and an accept applies the change at once. **Bagang cannot tell whether you or the program gave that answer** ([ADR-0009](docs/decisions/0009-owner-approval-for-category-changes.md)), so look through the list from time to time: such a request has `client` after `"answered_by":`.
 
 **Or use the command-line tool.** The Agent Skill that teaches an agent the `bagang` command is the folder [`skills/bagang`](skills/bagang/SKILL.md). Copy it, or link it, into the skills folder of your agent. This way is for you and for agents you supervise.
 
