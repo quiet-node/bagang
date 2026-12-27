@@ -374,7 +374,7 @@ CLAUDE_CODE_DISABLE_ARTIFACT=1 claude -p "Sort my 10 oldest purchases that have 
 - `--strict-mcp-config` loads only the server in the file. Without it, the services connected to your Claude account come along, and through them the agent could send your purchases somewhere else.
 - `CLAUDE_CODE_DISABLE_ARTIFACT=1` switches off Claude's own way to publish a page.
 
-Tried with Claude Code 2.1.358 on Linux on 2026-12-27: it had the ten Bagang tools and no other. Its options can change ([list](https://code.claude.com/docs/en/cli-reference)), so ask it for the names of its tools before the first sorting. The purchases it reads still go to the company that runs the model.
+Tried with Claude Code 2.1.358 on Linux on 2026-12-27: it had the ten Bagang tools and no other. Its options can change ([list](https://code.claude.com/docs/en/cli-reference)), so ask it for the names of its tools before the first sorting. The purchases it reads still go to the company that runs the model, and that is up to 50 at a time, even when it sorts only 10.
 
 **A new category needs your yes.** An agent can only ask for one, or for a change to one. `bagang request list` shows what waits, and `bagang request approve 1` or `bagang request decline 1` answers the request with the `id` 1.
 
