@@ -221,7 +221,15 @@ impl Setup {
         let unchanged: i64 = self.raw().query_row(same, [], |row| row.get(0)).unwrap();
         assert_eq!(unchanged, 0, "an entry of an account that changes nothing");
         if let Ok((Some(batch), _)) = &corrected {
-            let same = "SELECT count(*) FROM journal_entries WHERE batch_id = ?1 AND field = 'category' AND json_remove(new_value, '$.carried_from') IS json(old_value)";
+            // The same category can become that of another purchase, when one batch or one rule set it on both.
+            let same = "SELECT count(*) FROM journal_entries AS entry WHERE batch_id = ?1 AND field = 'category'
+                 AND json_remove(new_value, '$.carried_from') IS json(old_value)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM journal_entries AS other
+                     WHERE other.field = 'category' AND other.transaction_id <> entry.transaction_id
+                         AND json_extract(other.new_value, '$.set_by') = json_extract(entry.new_value, '$.set_by')
+                         AND json_extract(other.new_value, '$.carried_from') IS NULL
+                 )";
             let own = "SELECT count(*) FROM journal_entries WHERE batch_id = ?1 AND json_extract(new_value, '$.carried_from') = transaction_id";
             for entries in [same, own] {
                 let count: i64 = self
@@ -3485,6 +3493,40 @@ fn a_category_that_moves_is_not_that_of_the_copy_that_took_its_place() {
         copies.newer(account, Some(wrong));
 
         assert_eq!(copies.names(wrong), ["Food"], "{sorted:?}");
+    }
+}
+
+/// The newer copy joins the older one, which then leaves with its Food, so the Food that stays is the newer one's own. A later category of the older copy does not count for it when that one comes back. It is the same whether one call for each set Food, or one call or one rule set both.
+#[test]
+fn a_category_that_stays_is_that_of_the_purchase_that_stays() {
+    for sorted in [Sorted::Apart, Sorted::AtOnce, Sorted::ByRule] {
+        let copies = Copies::sorted(sorted);
+        let (account, wrong) = (copies.setup.account, copies.wrong);
+        copies.newer(wrong, Some(account));
+        copies.older(account, Some(wrong));
+        copies.set(wrong, copies.rent);
+
+        copies.older(wrong, Some(account));
+
+        assert_eq!(copies.names(account), ["Food"], "{sorted:?}");
+    }
+}
+
+/// The row of a file showed the Food of the older copy, which leaves for the newer one. The Food there is the newer one's own, so the row keeps the one it showed. It is the same whether one call for each set Food, or one call or one rule set both.
+#[test]
+fn a_row_keeps_a_category_when_an_equal_one_of_another_purchase_shows_where_its_own_went() {
+    for sorted in [Sorted::Apart, Sorted::AtOnce, Sorted::ByRule] {
+        let copies = Copies::sorted(sorted);
+        let (account, wrong) = (copies.setup.account, copies.wrong);
+        copies.setup.import_into_any(account, &[500]);
+        let (third, other) = copies.third(None);
+        copies.set(other, copies.gifts);
+        let joined = copies.setup.correct(third, THIRD, other, Some(account));
+        joined.unwrap();
+
+        copies.older(account, Some(wrong));
+
+        assert_eq!(copies.names(account), ["Food"], "{sorted:?}");
     }
 }
 
