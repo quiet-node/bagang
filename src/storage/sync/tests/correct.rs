@@ -9052,3 +9052,263 @@ proptest! {
         }
     }
 }
+
+/// One step of a history in which the owner corrects accounts several times.
+#[derive(Clone, Debug)]
+enum Deed {
+    /// The bank says something, or its account changes hands.
+    Bank(Word),
+    /// The owner gives a counted purchase, chosen by its place, one of three categories.
+    Sort(usize, usize),
+    /// The owner corrects an identifier of the bank, chosen by its place, to one of the accounts, or to a new one.
+    Correct(usize, Option<usize>),
+}
+
+/// Random deeds, half of the time between the steps of a shape in which a purchase takes the place of a withdrawn one and moves away from it: any of these steps can be missing.
+fn deeds() -> impl Strategy<Value = Vec<Deed>> {
+    let said = prop_oneof![6 => Just(Some(500)), 3 => Just(Some(600)), 3 => Just(None)];
+    let said =
+        prop::collection::btree_map(prop::sample::select(vec!["a", "b", "c", "d"]), said, 1..3);
+    let deed = prop_oneof![
+        5 => said.prop_map(|said| Deed::Bank(Word::Say(said.into_iter().collect()))),
+        2 => Just(Deed::Bank(Word::NewFeed)),
+        1 => Just(Deed::Bank(Word::Reconnect)),
+        3 => (0..6_usize, 0..3_usize).prop_map(|(row, category)| Deed::Sort(row, category)),
+        4 => (0..5_usize, prop::option::of(0..3_usize)).prop_map(|(place, to)| Deed::Correct(place, to)),
+    ];
+    let one = |purchase, amount| Deed::Bank(Word::Say(vec![(purchase, amount)]));
+    let shape = Just(vec!["a", "b", "c"])
+        .prop_shuffle()
+        .prop_map(move |names| {
+            vec![
+                one(names[0], Some(500)),
+                one(names[0], None),
+                Deed::Bank(Word::Reconnect),
+                one(names[1], Some(500)),
+                Deed::Correct(2, None),
+                Deed::Sort(1, 0),
+                one(names[1], Some(600)),
+                Deed::Correct(2, Some(0)),
+                one(names[1], None),
+                Deed::Bank(Word::NewFeed),
+                one(names[2], Some(600)),
+                Deed::Correct(3, None),
+                Deed::Correct(2, None),
+            ]
+        });
+    let between = prop::collection::vec(
+        (
+            prop::bool::weighted(0.95),
+            prop::option::weighted(0.1, deed.clone()),
+        ),
+        13,
+    );
+    let shaped = (shape, between).prop_map(|(shape, between)| {
+        let steps = shape.into_iter().zip(between);
+        steps
+            .flat_map(|(step, (kept, extra))| kept.then_some(step).into_iter().chain(extra))
+            .collect()
+    });
+    prop_oneof![prop::collection::vec(deed, 6..16), shaped]
+}
+
+/// A report that is live: its connection, the identifier of the account and that of the purchase.
+type Live = (i64, String, String);
+
+/// A purchase of a connection, whichever identifier of the account it was said under.
+type Bought = (ConnectionId, &'static str);
+
+/// What the test itself knows of a history of [`Deed`]s.
+struct Deeds {
+    setup: Setup,
+    /// Every identifier of the bank's account, with the account it belongs to.
+    feeds: Vec<(ConnectionId, String, AccountId)>,
+    accounts: Vec<AccountId>,
+    /// Every amount that the bank gave, with the place of the identifier.
+    said: Vec<(Bought, usize, i64)>,
+    /// The live reports whose purchase the owner sorted, or that came with a category.
+    sorted: BTreeSet<Live>,
+    categories: [i64; 3],
+    connections: usize,
+}
+
+impl Deeds {
+    fn new() -> Self {
+        let setup = setup();
+        let alone = update(vec![sent_by(FIRST_FEED, "alone", 700)], vec![], &[], "c0");
+        setup.send(setup.connection, "item-1", alone, 0);
+        let mut deeds = Self {
+            feeds: vec![(setup.connection, FIRST_FEED.to_owned(), setup.account)],
+            accounts: vec![setup.account],
+            said: vec![((setup.connection, "alone"), 0, 700)],
+            sorted: BTreeSet::new(),
+            categories: ["Food", "Rent", "Gifts"]
+                .map(|name| add_spending_category(&setup.path, name)),
+            connections: 1,
+            setup,
+        };
+        deeds.bank(&Word::Reconnect, 1);
+        deeds
+    }
+
+    /// Each live report with its transaction, the category there, and whether it is counted.
+    fn reports(&self) -> BTreeMap<Live, (i64, Option<i64>, bool)> {
+        let rows: BTreeMap<_, _> = transactions(&self.setup.path)
+            .into_iter()
+            .map(|row| (row.id.0, (row.category, row.counted)))
+            .collect();
+        let conn = self.setup.raw();
+        let mut statement = conn
+            .prepare(
+                "SELECT provider_connection_id, provider_account, source_identifier, transaction_id
+                 FROM transaction_links WHERE removed_at IS NULL AND provider_connection_id IS NOT NULL",
+            )
+            .unwrap();
+        let reports = statement.query_map([], |row| {
+            let on: i64 = row.get(3)?;
+            Ok((
+                (row.get(0)?, row.get(1)?, row.get(2)?),
+                (on, rows[&on].0, rows[&on].1),
+            ))
+        });
+        reports.unwrap().map(Result::unwrap).collect()
+    }
+
+    fn bank(&mut self, word: &Word, minute: i64) {
+        let before = self.reports();
+        let live = self.feeds.len() - 1;
+        let (connection, feed, account) = self.feeds[live].clone();
+        let next = format!("account-{minute}");
+        match word {
+            Word::Say(said) => {
+                let (mut sent, mut withdrawn) = (Vec::new(), Vec::new());
+                for &(purchase, amount) in said {
+                    if let Some(amount) = amount {
+                        sent.push(sent_by(&feed, purchase, amount));
+                        self.said.push(((connection, purchase), live, amount));
+                    } else {
+                        withdrawn.push(purchase);
+                    }
+                }
+                let changes = update(sent, vec![], &withdrawn, &format!("c{minute}"));
+                let item = format!("item-{}", self.connections);
+                self.setup.send(connection, &item, changes, minute);
+            }
+            Word::NewFeed => {
+                self.setup.continue_account(account, connection, &next);
+                self.feeds.push((connection, next, account));
+            }
+            Word::Reconnect if self.connections == 4 => {}
+            Word::Reconnect => {
+                self.setup.remove(connection, minute);
+                self.connections += 1;
+                let item = format!("item-{}", self.connections);
+                let connection = add_connection(&self.setup.path, &item, &item);
+                self.setup.continue_account(account, connection, &next);
+                self.feeds.push((connection, next, account));
+            }
+        }
+        let now = self.reports();
+        self.sorted.retain(|report| now.contains_key(report));
+        let arrived = now.into_iter().filter(|(report, (_, category, _))| {
+            category.is_some() && !before.contains_key(report)
+        });
+        self.sorted.extend(arrived.map(|(report, _)| report));
+    }
+
+    fn sort(&mut self, row: usize, category: usize) {
+        let rows: Vec<_> = transactions(&self.setup.path)
+            .into_iter()
+            .filter(|row| row.counted)
+            .collect();
+        let row = &rows[row % rows.len()];
+        let category = self.categories[category];
+        if row.category != Some(category) {
+            self.setup.categorize(row.id, category);
+        }
+        let here = self
+            .reports()
+            .into_iter()
+            .filter(|(_, (on, ..))| *on == row.id.0);
+        self.sorted.extend(here.map(|(report, _)| report));
+    }
+
+    /// The purchases that a correction of the identifier at `place` concerned, which left `from` (ADR-0006 decision 14), by comparing every two amounts that the bank gave.
+    fn concerned(&self, place: usize, from: AccountId) -> BTreeSet<Bought> {
+        let accounts = |of: usize| {
+            let left = (of == place).then_some(from);
+            [Some(self.feeds[of].2), left].into_iter().flatten()
+        };
+        let own = self.said.iter().filter(|(_, by, _)| *by == place);
+        let mut concerned: BTreeSet<_> = own.map(|(purchase, ..)| *purchase).collect();
+        loop {
+            let known = concerned.len();
+            for (one, by, amount) in &self.said {
+                let equal = |(other, of, same): &&(Bought, usize, i64)| {
+                    concerned.contains(other)
+                        && same == amount
+                        && accounts(*of).any(|account| accounts(*by).any(|held| held == account))
+                };
+                if self.said.iter().any(|other| equal(&other)) {
+                    concerned.insert(*one);
+                }
+            }
+            if concerned.len() == known {
+                return concerned;
+            }
+        }
+    }
+
+    /// A correction leaves each live report that it does not concern on its transaction, with its category, and takes no category from a counted purchase that was given one.
+    fn correct(&mut self, place: usize, to: Option<usize>) -> Result<(), TestCaseError> {
+        let place = place % self.feeds.len();
+        let (connection, feed, from) = self.feeds[place].clone();
+        let to = to.map(|to| self.accounts[to % self.accounts.len()]);
+        if to == Some(from) {
+            return Ok(());
+        }
+        let before = self.reports();
+        let Ok((_, account)) = self.setup.correct(connection, &feed, from, to) else {
+            prop_assert_eq!(self.reports(), before);
+            return Ok(());
+        };
+        self.feeds[place].2 = account;
+        if to.is_none() {
+            self.accounts.push(account);
+        }
+        let concerned = self.concerned(place, from);
+        let now = self.reports();
+        for (report, (on, category, counted)) in &before {
+            let is = |(of, name): &&Bought| of.0 == report.0 && *name == report.2;
+            if !concerned.iter().any(|purchase| is(&purchase)) {
+                let left = Some(&(*on, *category, *counted));
+                prop_assert_eq!(now.get(report), left, "not concerned: {:?}", report);
+            } else if *counted
+                && category.is_some()
+                && self.sorted.contains(report)
+                && let Some((_, category, true)) = now.get(report)
+            {
+                prop_assert!(category.is_some(), "lost its category: {:?}", report);
+            }
+        }
+        self.sorted.retain(|report| now.contains_key(report));
+        Ok(())
+    }
+}
+
+proptest! {
+    #![proptest_config(crate::proptest_cases::config(48))]
+
+    /// However often the owner corrects accounts, a correction changes nothing of a purchase that it does not concern, and no counted purchase loses the category it was given.
+    #[test]
+    fn corrections_in_a_row_leave_other_purchases_and_every_category(deeds in deeds()) {
+        let mut history = Deeds::new();
+        for (minute, deed) in (2..).zip(&deeds) {
+            match deed {
+                Deed::Bank(word) => history.bank(word, minute),
+                Deed::Sort(row, category) => history.sort(*row, *category),
+                Deed::Correct(place, to) => history.correct(*place, *to)?,
+            }
+        }
+    }
+}
