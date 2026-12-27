@@ -415,16 +415,16 @@ async fn inside_one_page_the_bank_s_latest_word_on_an_identifier_decides() {
 async fn the_last_of_an_unknown_account_copy_and_a_refused_copy_is_the_one_kept() {
     let unknown = ("t-x", "1.00");
     let refused = ("t-x", "12.345");
-    let cases: [(&[&[(&str, &str)]], &str); 4] = [
-        (&[&[unknown, refused]], "more_than_two_decimals"),
-        (&[&[refused, unknown]], "unknown_account"),
-        (&[&[unknown], &[refused]], "more_than_two_decimals"),
-        (&[&[refused], &[unknown]], "unknown_account"),
+    let cases = [
+        (vec![vec![unknown, refused]], "more_than_two_decimals"),
+        (vec![vec![refused, unknown]], "unknown_account"),
+        (vec![vec![unknown], vec![refused]], "more_than_two_decimals"),
+        (vec![vec![refused], vec![unknown]], "unknown_account"),
     ];
     for (pages, reason) in cases {
         let setup = setup();
         let replies = (1..)
-            .zip(pages)
+            .zip(&pages)
             .map(|(number, added)| {
                 let next = format!("cursor-{number}");
                 let page = page_of(added, &[], &[], &next, number < pages.len());

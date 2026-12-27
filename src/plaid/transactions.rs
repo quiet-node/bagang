@@ -9,6 +9,7 @@ use crate::secret::Secret;
 use jiff::civil::Date;
 use serde::Serialize;
 use serde_json::value::RawValue;
+use std::collections::HashSet;
 
 /// The most changes one page asks for, Plaid's maximum.
 const PAGE_SIZE: u32 = 500;
@@ -312,8 +313,23 @@ fn read_page(body: &[u8]) -> Result<Page, PlaidError> {
 }
 
 impl Changes {
-    /// Joins the next page of the update to the pages before it.
+    /// Joins the next page of the update. Each identifier the page sends in a readable copy or removes is decided by this page alone, so everything earlier pages said about it is dropped (ADR-0006 decision 6). A copy the engine refused changes nothing that is stored, so what earlier pages said stays and the refusal is kept beside it (ADR-0023 decision 36).
     fn join(&mut self, page: Page) {
+        let sent = page.added.iter().chain(&page.modified);
+        let decided: HashSet<&str> = sent
+            .map(|transaction| transaction.transaction_id.as_str())
+            .chain(
+                page.removed
+                    .iter()
+                    .map(|removed| removed.transaction_id.as_str()),
+            )
+            .collect();
+        for list in [&mut self.added, &mut self.modified] {
+            list.retain(|earlier| !decided.contains(earlier.transaction_id.as_str()));
+        }
+        self.removed
+            .retain(|earlier| !decided.contains(earlier.transaction_id.as_str()));
+        drop_refusals(&mut self.refused, |id| decided.contains(id));
         self.added.extend(page.added);
         self.modified.extend(page.modified);
         self.removed.extend(page.removed);
