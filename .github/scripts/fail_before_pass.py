@@ -264,10 +264,18 @@ def git(cwd, *args):
 def read_diff(*args, cwd=None):
     """Return `git diff -U0` with args, every changed line whole.
 
-    It is read as bytes, so that a carriage return ends no line, and no external tool, conversion, or attribute hides one.
+    The options undo the settings that would change the lines read here: colour, an external diff tool, a conversion
+    or attribute that hides lines, another algorithm, merged hunks, copy detection, and a diff of one folder only.
+    It is read as bytes, so that a carriage return ends no line.
     """
-    command = ["git", "--literal-pathspecs", "diff", "-U0", "--text", "--no-textconv", "--no-ext-diff", *args]
-    return subprocess.run(command, cwd=cwd, capture_output=True, check=True).stdout.decode("utf-8", "replace")
+    command = [
+        "git", "--literal-pathspecs", "diff", "-U0", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--find-renames", "--diff-algorithm=myers", "--indent-heuristic", "--inter-hunk-context=0", "--no-relative", *args,
+    ]
+    result = subprocess.run(command, cwd=cwd, capture_output=True)
+    if result.returncode != 0:
+        raise CheckError(f"`git diff` failed: {result.stderr.decode('utf-8', 'replace')}")
+    return result.stdout.decode("utf-8", "replace")
 
 
 def git_fields(cwd, *args):
@@ -464,7 +472,7 @@ def copy_head_tests(repo, head, directory):
 
 def first_commit_diff(commit, *options):
     """Return the command that prints the changes commit made to files other than test files."""
-    return ["git", "diff", *(options or ["--binary"]), f"{commit}^", commit, "--", ".", ":(exclude)tests", ":(exclude,glob)src/**/tests.rs"]
+    return ["git", "diff", "--no-color", *(options or ["--binary"]), f"{commit}^", commit, "--", ".", ":(exclude)tests", ":(exclude,glob)src/**/tests.rs"]
 
 
 def apply_first_commit(repo, commit, directory):

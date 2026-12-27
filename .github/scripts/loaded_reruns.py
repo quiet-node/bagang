@@ -38,19 +38,25 @@ CARGO = os.environ.get("CARGO", "cargo")
 
 
 def git(*args):
-    """Run git and return its standard output, raising when git fails."""
-    return subprocess.run(
-        ["git", *args], capture_output=True, text=True, check=True, encoding="utf-8", errors="replace"
-    ).stdout
+    """Run git and return its standard output, raising when git fails.
+
+    It is read as bytes, so that a line ends only where git counts one, at a line feed.
+    """
+    return subprocess.run(["git", *args], capture_output=True, check=True).stdout.decode("utf-8", "replace")
 
 
-def read_diff(*args, cwd=None):
+def read_diff(*args):
     """Return `git diff -U0` with args, every changed line whole.
 
-    It is read as bytes, so that a carriage return ends no line, and no external tool, conversion, or attribute hides one.
+    The options undo the settings that would change the lines read here: colour, an external diff tool, a conversion
+    or attribute that hides lines, another algorithm, merged hunks, copy detection, and a diff of one folder only.
+    It is read as bytes, so that a carriage return ends no line.
     """
-    command = ["git", "--literal-pathspecs", "diff", "-U0", "--text", "--no-textconv", "--no-ext-diff", *args]
-    return subprocess.run(command, cwd=cwd, capture_output=True, check=True).stdout.decode("utf-8", "replace")
+    command = [
+        "git", "--literal-pathspecs", "diff", "-U0", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--find-renames", "--diff-algorithm=myers", "--indent-heuristic", "--inter-hunk-context=0", "--no-relative", *args,
+    ]
+    return subprocess.run(command, capture_output=True, check=True).stdout.decode("utf-8", "replace")
 
 
 def inert(text):
@@ -188,8 +194,9 @@ def timing_sensitive_tests(source):
         first = line_of(match.start())
         while first > 1 and re.match(r"\s*(#\[|#!\[|//)", lines[first - 2]):
             first -= 1
-        attributes = lines[first - 1 : line_of(match.start()) - 1]
-        if not any(TEST_ATTRIBUTE.match(line) for line in attributes):
+        # A carriage return alone ends no line for git, but an attribute before one is still an attribute.
+        attributes = re.split(r"[\r\n]", code[starts[first - 1] : match.start()])
+        if not any(TEST_ATTRIBUTE.match(part) for part in attributes):
             continue
         if any(start < match.start() < stop for start, stop in property_blocks):
             continue

@@ -23,6 +23,9 @@ FAKE_CARGO = """#!/usr/bin/env python3
 import os, sys
 args = sys.argv[1:]
 if "--list" in args:
+    if "LIST_FAILS" in os.environ:
+        print(os.environ["LIST_FAILS"])
+        sys.exit(101)
     print("\\n".join(path + ": test" for path in os.environ["LISTED"].split(",")))
     sys.exit(0)
 path = args[args.index("--exact") + 1]
@@ -125,6 +128,22 @@ CASES = [
         "a listed test whose path looks like a command starts none",
         with_added(NEW_TIMED), {"LISTED": "::error::x::new_test"}, 0,
         {"::error::x::new_test": 20}, "\nTest ::error::x::new_test: 20 runs passed",
+    ),
+    (
+        "what a failing test listing prints is marked as its output",
+        with_added(NEW_TIMED), {"LIST_FAILS": "::error::forged"}, 2, {}, "\n| ::error::forged",
+    ),
+    (
+        "a setting that colours diffs hides no changed line",
+        with_added(NEW_TIMED), {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "color.diff", "GIT_CONFIG_VALUE_0": "always"}, 0, {"mod_a::tests::new_test": 20}, "20 runs passed",
+    ),
+    (
+        "a carriage return in an added line forges no changed line",
+        BASE_SOURCE + "// x\r@@ -1 +3,6 @@\n", {}, 0, {}, "Nothing to rerun",
+    ),
+    (
+        "carriage returns above a changed test do not shift its lines",
+        BASE_SOURCE + "// a\r b\r c\r d\r e\r f\r g\n" + NEW_TIMED, {}, 0, {"mod_a::tests::new_test": 20}, "20 runs passed",
     ),
     (
         "a test missing from the list is skipped with a warning",
