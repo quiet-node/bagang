@@ -377,12 +377,12 @@ CLAUDE_CODE_DISABLE_ARTIFACT=1 claude -p "Sort my 10 oldest purchases that have 
 ```
 
 - `--tools ""` takes away its own tools: the terminal, files and the web.
-- `--strict-mcp-config` loads only the server in the file. Without it, the services connected to your Claude account come along, and through them the agent could send your purchases somewhere else.
-- `CLAUDE_CODE_DISABLE_ARTIFACT=1` switches off Claude's own way to publish a page.
+- `--strict-mcp-config` leaves out every other server you have set up and the services connected to your Claude account. Without it they come along, and through them the agent could send your purchases somewhere else.
+- `CLAUDE_CODE_DISABLE_ARTIFACT=1` keeps out a server that `--strict-mcp-config` can still load: Claude's own, which publishes pages. You need both.
 
 Tried with Claude Code 2.1.358 on Linux on 2026-12-27: it had the ten Bagang tools and no other. Its options can change ([list](https://code.claude.com/docs/en/cli-reference)), so ask it for the names of its tools before the first sorting. A `sorter` key cannot undo: to take a sorting back, use a `full` key. The purchases the agent reads still go to the company that runs the model, and that is up to 50 at a time, even when it sorts only 10.
 
-**A new category waits for a yes.** An agent with a `full` key can ask for one, or for a change to one. `bagang request list` shows the requests, and `bagang request approve 1` or `bagang request decline 1` answers the waiting one with the `id` 1. Where the agent's program can show a question, Bagang asks there instead, and an accept applies the change at once. **Bagang cannot tell whether you or the program gave that answer** ([ADR-0009](docs/decisions/0009-owner-approval-for-category-changes.md)), so look through the list from time to time: such a request has `client` after `"answered_by":`.
+**A new category waits for a yes.** An agent with a `full` key can ask for one, or for a change to one. `bagang request list` shows the requests, and `bagang request approve 1` or `bagang request decline 1` answers the waiting one with the `id` 1. Where the agent's program can show a question, Bagang asks there instead, and an accept applies the change at once. **Bagang cannot tell whether you or the program gave that answer** ([ADR-0009](docs/decisions/0009-owner-approval-for-category-changes.md)), so look through the list from time to time: such a request has `client` after `"answered_by":`. The list shows 50 requests at a time, the oldest first. If the answer has a number after `"cursor":`, run the command again with `--cursor` and that number to see the next ones.
 
 **Or use the command-line tool.** The Agent Skill that teaches an agent the `bagang` command is the folder [`skills/bagang`](skills/bagang/SKILL.md). Copy it, or link it, into the skills folder of your agent. This way is for you and for agents you supervise.
 
