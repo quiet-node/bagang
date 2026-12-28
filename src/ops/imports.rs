@@ -5,8 +5,10 @@ use crate::import::{csv, ofx};
 use crate::storage::{
     AccountId, Actor, BatchId, Database, Format, ImportId, ImportedRow, Mode, NewBatch, Operation,
 };
-use std::fs::File;
-use std::io::Read;
+use rustix::fs::OFlags;
+use std::fs::{File, Metadata};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// The request of `import_ofx`: the file, by its full path, and the account it goes into.
@@ -148,23 +150,54 @@ pub(crate) async fn exclude_import(
     Ok(ExcludedImport { excluded, batch })
 }
 
-/// Reads the whole file on a blocking thread.
+/// The most bytes an import file may hold (ADR-0024 decision 19).
+const MOST: u64 = 64_000_000;
+
+/// Reads the whole file on a blocking thread. A path that is not a regular file is refused, and so is a file of more than [`MOST`] bytes.
 async fn read(file: &Path) -> Result<Vec<u8>, OpError> {
     let file = file.to_path_buf();
-    tokio::task::spawn_blocking(move || contents(&file, open(&file)?))
-        .await
-        .map_err(|error| OpError::Internal(Box::new(error)))?
+    tokio::task::spawn_blocking(move || {
+        // Opening a device can act on it.
+        regular(&file, std::fs::metadata(&file))?;
+        contents(&file, open(&file)?)
+    })
+    .await
+    .map_err(|error| OpError::Internal(Box::new(error)))?
 }
 
-/// Opens `file` for reading.
+/// Opens `file` for reading, without waiting for the writer of a named pipe, and refuses it when what was opened is not a regular file. The path can name something else than when it was last looked at.
 fn open(file: &Path) -> Result<File, OpError> {
-    File::open(file).map_err(|_| unreadable(file))
+    let from = File::options()
+        .read(true)
+        .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits().cast_signed())
+        .open(file)
+        .map_err(|_| unreadable(file))?;
+    regular(file, from.metadata())?;
+    Ok(from)
 }
 
-/// Everything `from`, the open file at `file`, holds.
-fn contents(file: &Path, mut from: impl Read) -> Result<Vec<u8>, OpError> {
+/// Refuses `file` when `found`, what was found there, is not a regular file.
+fn regular(file: &Path, found: io::Result<Metadata>) -> Result<(), OpError> {
+    if found.map_err(|_| unreadable(file))?.is_file() {
+        return Ok(());
+    }
+    Err(OpError::FileNotRegular {
+        file: file.to_path_buf(),
+    })
+}
+
+/// Everything `from`, the open file at `file`, holds. The read stops one byte after [`MOST`], whatever size the file states, so a file that grows is refused too.
+fn contents(file: &Path, from: impl Read) -> Result<Vec<u8>, OpError> {
     let mut bytes = Vec::new();
-    from.read_to_end(&mut bytes).map_err(|_| unreadable(file))?;
+    let read = from
+        .take(MOST + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unreadable(file))?;
+    if read as u64 > MOST {
+        return Err(OpError::FileTooLarge {
+            file: file.to_path_buf(),
+        });
+    }
     Ok(bytes)
 }
 
