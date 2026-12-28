@@ -194,7 +194,9 @@ def changed_lines(base, head):
         if CONTROL.search(path) or path.encode() != name:
             shown = repr(path).replace("##[", "#\\#[")  # GitHub reads `##[` as a command anywhere in a line.
             raise ValueError(f"a changed file name holds a control character or is not UTF-8: {shown}")
-        for line in git("--literal-pathspecs", "diff", "-U0", "--no-renames", "--no-ext-diff", span, "--", path).split("\n"):
+        # --text reads a file that git takes for binary, and the name counts from the root and is no pattern.
+        diff = git("diff", "-U0", "--text", "--no-renames", "--no-ext-diff", span, "--", f":(top,literal){path}")
+        for line in diff.split("\n"):
             hunk = HUNK.match(line)
             if hunk:
                 start = int(hunk.group(1))
@@ -260,7 +262,8 @@ def main(argv):
     try:
         names = selected_tests(base, head)
     except (subprocess.CalledProcessError, ValueError) as error:
-        print(f"::error::The loaded rerun could not read the change: {getattr(error, 'stderr', None) or error}")
+        # A workflow captures the standard output as the list of names, so only the error stream reaches its log.
+        print(f"::error::The loaded rerun could not read the change: {getattr(error, 'stderr', None) or error}", file=sys.stderr)
         return 2
     if select_only:
         print("\n".join(names))

@@ -124,7 +124,7 @@ def git(repo, *args):
     ).stdout
 
 
-def run_case(source, environment, base="main", flags=(), path="src/lib.rs"):
+def run_case(source, environment, base="main", flags=(), path="src/lib.rs", attributes=None):
     """Build the case in a fresh repository and return the check's exit code, output, and runs of each test."""
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "repo"
@@ -136,6 +136,8 @@ def run_case(source, environment, base="main", flags=(), path="src/lib.rs"):
         git(repo, "checkout", "-q", "-b", "change")
         if source is not None:
             (repo / path).write_text(source)
+        if attributes:
+            (repo / ".gitattributes").write_text(attributes)
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "--allow-empty", "-m", "change")
         fake = Path(tmp) / "cargo"
@@ -171,6 +173,40 @@ def main():
     for path in ("src/café.rs", "src/two words.rs", 'src/a"b.rs', "src/a\\b.rs", ":x.rs"):
         code, output, runs = run_case(NEW_TIMED, {}, path=path)
         report(f"a timed test in a new file {path!r} is rerun", 0, code, output, code == 0 and runs == {"mod_a::tests::new_test": 20})
+    for name, source, attributes in [
+        ("a file that the attributes hide from a diff", NEW_TIMED, "*.rs -diff\n"),
+        ("a file that holds a NUL byte", "// \0\n" + NEW_TIMED, None),
+    ]:
+        code, output, runs = run_case(source, {}, path="src/a.rs", attributes=attributes)
+        report(f"a timed test in {name} is rerun", 0, code, output, code == 0 and runs == {"mod_a::tests::new_test": 20})
+    with tempfile.TemporaryDirectory() as tmp:
+        git(tmp, "init", "-q")
+        (Path(tmp) / "src").mkdir()
+        (Path(tmp) / "src/é a.rs").write_text(NEW_TIMED)
+        git(tmp, "add", "-A")
+        git(tmp, "commit", "-q", "-m", "base")
+        for what, step, folder in [
+            ("a changed line in a file with an unusual name", "change", "."),
+            ("a renamed file with an unusual name", "rename", "."),
+            ("a run from a folder below the root", "none", "src"),
+        ]:
+            if step == "change":
+                (Path(tmp) / "src/é a.rs").write_text(NEW_TIMED.replace("from_millis(1)", "from_millis(2)"))
+            elif step == "rename":
+                git(tmp, "mv", "src/é a.rs", "src/é b.rs")
+            git(tmp, "add", "-A")
+            git(tmp, "commit", "-q", "--allow-empty", "-m", what)
+            before = "HEAD~2" if step == "none" else "HEAD~1"
+            found = subprocess.run(
+                [sys.executable, str(CHECK), "--select-only", before, "HEAD"], cwd=Path(tmp) / folder, capture_output=True, text=True
+            )
+            report(f"{what} is read", 0, found.returncode, found.stdout + found.stderr,
+                   found.returncode == 0 and found.stdout.strip() == "new_test")
+        unknown = subprocess.run(
+            [sys.executable, str(CHECK), "--select-only", "0" * 40, "HEAD"], cwd=tmp, capture_output=True, text=True
+        )
+        report("an error stays out of the list of names that a workflow captures", 2, unknown.returncode, unknown.stdout + unknown.stderr,
+               unknown.returncode == 2 and unknown.stdout == "" and "::error::" in unknown.stderr)
     for what, path, shown in [("a control character", "##[x\r.rs", "'#\\#[x\\r.rs'"), ("a byte that is not UTF-8", "src/a\udcff.rs", "'src/a\\\\xff.rs'")]:
         code, output, _ = run_case(NEW_TIMED, {}, path=path)
         report(f"a changed file name with {what} stops the rerun", 2, code, output,

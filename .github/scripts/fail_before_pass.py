@@ -517,7 +517,8 @@ def main():
     folder = None
     try:
         merge_base = git(repo, "merge-base", base, head).strip()
-        changed = git_fields(repo, "diff", "-z", "--name-only", f"{merge_base}...{head}")
+        # A moved file counts under its old name too.
+        changed = git_fields(repo, "diff", "-z", "--name-only", "--no-renames", f"{merge_base}...{head}")
         for name in changed:
             if CODE_FILES.match(name) and CONTROL.search(name):
                 raise CheckError(f"a changed file name holds a control character: {name!r}")
