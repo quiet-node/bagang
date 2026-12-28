@@ -155,6 +155,18 @@ async fn each_code_has_its_status() {
             StatusCode::BAD_REQUEST,
         ),
         (
+            OpError::FileNotRegular {
+                file: "/tmp/march.ofx".into(),
+            },
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            OpError::FileTooLarge {
+                file: "/tmp/march.ofx".into(),
+            },
+            StatusCode::BAD_REQUEST,
+        ),
+        (
             OpError::FileRefused {
                 reason: "the file is not an OFX or QFX file".to_owned(),
             },

@@ -24,7 +24,7 @@ pub(crate) struct SyncStatus {
     pub(crate) backups: BackupState,
 }
 
-/// Lists each account, closed ones included, 50 at a time, with its connection's last successful update, error, need for repair, and initial import, counts the refused bank transactions still open, and gives the last backup and the last backup failure. A read-only or full key may read it (ADR-0025 decision 1), and so may the owner, on the owner socket (ADR-0025 decision 3). It warns when a connection is no longer read, judged as the overview judges it, by `keys_stored` and at `now`, and when a connection's consent ends within 14 days.
+/// Lists each account, closed ones included, 50 at a time, with its connection's last successful update, error, need for repair, and initial import, counts the refused bank transactions still open, and gives the last backup and the last backup failure. A read-only or full key may read it (ADR-0025 decision 1), and so may the owner, on the owner socket (ADR-0025 decision 3). It warns when a connection is no longer read or Plaid itself has not reached its bank for more than 48 hours, judged as the overview judges it, by `keys_stored` and at `now`, and when a connection's consent ends within 14 days.
 pub(crate) async fn accounts_and_sync_status(
     database: &Database,
     caller: Caller,

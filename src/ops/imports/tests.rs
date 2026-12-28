@@ -1,6 +1,6 @@
 use super::{
     ExcludeImportRequest, ExcludedImport, ImportCsvRequest, ImportOfxRequest, ImportReport,
-    exclude_import, import_csv, import_ofx,
+    contents, exclude_import, import_csv, import_ofx, open,
 };
 use crate::import::csv::{AmountColumns, DateFormat, Layout, SignRule};
 use crate::ops::{
@@ -9,8 +9,18 @@ use crate::ops::{
 };
 use crate::storage::testing::{StoredBatch, batches, file_imports, file_links, transactions};
 use crate::storage::{self, AccountId, BatchId, DATABASE_FILE, Database, ImportId, Opened};
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 use tempfile::TempDir;
+
+/// The most bytes an import file may hold (ADR-0024 decision 19), stated here again so that a change of the engine's own value fails a test.
+const MOST: u64 = 64_000_000;
+
+/// How long an operation on a named pipe may run before it counts as waiting for a writer.
+const WRITER_LIMIT: Duration = Duration::from_secs(10);
 
 struct Fixture {
     database: Database,
@@ -353,12 +363,124 @@ async fn a_file_that_cannot_be_read_is_refused_with_its_path() {
         refused.to_string().contains(&missing.display().to_string()),
         "{refused}"
     );
-    let folder = fixture
-        .import(fixture.dir.path().to_path_buf(), fixture.account)
-        .await
-        .unwrap_err();
-    assert_eq!(folder.code(), "file_unreadable");
     fixture.nothing_stored();
+}
+
+/// Makes a named pipe at `path` that no program opens for writing.
+fn make_pipe(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(made.success());
+}
+
+/// The answer of `work`, which reads the named pipe at `pipe`. When `work` still waits for a writer after `WRITER_LIMIT`, the pipe gets one, so the waiting thread ends, and the test fails.
+async fn without_a_writer<T>(pipe: &Path, work: impl Future<Output = T>) -> T {
+    match tokio::time::timeout(WRITER_LIMIT, work).await {
+        Ok(answer) => answer,
+        Err(_) => {
+            // Open for both, which never waits for another program.
+            let writer = File::options().read(true).write(true).open(pipe);
+            panic!("the open waited for a writer: {writer:?}");
+        }
+    }
+}
+
+/// Asserts that `refused` says that `file` is not a regular file.
+fn assert_not_regular(refused: &OpError, file: &Path) {
+    assert_eq!(refused.code(), "file_not_regular", "{file:?}");
+    let message = refused.to_string();
+    assert!(message.contains(&file.display().to_string()), "{message}");
+    assert!(message.contains("not a regular file"), "{message}");
+}
+
+#[tokio::test]
+async fn a_folder_or_a_device_is_refused_as_not_a_regular_file() {
+    let fixture = fixture().await;
+    for file in [fixture.dir.path(), Path::new("/dev/null")] {
+        let ofx = fixture.import(file.to_path_buf(), fixture.account).await;
+        assert_not_regular(&ofx.unwrap_err(), file);
+        let csv = fixture.import_csv(file.to_path_buf(), debit_credit()).await;
+        assert_not_regular(&csv.unwrap_err(), file);
+    }
+    fixture.nothing_stored();
+}
+
+#[tokio::test]
+async fn a_named_pipe_is_refused_without_waiting_for_a_writer() {
+    let fixture = fixture().await;
+    let pipe = fixture.dir.path().join("pipe");
+    make_pipe(&pipe);
+    let ofx = without_a_writer(&pipe, fixture.import(pipe.clone(), fixture.account)).await;
+    assert_not_regular(&ofx.unwrap_err(), &pipe);
+    let csv = without_a_writer(&pipe, fixture.import_csv(pipe.clone(), debit_credit())).await;
+    assert_not_regular(&csv.unwrap_err(), &pipe);
+    fixture.nothing_stored();
+}
+
+/// A path can name a pipe only after it was checked, so the open itself neither waits nor trusts that check.
+#[tokio::test]
+async fn opening_a_named_pipe_does_not_wait_and_refuses_what_was_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("pipe");
+    make_pipe(&pipe);
+    let named = pipe.clone();
+    let opened = without_a_writer(&pipe, tokio::task::spawn_blocking(move || open(&named))).await;
+    assert_not_regular(&opened.unwrap().unwrap_err(), &pipe);
+}
+
+#[tokio::test]
+async fn a_file_over_the_maximum_is_refused_and_one_of_exactly_the_maximum_is_read() {
+    let fixture = fixture().await;
+    let file = fixture.dir.path().join("large");
+    // Zero bytes that take no space on the disk.
+    let sized = File::create(&file).unwrap();
+    sized.set_len(MOST + 1).unwrap();
+    let ofx = fixture.import(file.clone(), fixture.account).await;
+    let csv = fixture.import_csv(file.clone(), debit_credit()).await;
+    for refused in [ofx.unwrap_err(), csv.unwrap_err()] {
+        assert_eq!(refused.code(), "file_too_large");
+        let message = refused.to_string();
+        assert!(message.contains(&file.display().to_string()), "{message}");
+        assert!(message.contains("64 MB (64,000,000 bytes)"), "{message}");
+        assert!(refused.hint().contains("shorter periods"));
+    }
+    sized.set_len(MOST).unwrap();
+    // Each parser got the file, and refuses what it holds.
+    let ofx = fixture.import(file.clone(), fixture.account).await;
+    assert_eq!(ofx.unwrap_err().code(), "file_refused");
+    let csv = fixture.import_csv(file, debit_credit()).await;
+    assert_eq!(csv.unwrap_err().code(), "unreadable_rows");
+    fixture.nothing_stored();
+}
+
+/// The size a file had before it was read plays no part: a file that never stops growing is read one byte past the maximum, and no further.
+#[test]
+fn the_read_stops_one_byte_after_the_maximum() {
+    let mut growing = io::repeat(0).take(MOST + 1000);
+    let refused = contents(Path::new("/tmp/growing.ofx"), &mut growing).unwrap_err();
+    assert_eq!(refused.code(), "file_too_large");
+    assert_eq!(growing.limit(), 999);
+}
+
+#[tokio::test]
+async fn a_symbolic_link_to_a_regular_file_is_imported() {
+    let fixture = fixture().await;
+    let content = ofx("USD", &[("-1.00", "20261201", "F-1", "X")]);
+    let march = fixture.file("march.ofx", content.as_bytes());
+    let april = fixture.file(
+        "april.csv",
+        b"Date,Description,Debit,Credit\n04/01/2026,Y,2.00,\n",
+    );
+    let link = |file: &Path, name: &str| {
+        let link = fixture.dir.path().join(name);
+        std::os::unix::fs::symlink(file, &link).unwrap();
+        link
+    };
+    let ofx = fixture.import(link(&march, "ofx"), fixture.account).await;
+    assert_eq!(ofx.unwrap().added, 1);
+    let csv = fixture
+        .import_csv(link(&april, "csv"), debit_credit())
+        .await;
+    assert_eq!(csv.unwrap().added, 1);
 }
 
 #[tokio::test]
