@@ -436,13 +436,20 @@ async fn of_another_environment(
     if now < session.expires_at + RESULT_KEPT {
         return Watch::Waiting;
     }
-    end(database, session, dropped, now).await
+    end(database, session, dropped, now).await.0
 }
 
-/// Ends a sign-in whose time is past, or settles it when it was `dropped`.
-async fn end(database: &Database, session: &SignIn, dropped: bool, now: Timestamp) -> Watch {
+/// Ends a sign-in whose time is past, or settles it when it was `dropped`. Also returns whether a log line may say that the sign-in ended.
+async fn end(
+    database: &Database,
+    session: &SignIn,
+    dropped: bool,
+    now: Timestamp,
+) -> (Watch, bool) {
     if dropped {
-        settle_cancelled(database, session).await
+        let next = settle_cancelled(database, session).await;
+        let settled = matches!(next, Watch::Done);
+        (next, settled)
     } else {
         expire(database, session, now).await
     }
@@ -470,8 +477,8 @@ async fn unfinished(
             Err(error) => failed(&error, Watch::Waiting),
         };
     }
-    let next = end(database, session, dropped, now).await;
-    if matches!(next, Watch::Done) {
+    let (next, ended) = end(database, session, dropped, now).await;
+    if ended {
         if let Some(error) = unread {
             tracing::warn!(
                 op = "sign_in",
@@ -502,15 +509,17 @@ pub(crate) fn refused_as(error: &PlaidError, refusal: &str) -> bool {
     matches!(error, PlaidError::Refused { code: Some(code), .. } if code.as_str() == refusal)
 }
 
-/// Ends a waiting sign-in whose address expired, and that Plaid does not report finished, or reports finished with no public token.
-async fn expire(database: &Database, session: &SignIn, now: Timestamp) -> Watch {
+/// Ends a waiting sign-in whose address expired, and that Plaid does not report finished, or reports finished with no public token. Also returns whether it ended the sign-in.
+async fn expire(database: &Database, session: &SignIn, now: Timestamp) -> (Watch, bool) {
     match database.expire_sign_in(session, now).await {
-        Ok(Ok(())) => {
-            tracing::info!(op = "sign_in", "a bank sign-in expired");
-            Watch::Done
+        Ok(Ok(ended)) => {
+            if ended {
+                tracing::info!(op = "sign_in", "a bank sign-in expired");
+            }
+            (Watch::Done, ended)
         }
-        Ok(Err(error)) => failed(&error, Watch::Waiting),
-        Err(error) => failed(&error, Watch::Waiting),
+        Ok(Err(error)) => (failed(&error, Watch::Waiting), false),
+        Err(error) => (failed(&error, Watch::Waiting), false),
     }
 }
 
@@ -544,7 +553,10 @@ async fn failed_at_plaid(
 /// Ends a connect whose public token Plaid refused: no later exchange of it can succeed. The engine never received the connection's access token, so it cannot remove a connection Plaid may have made.
 async fn refused(database: &Database, session: &SignIn, now: Timestamp) -> Watch {
     match database.expire_sign_in(session, now).await {
-        Ok(Ok(())) => {
+        Ok(Ok(ended)) => {
+            if !ended {
+                return Watch::Done;
+            }
             tracing::warn!(
                 op = "connect_bank",
                 reason = INVALID_PUBLIC_TOKEN,
@@ -566,11 +578,13 @@ async fn repaired(database: &Database, session: &SignIn, now: Timestamp) -> Watc
         }
         Ok(Ok(RepairEnd::NotWaiting)) => Watch::Done,
         Ok(Ok(RepairEnd::ConnectionRemoved)) => match database.expire_sign_in(session, now).await {
-            Ok(Ok(())) => {
-                tracing::warn!(
-                    op = "repair_connection",
-                    "a bank connection was removed while it was repaired; the repair ended"
-                );
+            Ok(Ok(ended)) => {
+                if ended {
+                    tracing::warn!(
+                        op = "repair_connection",
+                        "a bank connection was removed while it was repaired; the repair ended"
+                    );
+                }
                 Watch::Done
             }
             Ok(Err(error)) => failed(&error, Watch::Waiting),

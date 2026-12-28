@@ -585,19 +585,19 @@ impl Database {
         })
     }
 
-    /// Ends the waiting `session` as expired at `now`. Changes nothing when it is no longer waiting or a restore replaced it.
+    /// Ends the waiting `session` as expired at `now`. Returns false, and changes nothing, when it is no longer waiting or a restore replaced it.
     pub(crate) fn expire_sign_in(
         &self,
         session: &SignIn,
         now: Timestamp,
-    ) -> Reply<Result<(), StorageError>> {
+    ) -> Reply<Result<bool, StorageError>> {
         let (id, link_token) = (session.id, session.link_token.clone());
         keep(self, move |tx| {
-            tx.execute(
+            let ended = tx.execute(
                 "UPDATE sign_in_sessions SET state = 'expired', ended_at = ?1 WHERE id = ?2 AND link_token = ?3 AND state = 'waiting'",
                 params![now.as_millisecond(), id.0, link_token.expose()],
             )?;
-            Ok(())
+            Ok(ended == 1)
         })
     }
 
