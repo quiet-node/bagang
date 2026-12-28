@@ -102,9 +102,10 @@ pub(crate) struct PolledConnection {
     pub(crate) history_complete: bool,
 }
 
-/// A connection's access token, read for an owner command, and whether the connection was removed. Its `Debug` prints the token as `[redacted]`.
+/// A connection's access token, read for an owner command, the provider's identifier of the connection, and whether it was removed. Its `Debug` prints the token as `[redacted]`.
 #[derive(Debug)]
 pub(crate) struct ConnectionToken {
+    pub(crate) provider_item: String,
     pub(crate) access_token: Secret,
     pub(crate) removed: bool,
 }
@@ -120,7 +121,7 @@ pub(crate) struct Applied {
     pub(crate) linked: usize,
     /// Transactions held from this connection whose bank facts changed, or that the connection reported again after removing them.
     pub(crate) updated: usize,
-    /// Links this connection ended.
+    /// Withdrawals that ended a report, and changed purchases that moved to another transaction. A name that ended along with another one in the same update is not counted again.
     pub(crate) removed: usize,
     /// Posted transactions linked to the pending transaction they replaced.
     pub(crate) replaced_pending: usize,
@@ -181,12 +182,13 @@ impl Reader<'_> {
         Ok(self
             .conn
             .query_row(
-                "SELECT access_token, removed_at IS NOT NULL FROM provider_connections WHERE id = ?1",
+                "SELECT provider_item, access_token, removed_at IS NOT NULL FROM provider_connections WHERE id = ?1",
                 [id.0],
                 |row| {
                     Ok(ConnectionToken {
-                        access_token: Secret::new(row.get(0)?),
-                        removed: row.get(1)?,
+                        provider_item: row.get(0)?,
+                        access_token: Secret::new(row.get(1)?),
+                        removed: row.get(2)?,
                     })
                 },
             )
@@ -379,11 +381,32 @@ impl Database {
         receiver
     }
 
-    /// Removes a connection at the owner's command, in one owner batch that cannot be undone: marks it removed at `now`, so polling it stops, ends its links to pending transactions, which it can never post, and closes its accounts. Its links to posted transactions stay live, so its transactions stay counted (ADR-0013 decision 13). A waiting repair sign-in of the connection is cancelled, as bookkeeping in the same transaction. Returns false, and writes no batch, when it was already removed.
+    /// Removes a connection at the owner's command, in one owner batch that cannot be undone: marks it removed at `now`, so polling it stops, ends its links to pending transactions, which it can never post, and closes its accounts. Its links to posted transactions stay live, so its transactions stay counted (ADR-0013 decision 13). A waiting repair sign-in of the connection is cancelled, as bookkeeping in the same transaction. Returns false, and writes no batch, when it was already removed. The connection must still be `provider_item`: a restore can put another one, or none, under its identifier while the provider is asked to remove it.
+    pub(crate) fn remove_item(
+        &self,
+        connection: ConnectionId,
+        provider_item: String,
+        now: Timestamp,
+    ) -> Reply<Result<bool, StorageError>> {
+        // Only the identity counts here: the provider has ended the connection, so an account added meanwhile must not keep it live.
+        self.remove_as_owner(connection, now, move |stored| stored == provider_item)
+    }
+
+    /// [`Database::remove_item`] for a test that names the connection by its identifier.
+    #[cfg(test)]
     pub(crate) fn remove_connection(
         &self,
         connection: ConnectionId,
         now: Timestamp,
+    ) -> Reply<Result<bool, StorageError>> {
+        self.remove_as_owner(connection, now, |_| true)
+    }
+
+    fn remove_as_owner(
+        &self,
+        connection: ConnectionId,
+        now: Timestamp,
+        still: impl FnOnce(String) -> bool + Send + 'static,
     ) -> Reply<Result<bool, StorageError>> {
         let batch = NewBatch {
             actor: Actor::Owner,
@@ -393,16 +416,16 @@ impl Database {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
             let written = journal::write_batch(conn, &batch, Mode::Save, |journal| {
-                let exists = journal
+                let stored = journal
                     .tx
                     .query_row(
-                        "SELECT 1 FROM provider_connections WHERE id = ?1",
+                        "SELECT provider_item FROM provider_connections WHERE id = ?1",
                         [connection.0],
-                        |_| Ok(()),
+                        |row| row.get(0),
                     )
                     .optional()?;
-                if exists.is_none() {
-                    return Err(StorageError::ConnectionNotFound);
+                if !stored.is_some_and(still) {
+                    return Err(StorageError::ConnectionReplaced);
                 }
                 journal.remove_connection(connection)
             });
@@ -659,12 +682,13 @@ impl Facts {
     }
 }
 
-/// A transaction this connection already supplied: its link, whether that link is the arriving feed's own, and its stored facts.
+/// A transaction this connection already supplied: its link, whether that link is the arriving feed's own, when that link ended and the withdrawn link that ended it, and its stored facts.
 struct Held {
     link: LinkId,
     own: bool,
     transaction: TransactionId,
     removed_at: Option<i64>,
+    ended_by: Option<LinkId>,
     facts: Facts,
 }
 
@@ -759,10 +783,14 @@ impl Journal<'_> {
         for removed in &changes.removed {
             self.resolve_refusal(connection, &removed.transaction_id, Resolution::Removed)?;
         }
-        for removed in &changes.removed {
-            if let Some(purchase) = self.withdraw(connection, &removed.transaction_id)? {
+        let withdrawn = changes.removed.iter();
+        let withdrawn = withdrawn.map(|removed| removed.transaction_id.as_str());
+        for identifier in self.later_names_first(connection, withdrawn)? {
+            if let Some(purchase) = self.withdraw(connection, identifier)? {
                 applied.removed += 1;
                 changed.insert(purchase);
+            } else {
+                self.note_withdrawal(connection, identifier)?;
             }
         }
         let mut unknown = Vec::new();
@@ -921,7 +949,7 @@ impl Journal<'_> {
             .tx
             .query_row(
                 "SELECT links.id, transaction_id, removed_at, account_id, amount, posted_date, authorized_date,
-                        description, state, links.provider_account IS ?2
+                        description, state, links.provider_account IS ?2, ended_by_link_id
                  FROM transaction_links AS links JOIN transactions ON transactions.id = links.transaction_id
                  WHERE links.provider_connection_id = ?1 AND source_identifier = ?3
                  ORDER BY removed_at IS NOT NULL,
@@ -942,6 +970,7 @@ impl Journal<'_> {
                         own: row.get(9)?,
                         transaction: TransactionId(row.get(1)?),
                         removed_at: row.get(2)?,
+                        ended_by: row.get::<_, Option<i64>>(10)?.map(LinkId),
                         facts: Facts {
                             account: row.get(3)?,
                             amount: row.get(4)?,
@@ -981,10 +1010,75 @@ impl Journal<'_> {
             |row| row.get(0),
         )?;
         let decided = live_feed.then_some(held.transaction);
-        for link in self.reports_of(connection, identifier, decided)? {
-            self.end(link.link)?;
-        }
+        self.end_reports(connection, identifier, held.link, decided)?;
         Ok(Some(held.facts.purchase()))
+    }
+
+    /// Journals that the bank withdrew `identifier` itself, when the withdrawal of another name had ended its report: nothing changes, and a correction repeats only what the bank said (ADR-0006 decision 14).
+    fn note_withdrawal(
+        &mut self,
+        connection: ConnectionId,
+        identifier: &str,
+    ) -> Result<(), StorageError> {
+        let Some(held) = self.held(connection, None, identifier)? else {
+            return Ok(());
+        };
+        let along: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM transaction_links WHERE id = ?1 AND source_identifier <> ?2)",
+            params![held.ended_by.map(|link| link.0), identifier],
+            |row| row.get(0),
+        )?;
+        if along {
+            let link = Record::TransactionLink(held.link);
+            self.record(link, Some("withdrawn"), None, Some(&json!(true)))?;
+        }
+        Ok(())
+    }
+
+    /// The identifiers that one update withdrew, a later name of a purchase before its earlier ones, by the first link of each: the withdrawal of a later name ends the earlier ones too, so what ends together does not depend on the order in the bank's list (ADR-0006 decision 14).
+    fn later_names_first<'a>(
+        &self,
+        connection: ConnectionId,
+        withdrawn: impl Iterator<Item = &'a str>,
+    ) -> Result<Vec<&'a str>, StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT min(id) FROM transaction_links WHERE provider_connection_id = ?1 AND source_identifier = ?2",
+        )?;
+        let mut names = Vec::new();
+        for identifier in withdrawn {
+            let first: Option<i64> =
+                statement.query_row(params![connection.0, identifier], |row| row.get(0))?;
+            names.push((first, identifier));
+        }
+        names.sort_by_key(|(first, _)| std::cmp::Reverse(*first));
+        Ok(names
+            .into_iter()
+            .map(|(_, identifier)| identifier)
+            .collect())
+    }
+
+    /// Ends the reports that [`Self::reports_of`] names, and stores on each that the withdrawal of `withdrawn` ended it, so that they come back together (ADR-0006 decision 14).
+    fn end_reports(
+        &mut self,
+        connection: ConnectionId,
+        identifier: &str,
+        withdrawn: LinkId,
+        decided: Option<TransactionId>,
+    ) -> Result<(), StorageError> {
+        for report in self.reports_of(connection, identifier, decided)? {
+            self.end(report.link)?;
+            self.tx.execute(
+                "UPDATE transaction_links SET ended_by_link_id = ?1 WHERE id = ?2",
+                params![withdrawn.0, report.link.0],
+            )?;
+            self.record(
+                Record::TransactionLink(report.link),
+                Some("ended_by"),
+                None,
+                Some(&json!(withdrawn.0)),
+            )?;
+        }
+        Ok(())
     }
 
     /// Applies `reported`, which `feed` sends under `identifier`, to a purchase the connection already supplied, as `held` found it, and returns the transaction that holds the purchase after it.
@@ -1002,8 +1096,8 @@ impl Journal<'_> {
         let same =
             held.facts.purchase() == reported.purchase() && held.facts.state == reported.state;
         let alone = !self.linked_otherwise(feed.connection, identifier, left)?;
-        let (mut older, stays) = if let Some(ended) = held.removed_at {
-            let older = self.ended_with(feed, identifier, left, ended)?;
+        let (mut older, stays) = if held.removed_at.is_some() {
+            let older = self.ended_with(feed, identifier, &held)?;
             let mut taken = self.has_live_link(feed, left)?;
             for link in &older {
                 taken |= self.has_live_link(link.feed(), left)?;
@@ -1097,7 +1191,7 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// The live links that report the purchase the connection links under `identifier`: each of the connection's links under that identifier, the first ones returned, and, when a live feed decides on it, each link to `decided`, the transaction that holds it, from a removed connection or under an earlier name of the purchase (ADR-0006 decision 14).
+    /// The live links that report the purchase the connection links under `identifier`: each of the connection's links under that identifier, the first ones returned, and, when a live feed decides on it, those under each name that a removed connection or an earlier feed gave it on `decided`, the transaction that holds it (ADR-0006 decision 14). A name goes along with its links to every transaction. Of two names of one connection that name two purchases, the one with the oldest live link goes along.
     fn reports_of(
         &self,
         connection: ConnectionId,
@@ -1109,13 +1203,18 @@ impl Journal<'_> {
              FROM transaction_links AS links
              WHERE links.removed_at IS NULL AND (
                  (links.provider_connection_id = ?1 AND links.source_identifier = ?2)
-                 OR (links.transaction_id = ?3 AND (
-                     links.provider_connection_id = ?1
-                     OR EXISTS (
-                         SELECT 1 FROM provider_connections
-                         WHERE provider_connections.id = links.provider_connection_id AND provider_connections.removed_at IS NOT NULL
+                 OR links.id IN (
+                     SELECT same.id
+                     FROM transaction_links AS named JOIN transaction_links AS same
+                         ON same.provider_connection_id = named.provider_connection_id AND same.source_identifier = named.source_identifier
+                     WHERE named.transaction_id = ?3 AND named.removed_at IS NULL AND (
+                         named.provider_connection_id = ?1
+                         OR EXISTS (
+                             SELECT 1 FROM provider_connections
+                             WHERE provider_connections.id = named.provider_connection_id AND provider_connections.removed_at IS NOT NULL
+                         )
                      )
-                 ))
+                 )
              )
              ORDER BY links.provider_connection_id = ?1 AND links.source_identifier = ?2 DESC, links.id",
         )?;
@@ -1127,7 +1226,30 @@ impl Journal<'_> {
             ],
             ProviderLink::stored,
         )?;
-        self.of_one_purchase(connection, identifier, rows)
+        let mut reports: Vec<ProviderLink> = Vec::new();
+        for link in self.of_one_purchase(connection, identifier, rows)? {
+            let mut apart = false;
+            for kept in &reports {
+                apart |= self.two_purchases(kept, &link)?;
+            }
+            if !apart {
+                reports.push(link);
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Whether `one` and `other` report two purchases for certain: one connection links them under two identifiers, and neither is an earlier name of the other.
+    fn two_purchases(
+        &self,
+        one: &ProviderLink,
+        other: &ProviderLink,
+    ) -> Result<bool, StorageError> {
+        let (name, second) = (&one.identifier, &other.identifier);
+        Ok(one.connection == other.connection
+            && name != second
+            && !self.earlier_name(one.connection, name, second)?
+            && !self.earlier_name(one.connection, second, name)?)
     }
 
     /// Those of `links` that report the purchase `connection` reports under `identifier`: each link of another connection, and each link of this one under that identifier or an earlier name of it. While a correction says a sync again, a link of a connection that was not removed by then is not one: that connection could still withdraw its purchase itself.
@@ -1186,18 +1308,25 @@ impl Journal<'_> {
         )?)
     }
 
-    /// The links of feeds other than `feed` that ended on `transaction` at `ended`, together with the report under `identifier`, report the same purchase, and have no later link under their identifier: at most one of each feed, that of `identifier` before the newest.
+    /// The links of feeds other than `feed` that ended together with `held`, the report under `identifier`, on whichever transaction, report the same purchase, and have no later link under their identifier: at most one of each feed, that of `identifier` before the newest. The withdrawal that ended `held` is stored on each. A link that ended before the engine stored it (upgrade step 24) counts when it ended at the same time, on the same transaction or under `identifier` of the same connection.
     fn ended_with(
         &self,
         feed: Feed<'_>,
         identifier: &str,
-        transaction: TransactionId,
-        ended: i64,
+        held: &Held,
     ) -> Result<Vec<ProviderLink>, StorageError> {
         let mut statement = self.tx.prepare(
             "SELECT links.id, links.provider_connection_id, links.provider_account, links.source_identifier
              FROM transaction_links AS links
-             WHERE links.transaction_id = ?1 AND links.removed_at = ?2
+             WHERE (
+                     links.ended_by_link_id = ?6
+                     OR (
+                         ?6 IS NULL AND links.ended_by_link_id IS NULL AND links.removed_at = ?2 AND (
+                             links.transaction_id = ?1
+                             OR (links.provider_connection_id = ?3 AND links.source_identifier = ?5)
+                         )
+                     )
+                 )
                  AND NOT (links.provider_connection_id = ?3 AND links.provider_account = ?4)
                  AND NOT EXISTS (
                      SELECT 1 FROM transaction_links AS later
@@ -1210,11 +1339,12 @@ impl Journal<'_> {
         )?;
         let rows = statement.query_map(
             params![
-                transaction.0,
-                ended,
+                held.transaction.0,
+                held.removed_at,
                 feed.connection.0,
                 feed.account,
-                identifier
+                identifier,
+                held.ended_by.map(|link| link.0)
             ],
             ProviderLink::stored,
         )?;
@@ -1373,7 +1503,7 @@ impl Journal<'_> {
         let revived = held.removed_at.is_some();
         if let Some(removed_at) = held.removed_at {
             self.tx.execute(
-                "UPDATE transaction_links SET removed_at = NULL WHERE id = ?1",
+                "UPDATE transaction_links SET removed_at = NULL, ended_by_link_id = NULL WHERE id = ?1",
                 params![held.link.0],
             )?;
             self.record(
@@ -1382,6 +1512,14 @@ impl Journal<'_> {
                 Some(&json!(removed_at)),
                 None,
             )?;
+            if let Some(ended_by) = held.ended_by {
+                self.record(
+                    Record::TransactionLink(held.link),
+                    Some("ended_by"),
+                    Some(&json!(ended_by.0)),
+                    None,
+                )?;
+            }
         }
         Ok(changed || revived)
     }

@@ -1,8 +1,9 @@
 use super::{
-    AnswerSignInRequest, BankAccounts, BankAccountsRequest, ConnectBankRequest,
-    CorrectAccountRequest, CorrectedAccount, RemoveConnectionRequest, RepairConnectionRequest,
-    SignInAnswer, SignInRequest, account_name, answer_sign_in, bank_accounts, cancel_sign_in,
-    connect_bank, correct_account, remove_connection, repair_connection, sign_in,
+    AnswerSignInRequest, BankAccounts, BankAccountsRequest, CheckRemovalRequest,
+    ConnectBankRequest, CorrectAccountRequest, CorrectedAccount, RemoveConnectionRequest,
+    RepairConnectionRequest, SignInAnswer, SignInRequest, account_name, answer_sign_in,
+    bank_accounts, cancel_sign_in, check_remove_connection, connect_bank, correct_account,
+    remove_connection, repair_connection, sign_in,
 };
 use crate::bank_text::BankText;
 use crate::money::Cents;
@@ -18,7 +19,7 @@ use crate::storage::testing::{
 };
 use crate::storage::{
     self, AccountId, ConnectionId, DATABASE_FILE, Database, Ending, HeldConnection, NewSignIn,
-    Opened, SignInId, SignInKind, SignInState,
+    Opened, RemovableConnection, SignInId, SignInKind, SignInState,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,6 +30,16 @@ const LINK_TOKEN: &str = "sentinel-link-token";
 const ACCESS_TOKEN: &str = "sentinel-access-token";
 /// The address of the session the stand-in creates; it is shown to the owner, so it is no sentinel.
 const URL: &str = "https://hosted.plaid.example/link/placeholder-1";
+
+/// What the owner was shown of a connection, where a test does not look at it.
+fn shown() -> RemovableConnection {
+    RemovableConnection {
+        institution: None,
+        open_accounts: 0,
+        connected_at: now(),
+        removed: false,
+    }
+}
 
 struct Setup {
     _dir: tempfile::TempDir,
@@ -691,6 +702,7 @@ async fn agents_may_run_none_of_the_connect_commands() {
             agent(),
             RemoveConnectionRequest {
                 connection: ConnectionId(1),
+                shown: shown(),
             },
             &bank,
             now(),
@@ -746,12 +758,24 @@ fn the_requests_refuse_unknown_fields() {
     );
     let request = r#"{"connection": 1}"#;
     assert!(serde_json::from_str::<RepairConnectionRequest>(request).is_ok());
-    assert!(serde_json::from_str::<RemoveConnectionRequest>(request).is_ok());
+    assert!(serde_json::from_str::<CheckRemovalRequest>(request).is_ok());
+    assert!(serde_json::from_str::<RemoveConnectionRequest>(request).is_err());
     assert!(serde_json::from_str::<BankAccountsRequest>(request).is_ok());
     for request in [r#"{}"#, r#"{"connection": 1, "x": 1}"#] {
         assert!(serde_json::from_str::<RepairConnectionRequest>(request).is_err());
-        assert!(serde_json::from_str::<RemoveConnectionRequest>(request).is_err());
+        assert!(serde_json::from_str::<CheckRemovalRequest>(request).is_err());
         assert!(serde_json::from_str::<BankAccountsRequest>(request).is_err());
+    }
+    let removal = serde_json::to_value(RemoveConnectionRequest {
+        connection: ConnectionId(1),
+        shown: shown(),
+    })
+    .unwrap();
+    assert!(serde_json::from_value::<RemoveConnectionRequest>(removal.clone()).is_ok());
+    for part in ["", "/shown"] {
+        let mut removal = removal.clone();
+        removal.pointer_mut(part).unwrap()["x"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<RemoveConnectionRequest>(removal).is_err());
     }
     let correction = r#"{"connection": 1, "provider_account": "a", "from": 2"#;
     for (rest, to) in [
@@ -786,15 +810,28 @@ impl Setup {
         .await
     }
 
+    /// Removes `connection` as it is stored now.
     async fn remove(
         &self,
         bank: &Bank,
         connection: ConnectionId,
     ) -> Result<super::RemovedConnection, OpError> {
+        let check = CheckRemovalRequest { connection };
+        let shown = check_remove_connection(&self.database, Caller::Owner, check).await?;
+        self.remove_shown(bank, connection, shown).await
+    }
+
+    /// Removes `connection` after the owner was shown `shown`.
+    async fn remove_shown(
+        &self,
+        bank: &Bank,
+        connection: ConnectionId,
+        shown: RemovableConnection,
+    ) -> Result<super::RemovedConnection, OpError> {
         remove_connection(
             &self.database,
             Caller::Owner,
-            RemoveConnectionRequest { connection },
+            RemoveConnectionRequest { connection, shown },
             bank,
             now(),
         )
@@ -999,6 +1036,116 @@ async fn remove_calls_plaid_then_closes_the_accounts_in_one_owner_batch_and_a_se
     assert_eq!(batches(&setup.path).len(), 2);
     let again = setup.remove(&Bank::default(), connection).await.unwrap();
     assert!(!again.removed, "a removed connection needs no keys");
+}
+
+/// A restore or an update can change what a number stands for after the owner was shown it.
+#[tokio::test]
+async fn remove_of_a_connection_that_is_not_what_the_owner_was_shown_is_refused_before_plaid_is_called()
+ {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    add_account(&setup.path, connection, "account-checking-1");
+    let check = CheckRemovalRequest { connection };
+    let stored = check_remove_connection(&setup.database, Caller::Owner, check)
+        .await
+        .unwrap();
+    let fake = serve(vec![]).await;
+    let made = stored.connected_at;
+    for shown in [
+        RemovableConnection {
+            institution: Some("Another Bank".to_owned()),
+            ..stored.clone()
+        },
+        RemovableConnection {
+            open_accounts: stored.open_accounts + 1,
+            ..stored.clone()
+        },
+        RemovableConnection {
+            connected_at: made - jiff::SignedDuration::from_millis(1),
+            ..stored.clone()
+        },
+        RemovableConnection {
+            removed: true,
+            ..stored.clone()
+        },
+    ] {
+        let error = setup
+            .remove_shown(&bank_of(&fake), connection, shown.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "removal_not_confirmed", "{shown:?}");
+    }
+    assert!(fake.requests().is_empty());
+    assert_eq!(stored_connection(&setup.path, connection).removed_at, None);
+    assert!(!account_rows(&setup.path)[0].3);
+    assert_eq!(batches(&setup.path).len(), 1);
+}
+
+/// What a restore can put under the number of a connection while Plaid is asked to remove it.
+#[tokio::test]
+async fn a_removal_marks_only_the_connection_plaid_removed_when_a_restore_comes_in_between() {
+    for (restored, code) in [
+        ("another bank", Some("connection_replaced")),
+        ("no connection", Some("connection_replaced")),
+        ("the same bank with fewer accounts", None),
+    ] {
+        let setup = setup();
+        let folder = setup.path.with_file_name("saved");
+        let saved = async |minute: i64| {
+            let at = now() + jiff::SignedDuration::from_mins(minute);
+            setup.database.backup(&folder, at).await.unwrap()
+        };
+        let restore = async |backup: &std::path::Path, minute: i64| {
+            let at = now() + jiff::SignedDuration::from_mins(minute);
+            let lost = [ConnectionId(1)];
+            let restoring = setup.database.restore(backup, &folder, None, &lost, at);
+            restoring.await.unwrap();
+        };
+        let empty = saved(1).await;
+        let other = add_connection(&setup.path, "item-other", "sentinel-other-token");
+        add_account(&setup.path, other, "account-other");
+        let with_other = saved(2).await;
+        restore(&empty, 3).await;
+        let connection = add_connection(&setup.path, "item-shown", ACCESS_TOKEN);
+        assert_eq!(connection, other, "the number is used again");
+        add_account(&setup.path, connection, "account-shown");
+        let with_shown = saved(4).await;
+        add_account(&setup.path, connection, "account-added");
+        let backup = match restored {
+            "another bank" => with_other,
+            "no connection" => empty,
+            _ => with_shown,
+        };
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let fake = serve(vec![Reply::ok(fixture("item_remove.json")).once(&gate)]).await;
+        let bank = bank_of(&fake);
+        let meanwhile = async {
+            while fake.received() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            restore(&backup, 5).await;
+            let before = (account_rows(&setup.path), batches(&setup.path).len());
+            gate.notify_one();
+            before
+        };
+        let (removed, before) = tokio::join!(setup.remove(&bank, connection), meanwhile);
+        assert_eq!(fake.requests()[0].body["access_token"], ACCESS_TOKEN);
+        match code {
+            Some(code) => {
+                assert_eq!(removed.unwrap_err().code(), code, "{restored}");
+                let after = (account_rows(&setup.path), batches(&setup.path).len());
+                assert_eq!(after, before, "{restored}: nothing changes");
+            }
+            None => {
+                assert!(removed.unwrap().removed, "{restored}");
+                assert!(account_rows(&setup.path).iter().all(|account| account.3));
+            }
+        }
+        if restored == "another bank" {
+            assert_eq!(stored_connection(&setup.path, other).removed_at, None);
+        }
+    }
 }
 
 #[tokio::test]

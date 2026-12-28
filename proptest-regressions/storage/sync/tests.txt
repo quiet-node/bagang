@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 81468f085d0d346638f902ebff1007b5c2b550705e10fa619b86c378f220a721 # shrinks to steps = [Update([("t-2", Some(500)), ("t-3", Some(500))]), NewFeed, Update([("t-1", None), ("t-2", None)]), Update([("t-0", Some(500))]), Update([("t-1", Some(500)), ("t-3", Some(500))]), NewFeed, Update([("t-0", Some(500)), ("t-1", None), ("t-2", Some(500))]), Update([("t-2", None), ("t-0", None)]), Update([("t-2", Some(500))])]

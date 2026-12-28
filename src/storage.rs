@@ -66,7 +66,9 @@ pub(crate) use sync::{
     Applied, BankAccount, ConnectionId, ConnectionToken, LinkId, PolledConnection, RefusalId,
     SyncFailure, TransactionId,
 };
-pub(crate) use sync_status::{AccountStatus, LoadingConnection, Notices, StoppedConnection};
+pub(crate) use sync_status::{
+    AccountStatus, LoadingConnection, Notices, RemovableConnection, StoppedConnection,
+};
 #[cfg(test)]
 pub(crate) use undo::RULE_CHANGED;
 pub(crate) use upgrade::SCHEMA_VERSION;
@@ -268,6 +270,9 @@ pub(crate) enum StorageError {
     /// No provider connection has this identifier.
     #[error("no bank connection has this identifier")]
     ConnectionNotFound,
+    /// The connection under this identifier is no longer the one its removal was confirmed for, because a restore replaced it (ADR-0013 decision 13).
+    #[error("another connection, or none, has this identifier now")]
+    ConnectionReplaced,
     /// The provider connection was removed (ADR-0013 decision 13).
     #[error("the bank connection was removed")]
     ConnectionRemoved,
