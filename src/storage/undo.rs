@@ -175,17 +175,7 @@ impl Journal<'_> {
     ///
     /// A rule the batch made leaves force, and every transaction whose current category it set returns to the work queue, a later one included (ADR-0004 decision 7). A transaction whose category carried over from one the batch set, directly or through other transactions it carried over to, follows it (ADR-0023 decision 28, ADR-0006 decision 11). An undo that would bring back a rule out of force, or a category no longer offered, is refused, and the caller's error rolls the whole batch back.
     pub(crate) fn undo(&mut self, target: BatchId) -> Result<Undone, StorageError> {
-        let found: Option<(String, String, Option<i64>)> = self
-            .tx
-            .query_row(
-                "SELECT actor, operation, undone_by_batch_id FROM batches WHERE id = ?1",
-                params![target.0],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let Some((actor, operation, undone_by)) = found else {
-            return Err(StorageError::BatchNotFound(target));
-        };
+        let (actor, operation, undone_by) = self.batch_to_undo(target)?;
         if actor != "agent" || !AGENT_CHANGES.iter().any(|made| made.name() == operation) {
             return Err(StorageError::BatchNotUndoable {
                 batch: target,
@@ -218,6 +208,21 @@ impl Journal<'_> {
             params![self.batch.0, target.0],
         )?;
         Ok(undone)
+    }
+
+    /// The actor and the operation of `target`, and the batch that undid it, if one did. Only a batch older than this one exists for an undo: this batch already has its row, so its own number is not found, like any other number that no batch had before.
+    pub(super) fn batch_to_undo(
+        &self,
+        target: BatchId,
+    ) -> Result<(String, String, Option<i64>), StorageError> {
+        self.tx
+            .query_row(
+                "SELECT actor, operation, undone_by_batch_id FROM batches WHERE id = ?1 AND id < ?2",
+                params![target.0, self.batch.0],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or(StorageError::BatchNotFound(target))
     }
 
     /// Gives back what `changes`, the entries of `target` on rules and transactions, set, in this batch: each rule's category with every transaction the rule still sets, then each transaction, and each transaction a category carried over to from one of them (ADR-0003 decision 5, ADR-0004 decisions 7 and 11). A record changed since is left as it is and reported.
