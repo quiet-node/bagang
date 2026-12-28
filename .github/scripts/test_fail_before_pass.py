@@ -331,7 +331,25 @@ HEAD_BUILD, OLD_BUILD_OF_SUB, OLD_BUILD = '*"/repo "*', '*"/old "*"sub("*', '*"/
 STUB_THEN_FIX = [{"src/lib.rs": SUB_STUB_LIB}, {"src/lib.rs": SUB_FIXED_LIB, "src/tests.rs": SUB_TEST}]
 
 # Each case: name, commits on the branch (each {path: text}), environment, expected code of run_case, text the output must hold.
+# Names that git prints in quotes unless it is asked for -z, and a test that reads the files with these names.
+QUOTED_NAMES = ["tests/café.txt", 'tests/a"b.txt', "tests/a\\b.txt"]
+READS_QUOTED_NAMES = TESTS + """
+#[test]
+fn reads_its_files() {
+    for name in ["tests/café.txt", "tests/a\\"b.txt", "tests/a\\\\b.txt"] {
+        assert_eq!(std::fs::read_to_string(name).unwrap(), "1");
+    }
+}
+"""
+
 E2E_CASES = [
+    ("a change of files whose names git quotes is judged", [dict.fromkeys(QUOTED_NAMES, "1")], {"PR_BRANCH": "fix/1-add"},
+     1, "adds no test"),
+    ("a changed file name with a control character stops the check", [{"tests/a\nb.txt": "1"}], {"PR_BRANCH": "fix/1-add"},
+     2, "holds a control character: 'tests/a\\nb.txt'"),
+    ("test files whose names git quotes are copied to the old side",
+     [{**dict.fromkeys(QUOTED_NAMES, "1"), "src/tests.rs": READS_QUOTED_NAMES}], {"PR_BRANCH": "fix/1-add"},
+     1, "the test passes on the old code"),
     ("a fix whose new test fails on the old code",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add"}, 0, "| fail/fail | pass/pass |"),
     ("a new test that passes on the old code",

@@ -53,7 +53,7 @@ and the step.
 The script needs Python 3.12 or later.
 
 Exit codes: 0 when the check passes or skips, 1 when it refuses the pull request,
-2 when the check could not run.
+2 when the check could not run, also when the name of a changed file under src/ or tests/ holds a control character.
 """
 
 import contextlib
@@ -74,6 +74,7 @@ RUNS = 2
 TEST_TIMEOUT = int(os.environ.get("TEST_TIMEOUT", "120"))
 TEST_FILES = re.compile(r"^(?:src/(?:.+/)?tests\.rs|tests/.+)$")
 CODE_FILES = re.compile(r"^(?:src|tests)/")
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # Git attributes that merge a conflicting document by keeping the lines of both versions.
 DOCUMENT_ATTRIBUTES = "*.md merge=union\n/src/** !merge\n"
 RESULT = re.compile(
@@ -446,7 +447,7 @@ def declare_tests_module(directory, path):
 
 def copy_head_tests(repo, head, directory):
     """Copy the head's test files onto the worktree at directory."""
-    for path in git(repo, "ls-tree", "-r", "--name-only", head).split("\n"):
+    for path in git_fields(repo, "ls-tree", "-r", "-z", "--name-only", head):
         if TEST_FILES.match(path):
             target = checkout_path(directory, path)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -516,7 +517,10 @@ def main():
     folder = None
     try:
         merge_base = git(repo, "merge-base", base, head).strip()
-        changed = git(repo, "diff", "--name-only", f"{merge_base}...{head}").split("\n")
+        changed = git_fields(repo, "diff", "-z", "--name-only", f"{merge_base}...{head}")
+        for name in changed:
+            if CODE_FILES.match(name) and CONTROL.search(name):
+                raise CheckError(f"a changed file name holds a control character: {name!r}")
         tickets = ticket_labels(body)
         # The token only reads the labels; the pull request's build scripts and tests never get it.
         for name in TOKENS:

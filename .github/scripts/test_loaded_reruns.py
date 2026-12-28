@@ -124,7 +124,7 @@ def git(repo, *args):
     ).stdout
 
 
-def run_case(source, environment, base="main", flags=()):
+def run_case(source, environment, base="main", flags=(), path="src/lib.rs"):
     """Build the case in a fresh repository and return the check's exit code, output, and runs of each test."""
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "repo"
@@ -135,8 +135,9 @@ def run_case(source, environment, base="main", flags=()):
         git(repo, "commit", "-q", "-m", "base")
         git(repo, "checkout", "-q", "-b", "change")
         if source is not None:
-            (repo / "src/lib.rs").write_text(source)
-        git(repo, "commit", "-q", "--allow-empty", "-am", "change")
+            (repo / path).write_text(source)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "--allow-empty", "-m", "change")
         fake = Path(tmp) / "cargo"
         fake.write_text(FAKE_CARGO)
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
@@ -166,10 +167,28 @@ def main():
     for name, source, environment, expected, runs_expected, text in CASES:
         code, output, runs = run_case(source, environment)
         report(name, expected, code, output, code == expected and runs == runs_expected and text in output)
+    # Names that git quotes, or ends with a tab, in the lines of a diff, and one it would read as a pattern.
+    for path in ("src/café.rs", "src/two words.rs", 'src/a"b.rs', "src/a\\b.rs", ":x.rs"):
+        code, output, runs = run_case(NEW_TIMED, {}, path=path)
+        report(f"a timed test in a new file {path!r} is rerun", 0, code, output, code == 0 and runs == {"mod_a::tests::new_test": 20})
+    for what, path, shown in [("a control character", "##[x\r.rs", "'#\\#[x\\r.rs'"), ("a byte that is not UTF-8", "src/a\udcff.rs", "'src/a\\\\xff.rs'")]:
+        code, output, _ = run_case(NEW_TIMED, {}, path=path)
+        report(f"a changed file name with {what} stops the rerun", 2, code, output,
+               code == 2 and f"holds a control character or is not UTF-8: {shown}" in output)
     code, output, runs = run_case(with_added(NEW_TIMED), {}, flags=("--select-only",))
     report("selecting only runs nothing", 0, code, output, code == 0 and runs == {} and output.strip() == "new_test")
     code, output, _ = run_case(None, {}, base="0" * 40)
-    report("unknown base commit", 2, code, output, code == 2)
+    report("unknown base commit", 2, code, output, code == 2 and "could not read the change: fatal:" in output)
+    with tempfile.TemporaryDirectory() as tmp:
+        git(tmp, "init", "-q")
+        (Path(tmp) / "a.rs").write_text(NEW_TIMED)
+        git(tmp, "add", "-A")
+        git(tmp, "commit", "-q", "-m", "base")
+        git(tmp, "rm", "-q", "a.rs")
+        git(tmp, "commit", "-q", "-m", "change")
+        gone = subprocess.run([sys.executable, str(CHECK), "HEAD~1", "HEAD"], cwd=tmp, capture_output=True, text=True)
+        report("a deleted Rust file is not read", 0, gone.returncode, gone.stdout + gone.stderr,
+               gone.returncode == 0 and "Nothing to rerun" in gone.stdout)
     print(f"{total - failures} of {total} cases passed.")
     return 1 if failures else 0
 
