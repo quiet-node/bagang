@@ -5024,22 +5024,25 @@ fn a_purchase_sent_again_stays_apart_from_one_that_an_earlier_feed_sent_with_it(
 /// `t-3`, an earlier name of `t-2`, has its reports on two copies, and the withdrawal of `t-2` ends both.
 #[test]
 fn a_purchase_under_an_earlier_name_with_reports_on_two_copies_is_counted_when_it_comes_back() {
-    assert_counted(
+    let sender = assert_counted(
         "t-1, t-3 | NEW | t-0, t-1 | NEW | t-0, t-3 | NEW | t-1, t-0@600, t-2 | t-0, t-1, x t-2 | NEW | x t-0 | t-3",
         &[2, 2, 2, 3, 2, 1, 2],
     );
+    assert_eq!(sender.amounts(), [500; 2]);
 }
 
 #[test]
 fn a_purchase_of_a_removed_connection_comes_back_with_the_report_that_ended_on_another_copy() {
-    assert_counted(
+    let sender = assert_counted(
         "p0, p1, p2, p3 | REMOVE | t-0@600, t-1, t-2 | NEW | t-0, t-3, t-4 | x t-0 | t-0",
         &[4, 5, 4, 3, 4],
     );
-    assert_counted(
+    assert_eq!(sender.amounts(), [500; 4]);
+    let sender = assert_counted(
         "p0, p1, p2, p3 | REMOVE | t-0@600, t-1, t-2 | NEW | t-3 | t-4 | x t-3 | t-0 | t-3 | x t-0, x t-4 | t-0, t-4",
         &[4, 5, 5, 5, 4, 3, 4, 2, 4],
     );
+    assert_eq!(sender.amounts(), [500; 4]);
 }
 
 #[test]
@@ -5048,6 +5051,7 @@ fn a_purchase_sent_again_brings_back_the_report_of_an_earlier_name_on_another_co
         "t-3, t-0 | NEW | t-1@600, t-2 | NEW | t-1, t-0 | x t-1 | t-1",
         &[2, 3, 2, 1, 2],
     );
+    assert_eq!(sender.amounts(), [500; 2]);
     let live = sender.live_reports();
     assert!(live.contains(&"account-1-0 t-3".to_owned()), "{live:?}");
 }
@@ -5066,10 +5070,11 @@ fn a_withdrawal_ends_one_of_two_purchases_that_share_a_copy() {
 /// The first feed sent `C` and `A` together, so both are counted once `C` is back.
 #[test]
 fn a_withdrawal_ends_every_report_of_an_earlier_name() {
-    assert_counted(
+    let sender = assert_counted(
         "C, A | NEW | B, A | NEW | B, C | NEW | B@600, A, X | x X | NEW | C",
         &[2, 2, 2, 3, 2, 3],
     );
+    assert_eq!(sender.amounts(), [500, 500, 600]);
 }
 
 #[test]
