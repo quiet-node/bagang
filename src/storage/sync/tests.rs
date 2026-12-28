@@ -5868,3 +5868,50 @@ fn a_purchase_sent_and_withdrawn_in_one_update_keeps_its_earlier_category() {
         );
     }
 }
+
+/// The bank sends its last update again. No batch, journal entry, link or purchase is written, also when an older feed or a removed connection reported the purchase before.
+#[test]
+fn an_update_that_sends_and_withdraws_a_purchase_changes_nothing_the_second_time() {
+    let written = |sender: &Sender| -> [i64; 4] {
+        let conn = sender.setup.raw();
+        [
+            "batches",
+            "journal_entries",
+            "transaction_links",
+            "transactions",
+        ]
+        .map(|table| {
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        })
+    };
+    for (before, update) in [
+        ("", "b, d, x b"),
+        ("", "b, d & x b"),
+        ("b | NEW", "b, x b"),
+        ("b | NEW", "b & x b"),
+        ("b | x b | NEW", "b, d, x b"),
+        ("b | NEW | b | NEW", "b, d & x b"),
+        ("b | NEW | b@600 | x b | NEW", "b, x b"),
+        ("b, d | REMOVE | b | NEW", "b, d, x b"),
+        ("a | NEW | c | x c", "c, a, x a"),
+        ("b | NEW | b | x b", "b, x b"),
+    ] {
+        let mut sender = Sender::new();
+        if !before.is_empty() {
+            sender.play(before);
+        }
+        let counted = sender.play(update);
+        let first = (written(&sender), sender.live_reports());
+        for _ in 0..2 {
+            assert_eq!(sender.play(update), counted, "{before} | {update}");
+            assert_eq!(
+                (written(&sender), sender.live_reports()),
+                first,
+                "{before} | {update}"
+            );
+        }
+    }
+}
