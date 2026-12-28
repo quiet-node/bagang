@@ -206,6 +206,40 @@ pub(crate) fn add_connection(
     super::ConnectionId(conn.last_insert_rowid())
 }
 
+/// Adds a provider connection in the Sandbox, made at `connected_at`, with `accounts` open accounts of `institution`, and returns its identifier.
+pub(crate) fn add_bank(
+    path: &Path,
+    provider_item: &str,
+    institution: Option<&str>,
+    accounts: usize,
+    connected_at: i64,
+) -> super::ConnectionId {
+    let mut conn = Connection::open(path).unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO batches (created_at, actor, operation) VALUES (?1, 'owner', 'connect_bank')",
+        [connected_at],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id)
+         VALUES ('sandbox', ?1, 'sentinel-access-token', last_insert_rowid())",
+        [provider_item],
+    )
+    .unwrap();
+    let connection = tx.last_insert_rowid();
+    for number in 0..accounts {
+        tx.execute(
+            "INSERT INTO accounts (name, institution, provider_account, provider_connection_id)
+             VALUES ('Checking', ?1, ?2, ?3)",
+            rusqlite::params![institution, format!("{provider_item}-{number}"), connection],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    super::ConnectionId(connection)
+}
+
 /// Adds an account of `connection` whose provider identifier is `provider_account`.
 pub(crate) fn add_account(
     path: &Path,

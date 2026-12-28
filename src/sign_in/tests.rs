@@ -1182,7 +1182,14 @@ async fn no_token_or_key_appears_in_a_log_line_answer_or_error_of_a_repair_or_a_
     ])
     .await;
     let bank = Bank::new(Some(fake.client()));
-    let remove = || crate::ops::RemoveConnectionRequest { connection };
+    let check = crate::ops::CheckRemovalRequest { connection };
+    let shown = crate::ops::check_remove_connection(&setup.database, Caller::Owner, check)
+        .await
+        .unwrap();
+    let remove = || crate::ops::RemoveConnectionRequest {
+        connection,
+        shown: shown.clone(),
+    };
     let error = crate::ops::remove_connection(
         &setup.database,
         Caller::Owner,
@@ -2348,10 +2355,17 @@ async fn a_removed_connection_does_not_block_a_new_sign_in_at_its_bank() {
     let setup = setup();
     let first = setup.connected_bank().await;
     let fake = serve(vec![removed()]).await;
+    let check = crate::ops::CheckRemovalRequest { connection: first };
+    let shown = crate::ops::check_remove_connection(&setup.database, Caller::Owner, check)
+        .await
+        .unwrap();
     remove_connection(
         &setup.database,
         Caller::Owner,
-        RemoveConnectionRequest { connection: first },
+        RemoveConnectionRequest {
+            connection: first,
+            shown,
+        },
         &Bank::new(Some(fake.client())),
         jiff::Timestamp::now(),
     )

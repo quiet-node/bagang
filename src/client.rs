@@ -12,9 +12,9 @@ use crate::ops::{
     CloseAccountRequest, ConnectBankRequest, CorrectAccountRequest, CreateAccountRequest,
     CreateKeyRequest, EditCategoriesRequest, ExcludeImportRequest, FindRequest, HistoryRequest,
     ImportCsvRequest, ImportOfxRequest, ListAccountsRequest, ListKeysRequest, OpError,
-    OverviewRequest, RemoveConnectionRequest, RemoveKeyRequest, RepairConnectionRequest,
-    RestoreRequest, SetPlaidKeysRequest, SignInAnswer, SignInRequest, StatusRequest,
-    SyncStatusRequest, VERSION, WorkQueueRequest,
+    OverviewRequest, RemoveKeyRequest, RepairConnectionRequest, RestoreRequest,
+    SetPlaidKeysRequest, SignInAnswer, SignInRequest, StatusRequest, SyncStatusRequest, VERSION,
+    WorkQueueRequest,
 };
 use crate::plaid::Environment;
 use crate::secret::Secret;
@@ -31,6 +31,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 mod category_requests;
+mod removal;
 
 pub(crate) use category_requests::request;
 
@@ -65,15 +66,11 @@ pub(crate) async fn restore(
 ) -> anyhow::Result<ExitCode> {
     let stdin = std::io::stdin();
     let stderr = std::io::stderr();
-    let terminals = Terminals {
-        input: rustix::termios::isatty(&stdin),
-        prompts: rustix::termios::isatty(&stderr),
-    };
     restore_asking(
         settings,
         file,
         yes,
-        terminals,
+        Terminals::of(&stdin, &stderr),
         &mut stdin.lock(),
         &mut stderr.lock(),
         &mut std::io::stdout(),
@@ -110,7 +107,7 @@ async fn restore_asking(
             .iter()
             .map(|lost| lost.id)
             .collect();
-        if !confirmed(&notice, yes, terminals, input, prompts)? {
+        if !confirmed(&RESTORE, &notice, yes, terminals, input, prompts)? {
             let error = OpError::RestoreLosesConnections { connections: lost };
             writeln!(answers, "{}", refusal(&error))?;
             return Ok(ExitCode::from(ENGINE_ERROR));
@@ -127,6 +124,32 @@ struct Terminals {
     prompts: bool,
 }
 
+impl Terminals {
+    fn of(stdin: &std::io::Stdin, stderr: &std::io::Stderr) -> Self {
+        Self {
+            input: rustix::termios::isatty(stdin),
+            prompts: rustix::termios::isatty(stderr),
+        }
+    }
+}
+
+/// What [`confirmed`] says for one command, besides its notice.
+struct Question {
+    /// The question asked at a terminal.
+    asked: &'static str,
+    /// What follows any answer but yes.
+    declined: &'static str,
+    /// What the command says when it cannot ask.
+    no_terminal: &'static str,
+}
+
+/// The question of `bagang restore`.
+const RESTORE: Question = Question {
+    asked: RESTORE_QUESTION,
+    declined: NOT_RESTORED,
+    no_terminal: NO_TERMINAL,
+};
+
 /// The question asked before a restore that loses provider connections.
 const RESTORE_QUESTION: &str =
     "Restore anyway, and lose these connections? Answer yes or no [no]: ";
@@ -137,8 +160,9 @@ const NOT_RESTORED: &str = "Nothing was restored; the database is as it was.";
 /// What the command says when it cannot ask, because standard input or standard error is not a terminal.
 const NO_TERMINAL: &str = "Standard input or standard error is not a terminal, so the command cannot ask, and nothing was restored. To restore and lose these connections, run the command again with --yes.";
 
-/// Writes `notice` on `prompts`, then decides whether the restore runs: with `yes`, it runs with no question; unless both `input` and `prompts` are terminals, it does not, and `input` is never read; at a terminal, it asks once, and runs only on the answer yes, in any letter case, with white space around it ignored. Any other answer, an empty one, or the end of the input is no.
+/// Writes `notice` on `prompts`, then decides whether the command runs: with `yes`, it runs with no question; unless both `input` and `prompts` are terminals, it does not, and `input` is never read; at a terminal, it asks once, and runs only on the answer yes, in any letter case, with white space around it ignored. Any other answer, an empty one, or the end of the input is no.
 fn confirmed(
+    question: &Question,
     notice: &str,
     yes: bool,
     terminals: Terminals,
@@ -150,18 +174,21 @@ fn confirmed(
         return Ok(true);
     }
     if !(terminals.input && terminals.prompts) {
-        writeln!(prompts, "{NO_TERMINAL}")?;
+        writeln!(prompts, "{}", question.no_terminal)?;
         return Ok(false);
     }
-    write!(prompts, "{RESTORE_QUESTION}")?;
+    write!(prompts, "{}", question.asked)?;
     prompts.flush()?;
-    let mut answer = String::new();
-    if input.read_line(&mut answer)? == 0 {
+    // Read as bytes: an answer that is not valid text is an answer other than yes, not a failure.
+    let mut answer = Vec::new();
+    if input.read_until(b'\n', &mut answer)? == 0 {
         writeln!(prompts)?;
     }
-    let confirmed = answer.trim().eq_ignore_ascii_case("yes");
+    let confirmed = String::from_utf8_lossy(&answer)
+        .trim()
+        .eq_ignore_ascii_case("yes");
     if !confirmed {
-        writeln!(prompts, "{NOT_RESTORED}")?;
+        writeln!(prompts, "{}", question.declined)?;
     }
     Ok(confirmed)
 }
@@ -294,7 +321,7 @@ pub(crate) async fn account(
 
 /// Runs `bagang bank keys`, `connect`, `cancel`, `repair`, `remove`, or `accounts`, owner commands, as [`status`] does.
 ///
-/// `keys` asks for the environment and the two keys on the terminal, without showing the keys as they are typed, and sends them to the server, which checks them with Plaid and stores them only when they work (ADR-0007 decisions 1 and 3). `connect` runs as [`connect`] says, `repair` as [`repair`] says, and `accounts` as [`bank_accounts`] says.
+/// `keys` asks for the environment and the two keys on the terminal, without showing the keys as they are typed, and sends them to the server, which checks them with Plaid and stores them only when they work (ADR-0007 decisions 1 and 3). `connect` runs as [`connect`] says, `repair` as [`repair`] says, `accounts` as [`bank_accounts`] says, and `remove` asks first, as [`removal::remove`] says.
 pub(crate) async fn bank(settings: &Settings, command: BankCommand) -> anyhow::Result<ExitCode> {
     match command {
         BankCommand::Keys => {
@@ -307,11 +334,8 @@ pub(crate) async fn bank(settings: &Settings, command: BankCommand) -> anyhow::R
             owner_command(settings, "cancel_sign_in", &request).await
         }
         BankCommand::Repair { connection } => repair(settings, connection).await,
-        BankCommand::Remove { connection } => {
-            let request = RemoveConnectionRequest {
-                connection: ConnectionId(connection),
-            };
-            owner_command(settings, "remove_connection", &request).await
+        BankCommand::Remove { connection, yes } => {
+            removal::remove(settings, ConnectionId(connection), yes).await
         }
         BankCommand::Accounts { connection } => {
             bank_accounts(
@@ -537,16 +561,16 @@ struct SupplyingConnection {
     removed_at: Option<String>,
 }
 
+/// How a bank is named whose accounts hold no name of it.
+const NO_BANK_NAME: &str = "a bank with no name";
+
 /// What `bagang bank connect` says before it opens a sign-in: each live connection of `accounts` with its bank, and what a second sign-in there can do. `None` when no bank is connected.
 fn connected_notice(accounts: &[SuppliedAccount]) -> Option<String> {
-    let banks: std::collections::BTreeMap<ConnectionId, &str> = accounts
+    let banks: std::collections::BTreeMap<ConnectionId, String> = accounts
         .iter()
         .filter_map(|account| {
             let connection = account.connection.as_ref()?;
-            let bank = account
-                .institution
-                .as_deref()
-                .unwrap_or("a bank with no name");
+            let bank = shown_bank(account.institution.as_deref());
             connection
                 .removed_at
                 .is_none()
@@ -558,7 +582,7 @@ fn connected_notice(accounts: &[SuppliedAccount]) -> Option<String> {
     }
     let mut notice = String::from("These banks are already connected:\n");
     for (connection, bank) in banks {
-        notice.push_str(&format!("connection {}: {}\n", connection.0, shown(bank)));
+        notice.push_str(&format!("connection {}: {}\n", connection.0, bank));
     }
     notice.push_str("A second sign-in at one of them can break its connection, and is refused when Plaid says it is the same bank. To sign in again there, run bagang bank repair <connection> instead. If the repair does not help, leave the bank connected: its posted purchases stay counted, and bagang sync-status --owner shows its state. One more account of that bank cannot be shared in this version.");
     Some(notice)
@@ -791,6 +815,16 @@ fn escaped(json: &str) -> String {
         }
     }
     line
+}
+
+/// The bank `institution` as [`shown`] on the terminal, or [`NO_BANK_NAME`] when that leaves no name to read.
+fn shown_bank(institution: Option<&str>) -> String {
+    let name = shown(institution.unwrap_or_default());
+    if name.contains(char::is_alphanumeric) {
+        name
+    } else {
+        NO_BANK_NAME.to_owned()
+    }
 }
 
 /// Asks on `prompts`, for each new account with closed matches, whether it is one of them, and reads the answers from `input`, a line each. One match is answered y or n; several are answered by number, or n for a new account. A question is asked again until its answer is one of those.

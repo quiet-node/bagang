@@ -2222,18 +2222,20 @@ fn removing_a_connection_ends_its_waiting_repair_so_a_connect_can_start() {
 }
 
 #[test]
-fn removing_a_connection_that_does_not_exist_is_refused_and_saves_nothing() {
+fn removing_a_connection_that_does_not_exist_or_is_another_one_is_refused_and_saves_nothing() {
     let setup = setup();
-    let error = setup
-        .database
-        .remove_connection(ConnectionId(99), now(1))
-        .blocking_recv()
-        .unwrap()
-        .unwrap_err();
-    assert!(
-        matches!(error, crate::storage::StorageError::ConnectionNotFound),
-        "{error}"
-    );
+    for connection in [ConnectionId(99), setup.connection] {
+        let error = setup
+            .database
+            .remove_item(connection, "item-another".to_owned(), now(1))
+            .blocking_recv()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::storage::StorageError::ConnectionReplaced),
+            "{error}"
+        );
+    }
     assert_eq!(batches(path(&setup)).len(), 1);
 }
 
@@ -2280,6 +2282,49 @@ fn a_connection_s_token_is_read_with_whether_it_was_removed() {
         .unwrap();
     assert!(read(setup.connection).unwrap().removed);
     assert!(read(ConnectionId(99)).is_none());
+}
+
+#[test]
+fn what_a_removal_would_end_is_read_with_its_bank_its_open_accounts_and_when_it_was_made() {
+    let setup = setup();
+    let path = setup.database.path().to_path_buf();
+    let read = |id: ConnectionId| {
+        setup
+            .database
+            .read(move |reader| reader.removable_connection(id))
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+    };
+    let add = |item: &str, institution, accounts, connected_at| {
+        crate::storage::testing::add_bank(&path, item, institution, accounts, connected_at)
+    };
+    let named = add(
+        "item-named",
+        Some("First Platypus Bank"),
+        2,
+        1_765_000_000_001,
+    );
+    let empty = add("item-empty", None, 0, 1_765_000_000_002);
+    let expected = |institution: Option<&str>, open_accounts, connected_at, removed| {
+        Some(crate::storage::RemovableConnection {
+            institution: institution.map(str::to_owned),
+            open_accounts,
+            connected_at: Timestamp::from_millisecond(connected_at).unwrap(),
+            removed,
+        })
+    };
+    let bank = Some("First Platypus Bank");
+    assert_eq!(read(named), expected(bank, 2, 1_765_000_000_001, false));
+    assert_eq!(read(empty), expected(None, 0, 1_765_000_000_002, false));
+    assert_eq!(read(ConnectionId(99)), None);
+    setup
+        .database
+        .remove_gone_connection(named, now(1))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(read(named), expected(bank, 0, 1_765_000_000_001, true));
 }
 
 #[test]

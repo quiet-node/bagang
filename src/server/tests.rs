@@ -192,6 +192,13 @@ async fn each_code_has_its_status() {
             },
             StatusCode::CONFLICT,
         ),
+        (
+            OpError::RemovalNotConfirmed {
+                connection: crate::storage::ConnectionId(4),
+            },
+            StatusCode::CONFLICT,
+        ),
+        (OpError::ConnectionReplaced, StatusCode::CONFLICT),
         (OpError::UnknownOperation, StatusCode::NOT_FOUND),
         (OpError::HostRefused, StatusCode::FORBIDDEN),
         (OpError::OriginRefused, StatusCode::FORBIDDEN),
