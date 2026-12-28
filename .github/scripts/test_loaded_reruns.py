@@ -179,16 +179,30 @@ def main():
     ]:
         code, output, runs = run_case(source, {}, path="src/a.rs", attributes=attributes)
         report(f"a timed test in {name} is rerun", 0, code, output, code == 0 and runs == {"mod_a::tests::new_test": 20})
+    # git's own error names the submodule that has no address, and here that name holds `##[` on a later line.
+    modules = '[submodule "a"]\n path = a\n[submodule "../##[error]forged"]\n path = b\n[submodule "q"]\n path\n'
+    with tempfile.TemporaryDirectory() as tmp:
+        git(tmp, "init", "-q")
+        git(tmp, "commit", "-q", "--allow-empty", "-m", "base")
+        (Path(tmp) / ".gitmodules").write_text(modules)
+        git(tmp, "add", ".gitmodules")
+        git(tmp, "update-index", "--add", "--cacheinfo", "160000," + "1" * 40 + ",x.rs")
+        git(tmp, "commit", "-q", "-m", "change")
+        failed = subprocess.run([sys.executable, str(CHECK), "--select-only", "HEAD~1", "HEAD"], cwd=tmp, capture_output=True, text=True)
+        shown = failed.stderr.splitlines()
+        report("a git error that quotes the pull request starts no command for GitHub", 2, failed.returncode, failed.stdout + failed.stderr,
+               failed.returncode == 2 and "##[" not in failed.stderr and len(shown) > 1 and all(line.startswith("| ") for line in shown[1:]))
     with tempfile.TemporaryDirectory() as tmp:
         git(tmp, "init", "-q")
         (Path(tmp) / "src").mkdir()
+        (Path(tmp) / "other").mkdir()
         (Path(tmp) / "src/é a.rs").write_text(NEW_TIMED)
         git(tmp, "add", "-A")
         git(tmp, "commit", "-q", "-m", "base")
         for what, step, folder in [
             ("a changed line in a file with an unusual name", "change", "."),
             ("a renamed file with an unusual name", "rename", "."),
-            ("a run from a folder below the root", "none", "src"),
+            ("a run from another folder than the changed file's", "none", "other"),
         ]:
             if step == "change":
                 (Path(tmp) / "src/é a.rs").write_text(NEW_TIMED.replace("from_millis(1)", "from_millis(2)"))

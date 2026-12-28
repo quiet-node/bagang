@@ -183,8 +183,9 @@ def changed_lines(base, head):
     """Return {path: set of changed line numbers in head} of the Rust files that differ from the merge base."""
     span = f"{base}...{head}"
     # With -z each name is exact; in the lines of a diff git quotes some names, and ends others with a tab.
+    # `:(top)` counts from the root, so the folder the script runs in does not change the list.
     listing = subprocess.run(
-        ["git", "diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", span, "--", "*.rs"], capture_output=True
+        ["git", "diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", span, "--", ":(top)*.rs"], capture_output=True
     )
     if listing.returncode != 0:
         raise ValueError(listing.stderr.decode("utf-8", "replace").strip())
@@ -192,8 +193,7 @@ def changed_lines(base, head):
     for name in listing.stdout.split(b"\0")[:-1]:
         path = name.decode("utf-8", "backslashreplace")
         if CONTROL.search(path) or path.encode() != name:
-            shown = repr(path).replace("##[", "#\\#[")  # GitHub reads `##[` as a command anywhere in a line.
-            raise ValueError(f"a changed file name holds a control character or is not UTF-8: {shown}")
+            raise ValueError(f"a changed file name holds a control character or is not UTF-8: {path!r}")
         # --text reads a file that git takes for binary, and the name counts from the root and is no pattern.
         diff = git("diff", "-U0", "--text", "--no-renames", "--no-ext-diff", span, "--", f":(top,literal){path}")
         for line in diff.split("\n"):
@@ -263,7 +263,10 @@ def main(argv):
         names = selected_tests(base, head)
     except (subprocess.CalledProcessError, ValueError) as error:
         # A workflow captures the standard output as the list of names, so only the error stream reaches its log.
-        print(f"::error::The loaded rerun could not read the change: {getattr(error, 'stderr', None) or error}", file=sys.stderr)
+        # git's text can quote the pull request: no line after the first may start a command for GitHub, and GitHub
+        # reads `##[` as one anywhere in a line.
+        reason = "\n| ".join(str(getattr(error, "stderr", None) or error).splitlines()).replace("##[", "#\\#[")
+        print(f"::error::The loaded rerun could not read the change: {reason}", file=sys.stderr)
         return 2
     if select_only:
         print("\n".join(names))
