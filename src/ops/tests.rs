@@ -128,6 +128,7 @@ fn every_error() -> Vec<OpError> {
             code: PlaidCode::parse("INVALID_API_KEYS"),
         },
         OpError::PlaidUnreachable,
+        OpError::PlaidTrialConnectionLimit,
         OpError::PlaidEnvironmentMismatch {
             held: Environment::Sandbox,
         },
@@ -298,6 +299,7 @@ fn every_error() -> Vec<OpError> {
             | OpError::PlaidOnly => {}
             OpError::PlaidKeysRefused { .. }
             | OpError::PlaidUnreachable
+            | OpError::PlaidTrialConnectionLimit
             | OpError::PlaidEnvironmentMismatch { .. } => {}
             OpError::PlaidKeysMissing
             | OpError::SignInWaiting { .. }
@@ -411,6 +413,7 @@ fn codes_are_stable() {
             "plaid_keys_missing",
             "plaid_keys_refused",
             "plaid_only",
+            "plaid_trial_connection_limit",
             "plaid_unreachable",
             "request_too_large",
             "restore_loses_connections",
