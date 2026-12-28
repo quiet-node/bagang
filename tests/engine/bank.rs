@@ -434,10 +434,14 @@ fn the_owner_socket_answers_each_connect_command_with_its_code() {
         ("check_remove_connection", "{}", "invalid_request"),
         (
             "remove_connection",
-            r#"{"connection": 1}"#,
+            r#"{"connection": 1, "shown": {"institution": null, "open_accounts": 0, "connected_at": "2026-12-01T00:00:00Z", "removed": false}}"#,
             "connection_not_found",
         ),
-        ("remove_connection", "{}", "invalid_request"),
+        (
+            "remove_connection",
+            r#"{"connection": 1}"#,
+            "invalid_request",
+        ),
         (
             "bank_accounts",
             r#"{"connection": 1}"#,

@@ -1551,7 +1551,7 @@ async fn run(
             super::check_remove_connection(
                 database,
                 caller,
-                super::RemoveConnectionRequest { connection },
+                super::CheckRemovalRequest { connection },
             )
             .await
             .map(drop)
@@ -1568,10 +1568,14 @@ async fn run(
             )])
             .await;
             let bank = crate::plaid::Bank::new(Some(fake.client()));
+            let check = super::CheckRemovalRequest { connection };
+            let shown = super::check_remove_connection(database, Caller::Owner, check)
+                .await
+                .unwrap();
             super::remove_connection(
                 database,
                 caller,
-                super::RemoveConnectionRequest { connection },
+                super::RemoveConnectionRequest { connection, shown },
                 &bank,
                 now,
             )

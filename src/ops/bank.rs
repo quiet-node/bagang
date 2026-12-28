@@ -33,11 +33,19 @@ pub(crate) struct RepairConnectionRequest {
     pub(crate) connection: ConnectionId,
 }
 
-/// The request of `check_remove_connection` and `remove_connection`: the connection to remove, by its identifier.
+/// The request of `check_remove_connection`: the connection to remove, by its identifier.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CheckRemovalRequest {
+    pub(crate) connection: ConnectionId,
+}
+
+/// The request of `remove_connection`: the connection to remove, by its identifier, and what `check_remove_connection` answered for it. A restore can give the identifier to another connection, so the identifier alone does not say what the owner confirmed.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemoveConnectionRequest {
     pub(crate) connection: ConnectionId,
+    pub(crate) shown: RemovableConnection,
 }
 
 /// The answer of `remove_connection`: false when the connection was already removed, and nothing changed.
@@ -294,7 +302,7 @@ pub(crate) async fn repair_connection(
 pub(crate) async fn check_remove_connection(
     database: &Database,
     caller: Caller,
-    request: RemoveConnectionRequest,
+    request: CheckRemovalRequest,
 ) -> Result<RemovableConnection, OpError> {
     owner_only(&caller)?;
     database
@@ -304,7 +312,7 @@ pub(crate) async fn check_remove_connection(
         .ok_or(OpError::ConnectionNotFound)
 }
 
-/// Removes `request.connection`: Plaid's remove call first, then one owner batch that marks the connection removed at `now`, so polling it stops, ends its links to pending transactions, and closes its accounts, whose links to posted transactions stay live (ADR-0013 decision 13). A connection Plaid no longer knows is still marked removed; any other failure at Plaid changes nothing. Removing a removed connection calls nothing and changes nothing. An owner command; it cannot be undone.
+/// Removes `request.connection`: Plaid's remove call first, then one owner batch that marks the connection removed at `now`, so polling it stops, ends its links to pending transactions, and closes its accounts, whose links to posted transactions stay live (ADR-0013 decision 13). A connection Plaid no longer knows is still marked removed; any other failure at Plaid changes nothing. Removing a removed connection calls nothing and changes nothing. An owner command; it cannot be undone. It refuses a connection that is no longer what `request.shown` says, before it calls Plaid.
 pub(crate) async fn remove_connection(
     database: &Database,
     caller: Caller,
@@ -314,9 +322,24 @@ pub(crate) async fn remove_connection(
 ) -> Result<RemovedConnection, OpError> {
     owner_only(&caller)?;
     let connection = request.connection;
-    let held = token(database, connection).await?;
+    // Both are read in one job, which a restore waits for, so the token is that of the connection compared.
+    let (stored, held) = database
+        .read(move |reader| {
+            Ok::<_, StorageError>((
+                reader.removable_connection(connection)?,
+                reader.connection_token(connection)?,
+            ))
+        })
+        .await
+        .map_err(gone)??;
+    let (Some(stored), Some(held)) = (stored, held) else {
+        return Err(OpError::ConnectionNotFound);
+    };
     if held.removed {
         return Ok(RemovedConnection { removed: false });
+    }
+    if stored != request.shown {
+        return Err(OpError::RemovalNotConfirmed { connection });
     }
     let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
     match client.remove(&held.access_token).await {

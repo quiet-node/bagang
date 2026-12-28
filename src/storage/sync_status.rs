@@ -35,7 +35,8 @@ pub(crate) struct ConnectionStatus {
 }
 
 /// What removing a provider connection would end. It names no token and no identifier of the provider.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RemovableConnection {
     /// The bank, by the name its accounts hold.
     pub(crate) institution: Option<String>,

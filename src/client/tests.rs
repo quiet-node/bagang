@@ -758,7 +758,7 @@ impl Served {
 
     /// Whether the engine still holds `connection` live.
     async fn is_live(&self, connection: crate::storage::ConnectionId) -> bool {
-        let request = crate::ops::RemoveConnectionRequest { connection };
+        let request = crate::ops::CheckRemovalRequest { connection };
         let checked = super::ask_owner(&self.settings, "check_remove_connection", &request)
             .await
             .unwrap()
@@ -806,10 +806,10 @@ fn the_removal_notice_names_the_connection_its_bank_and_how_many_open_accounts_c
     let notice = |institution: Option<&str>, open_accounts| {
         super::removal::removal_notice(
             crate::storage::ConnectionId(4),
-            &super::removal::Removable {
+            &crate::storage::RemovableConnection {
                 institution: institution.map(str::to_owned),
                 open_accounts,
-                connected_at: "2026-12-01T00:00:00Z".to_owned(),
+                connected_at: "2026-12-01T00:00:00Z".parse().unwrap(),
                 removed: false,
             },
         )
@@ -839,6 +839,16 @@ fn the_removal_notice_names_the_connection_its_bank_and_how_many_open_accounts_c
             Some(" \u{200b}\u{202e} "),
             2,
             "This ends connection 4: a bank with no name, and closes its 2 open accounts.",
+        ),
+        (
+            Some("\u{2800}\u{301} -"),
+            2,
+            "This ends connection 4: a bank with no name, and closes its 2 open accounts.",
+        ),
+        (
+            Some("\u{9280}\u{884c}"),
+            2,
+            "This ends connection 4: \u{9280}\u{884c}, and closes its 2 open accounts.",
         ),
     ] {
         let notice = notice(institution, open_accounts);
@@ -919,14 +929,15 @@ async fn anything_but_yes_removes_nothing_and_never_asks_plaid() {
 
 #[tokio::test]
 async fn a_removal_that_is_not_confirmed_leaves_the_database_byte_for_byte() {
-    // With no keys stored the server never reads the bank, so nothing but the command could change the database.
+    // With no keys stored the server never reads the bank, so nothing but the command could change the database. A removal it sent would be refused for the missing keys, so the code tells that it sent none.
     let served = Served::start().await;
     let bank = served.connect_bank(BANK, crate::storage::testing::CONNECTED_AT);
     let before = served.bytes();
     for answer in ["no\n", "\n", ""] {
-        let (code, prompts, _) = served
+        let (code, prompts, refusal) = served
             .remove(bank, false, TERMINALS, &mut answer.as_bytes())
             .await;
+        assert_eq!(refusal.as_deref(), Some("removal_not_confirmed"));
         assert_eq!(
             code,
             std::process::ExitCode::from(1),
@@ -935,7 +946,8 @@ async fn a_removal_that_is_not_confirmed_leaves_the_database_byte_for_byte() {
         assert!(served.bytes() == before, "{answer:?}: the database changed");
     }
     for terminals in NOT_TERMINALS {
-        let (code, prompts, _) = served.remove(bank, false, terminals, &mut Unread).await;
+        let (code, prompts, refusal) = served.remove(bank, false, terminals, &mut Unread).await;
+        assert_eq!(refusal.as_deref(), Some("removal_not_confirmed"));
         assert_eq!(code, std::process::ExitCode::from(1), "{prompts}");
         assert!(
             served.bytes() == before,
@@ -1030,7 +1042,7 @@ async fn the_yes_flag_removes_nothing_when_the_bank_changed_and_speaks_of_no_que
     assert!(answers.contains("removal_not_confirmed"), "{answers}");
     let prompts = String::from_utf8(prompts.written).unwrap();
     assert!(
-        prompts.contains("The connection changed after it was shown"),
+        prompts.contains("The connection changed after this command read it"),
         "{prompts}"
     );
     assert!(!prompts.contains("question"), "{prompts}");
@@ -1087,7 +1099,7 @@ async fn a_yes_to_a_bank_that_changed_while_the_question_waited_removes_nothing(
     assert_eq!(code, std::process::ExitCode::from(1), "{prompts}");
     assert_eq!(refusal.as_deref(), Some("removal_not_confirmed"));
     assert!(
-        prompts.contains("The connection changed after it was shown"),
+        prompts.contains("The connection changed after this command read it"),
         "{prompts}"
     );
     assert!(served.is_live(bank).await);

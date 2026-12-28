@@ -1,12 +1,11 @@
 //! The owner command `bagang bank remove`, which shows what a removal ends and asks before it (ADR-0013 decision 13).
 
 use super::{
-    ENGINE_ERROR, Question, Terminals, UNREACHABLE, ask_owner, confirmed, owner_command, refusal,
-    shown_bank,
+    ENGINE_ERROR, Question, Terminals, UNREACHABLE, ask_owner, confirmed, refusal, shown_bank,
 };
-use crate::ops::{OpError, RemoveConnectionRequest};
+use crate::ops::{CheckRemovalRequest, OpError, RemoveConnectionRequest};
 use crate::settings::Settings;
-use crate::storage::ConnectionId;
+use crate::storage::{ConnectionId, RemovableConnection};
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
 
@@ -17,17 +16,8 @@ const REMOVAL: Question = Question {
     no_terminal: "Standard input or standard error is not a terminal, so the command cannot ask, and nothing was removed. To remove this bank, run the command again with --yes.",
 };
 
-/// What the command says when the connection is no longer as it was shown.
-const REMOVAL_CHANGED: &str = "The connection changed after it was shown, so nothing was removed. Run the command again to see what a removal ends now.";
-
-/// The answer of `check_remove_connection`, as the command reads it.
-#[derive(PartialEq, Eq, serde::Deserialize)]
-pub(super) struct Removable {
-    pub(super) institution: Option<String>,
-    pub(super) open_accounts: u32,
-    pub(super) connected_at: String,
-    pub(super) removed: bool,
-}
+/// What the command says when the connection is no longer as the command read it.
+const REMOVAL_CHANGED: &str = "The connection changed after this command read it, so nothing was removed. Run the command again to see what a removal ends now.";
 
 /// Runs `bagang bank remove`, an owner command, as [`super::status`] does, asking on the terminal as [`remove_asking`] says. With `yes`, the question is answered in advance.
 pub(super) async fn remove(
@@ -49,7 +39,7 @@ pub(super) async fn remove(
     .await
 }
 
-/// Runs `bagang bank remove` (ADR-0013 decision 13). It asks the server what the removal ends, writes that on `prompts`, and asks as [`confirmed`] says. After a yes it asks the server again: when the connection is no longer what was shown, because an account was added or a restore put another connection in its place, nothing is removed. Without a yes to what is there now, it sends no removal, writes the refusal on `answers`, standard output, and exits 1. A connection that does not exist, or was removed already, is answered by the server with no question.
+/// Runs `bagang bank remove` (ADR-0013 decision 13). It asks the server what the removal ends, writes that on `prompts`, and asks as [`confirmed`] says. Without a yes it sends no removal, writes the refusal on `answers`, standard output, and exits 1. The removal carries what the server answered, and the server refuses it when the connection is no longer that, because an account was added or a restore put another connection in its place. A connection that does not exist, or was removed already, is answered by the server with no question.
 pub(super) async fn remove_asking(
     settings: &Settings,
     connection: ConnectionId,
@@ -59,49 +49,36 @@ pub(super) async fn remove_asking(
     prompts: &mut impl Write,
     answers: &mut impl Write,
 ) -> anyhow::Result<ExitCode> {
-    let request = RemoveConnectionRequest { connection };
-    let ends = match check_removal(settings, &request).await? {
-        Ok(ends) => ends,
-        Err(code) => return Ok(code),
+    let check = CheckRemovalRequest { connection };
+    let Some(checked) = ask_owner(settings, "check_remove_connection", &check).await? else {
+        return Ok(ExitCode::from(UNREACHABLE));
     };
-    if !ends.removed {
-        let notice = removal_notice(connection, &ends);
-        let mut agreed = confirmed(&REMOVAL, &notice, yes, terminals, input, prompts)?;
-        if agreed {
-            let now = match check_removal(settings, &request).await? {
-                Ok(now) => now,
-                Err(code) => return Ok(code),
-            };
-            if !now.removed && now != ends {
-                writeln!(prompts, "{REMOVAL_CHANGED}")?;
-                agreed = false;
-            }
-        }
-        if !agreed {
-            let error = OpError::RemovalNotConfirmed { connection };
-            writeln!(answers, "{}", refusal(&error))?;
+    if !checked.ok {
+        return Ok(checked.print());
+    }
+    let shown: RemovableConnection = serde_json::from_value(checked.body["data"].clone())?;
+    let refused = OpError::RemovalNotConfirmed { connection };
+    if !shown.removed {
+        let notice = removal_notice(connection, &shown);
+        if !confirmed(&REMOVAL, &notice, yes, terminals, input, prompts)? {
+            writeln!(answers, "{}", refusal(&refused))?;
             return Ok(ExitCode::from(ENGINE_ERROR));
         }
     }
-    owner_command(settings, "remove_connection", &request).await
-}
-
-/// Asks the server what the removal of `request` ends. When there is no such answer, it reports why, as [`owner_command`] does, and gives the exit code.
-async fn check_removal(
-    settings: &Settings,
-    request: &RemoveConnectionRequest,
-) -> anyhow::Result<Result<Removable, ExitCode>> {
-    let Some(checked) = ask_owner(settings, "check_remove_connection", request).await? else {
-        return Ok(Err(ExitCode::from(UNREACHABLE)));
+    let request = RemoveConnectionRequest { connection, shown };
+    let Some(removed) = ask_owner(settings, "remove_connection", &request).await? else {
+        return Ok(ExitCode::from(UNREACHABLE));
     };
-    if !checked.ok {
-        return Ok(Err(checked.print()));
+    if removed.code() == Some(refused.code()) {
+        writeln!(prompts, "{REMOVAL_CHANGED}")?;
+        writeln!(answers, "{}", refusal(&refused))?;
+        return Ok(ExitCode::from(ENGINE_ERROR));
     }
-    Ok(Ok(serde_json::from_value(checked.body["data"].clone())?))
+    Ok(removed.print())
 }
 
 /// What the command says before it removes `connection`: its bank, how many open accounts close, and what a removal cannot give back.
-pub(super) fn removal_notice(connection: ConnectionId, ends: &Removable) -> String {
+pub(super) fn removal_notice(connection: ConnectionId, ends: &RemovableConnection) -> String {
     let bank = shown_bank(ends.institution.as_deref());
     let accounts = match ends.open_accounts {
         0 => "which has no open account".to_owned(),

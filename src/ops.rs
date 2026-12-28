@@ -26,10 +26,11 @@ pub(crate) use accounts::{
 };
 pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use bank::{
-    AnswerSignInRequest, BankAccountsRequest, ConnectBankRequest, CorrectAccountRequest,
-    OpenSignIn, RemoveConnectionRequest, RepairConnectionRequest, Settled, SignInAnswer,
-    SignInRequest, answer_sign_in, bank_accounts, cancel_sign_in, check_remove_connection,
-    connect_bank, correct_account, remove_connection, repair_connection, settle, sign_in,
+    AnswerSignInRequest, BankAccountsRequest, CheckRemovalRequest, ConnectBankRequest,
+    CorrectAccountRequest, OpenSignIn, RemoveConnectionRequest, RepairConnectionRequest, Settled,
+    SignInAnswer, SignInRequest, answer_sign_in, bank_accounts, cancel_sign_in,
+    check_remove_connection, connect_bank, correct_account, remove_connection, repair_connection,
+    settle, sign_in,
 };
 pub(crate) use categories::{Change, EditCategoriesRequest, HeldRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};

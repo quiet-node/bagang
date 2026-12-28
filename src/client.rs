@@ -820,10 +820,10 @@ fn escaped(json: &str) -> String {
 /// The bank `institution` as [`shown`] on the terminal, or [`NO_BANK_NAME`] when that leaves no name to read.
 fn shown_bank(institution: Option<&str>) -> String {
     let name = shown(institution.unwrap_or_default());
-    if name.trim().is_empty() {
-        NO_BANK_NAME.to_owned()
-    } else {
+    if name.contains(char::is_alphanumeric) {
         name
+    } else {
+        NO_BANK_NAME.to_owned()
     }
 }
 
