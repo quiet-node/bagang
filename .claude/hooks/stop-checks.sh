@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Stop and SubagentStop hook (ADR-0021 decision 4): when Rust code changed against the default branch, it runs `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` scoped to the changed modules, and sends the agent back to work when either fails.
-# A state that passed before is not checked again: stop-state.sh gives one hash for everything the checks read, and the worktree keeps the hash of its last pass. Without a hash the checks run.
+# A state equal to the one of the last pass is not checked again: stop-state.sh gives one hash of what the checks read, and the worktree keeps the hash of its last pass. Without a hash the checks run.
 # Guard against an endless loop: when the agent is already continuing because of a stop hook (`stop_hook_active`), a failure is reported to the owner and the agent is allowed to stop.
 # One build at a time: the checks run under the lock file the builders take by hand around their own cargo commands, `flock "$XDG_RUNTIME_DIR/bagang-cargo.lock" <command>`.
 # The wait for the lock is bounded, and so is the build where the system has the `timeout` command. Together they are shorter than the hook's timeout in settings.json: at that timeout Claude Code cancels the hook, discards its output and lets the stop pass. A check that did not run or did not end within these limits is reported, never passed.
@@ -167,6 +167,19 @@ mark=$(mktemp "${TMPDIR:-/tmp}/bagang-stop.XXXXXX") && before=$(state "$@") || b
 if [ -n "$before" ] && [ -n "$record" ] && [ "$(cat "$record" 2>/dev/null)" = "$before" ]; then
   answer "Stop checks skipped in $root: what they read is as it was when they last passed."
 fi
+# unchanged: succeeds when nothing that is watched has a change time newer than the mark, which also shows a change that was undone. Watched: the worktree with its root, cargo's folder, every .cargo folder above the root, and the folders between the root and the home folder. The home folder changes all the time, and the ones above it are the system's.
+unchanged() {
+  local folder=$root between= newer
+  case $root in "${HOME:-//}"/*) between=1 ;; esac
+  set -- "${CARGO_HOME:-$HOME/.cargo}"
+  while [ -n "$folder" ]; do
+    folder=${folder%/*}
+    [ "$folder" != "${HOME:-}" ] || between=
+    [ -z "$between" ] || set -- "$@" "$folder"
+    [ ! -d "$folder/.cargo" ] || set -- "$@" "$folder/.cargo"
+  done
+  newer=$(find . \( -path ./.git -o -path ./target \) -prune -o -cnewer "$mark" -print && find "$@" -maxdepth 0 -cnewer "$mark") && [ -z "$newer" ]
+}
 
 # The system makes the runtime folder for this user alone (mode 700), so no other account can reach the lock file and the hook checks nothing about it. Opening it for reading and writing never waits, not even when it is a named pipe.
 if ! command -v flock >/dev/null 2>&1; then
@@ -211,6 +224,8 @@ End of its output." ;;
   esac
 }
 
+# The record goes before the checks start, so that a failure never leaves the pass of an earlier run behind.
+[ -z "$record" ] || rm -f "$record"
 check clippy --all-targets --locked -- -D warnings
 if [ $# -gt 0 ]; then
   check test --locked -- "$@"
@@ -218,9 +233,9 @@ else
   check test --locked
 fi
 open=0
-# A pass is recorded only when nothing changed during the run: the hash is the same, and no file or folder below the root has a change time newer than the mark, which also shows a change that was undone.
-if [ -n "$before" ] && [ -n "$record" ] && [ "$(state "$@")" = "$before" ]; then
-  newer=$(find . \( -path ./.git -o -path ./target \) -prune -o ! -name . -cnewer "$mark" -print) && [ -z "$newer" ] && { printf '%s\n' "$before" >"$record"; } 2>/dev/null
+# A pass is recorded only when nothing changed during the run: the hash is the same, and nothing watched is newer than the mark.
+if [ -n "$before" ] && [ -n "$record" ] && [ "$(state "$@")" = "$before" ] && unchanged; then
+  { printf '%s\n' "$before" >"$record"; } 2>/dev/null
 fi
 [ -z "$note" ] || answer ""
 exit 0
