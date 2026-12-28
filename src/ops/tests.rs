@@ -91,6 +91,12 @@ fn every_error() -> Vec<OpError> {
         OpError::FileUnreadable {
             file: PathBuf::from("/tmp/march.ofx"),
         },
+        OpError::FileNotRegular {
+            file: PathBuf::from("/tmp/march.ofx"),
+        },
+        OpError::FileTooLarge {
+            file: PathBuf::from("/tmp/march.ofx"),
+        },
         OpError::FileRefused {
             reason: "the file is not an OFX or QFX file".to_owned(),
         },
@@ -283,6 +289,8 @@ fn every_error() -> Vec<OpError> {
             | OpError::TimedOut
             | OpError::CurrencyNotUsd
             | OpError::FileUnreadable { .. }
+            | OpError::FileNotRegular { .. }
+            | OpError::FileTooLarge { .. }
             | OpError::FileRefused { .. }
             | OpError::UnreadableRows { .. } => {}
             OpError::TooManyTransactions
@@ -400,7 +408,9 @@ fn codes_are_stable() {
             "disk_full",
             "duplicate_of_itself",
             "exclusion_would_count_twice",
+            "file_not_regular",
             "file_refused",
+            "file_too_large",
             "file_unreadable",
             "host_refused",
             "import_not_found",

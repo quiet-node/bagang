@@ -381,6 +381,8 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::BackupInvalid { .. }
         | OpError::AccountNameInvalid
         | OpError::FileUnreadable { .. }
+        | OpError::FileNotRegular { .. }
+        | OpError::FileTooLarge { .. }
         | OpError::FileRefused { .. }
         | OpError::CurrencyNotUsd
         | OpError::UnreadableRows { .. }
