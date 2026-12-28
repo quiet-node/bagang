@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Stop and SubagentStop hook (ADR-0021 decision 4): when Rust code changed against the default branch, it runs `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` scoped to the changed modules, and sends the agent back to work when either fails.
+# A state that passed before is not checked again: stop-state.sh gives one hash for everything the checks read, and the worktree keeps the hash of its last pass. Without a hash the checks run.
 # Guard against an endless loop: when the agent is already continuing because of a stop hook (`stop_hook_active`), a failure is reported to the owner and the agent is allowed to stop.
 # One build at a time: the checks run under the lock file the builders take by hand around their own cargo commands, `flock "$XDG_RUNTIME_DIR/bagang-cargo.lock" <command>`.
 # The wait for the lock is bounded, and so is the build where the system has the `timeout` command. Together they are shorter than the hook's timeout in settings.json: at that timeout Claude Code cancels the hook, discards its output and lets the stop pass. A check that did not run or did not end within these limits is reported, never passed.
@@ -30,8 +31,10 @@ fi
 # The text must go to both outputs. Standard error is the reason the agent gets. Without text on standard output, Claude Code takes an error such as "No such file" on standard error, which a broken jq or mktemp prints, for a missing hook script and lets the stop pass in spite of exit status 2 (hooks documentation, and tried with Claude Code 2.1.358).
 open=1
 log=
+mark=
 finish() {
   [ -z "$log" ] || rm -f "$log"
+  [ -z "$mark" ] || rm -f "$mark"
   [ "$open" -eq 1 ] || return
   local text="The stop checks failed or did not run, and the stop hook could not write its decision: check that jq works. Unless git refuses this repository, run \`cargo clippy --all-targets --locked -- -D warnings\` and \`cargo test --locked\` yourself, under the build lock, and fix what fails. A reviewer or the verifier never changes the branch and reports this failure as a finding instead (ADR-0027 decision 1)."
   echo "$text"
@@ -41,6 +44,8 @@ finish() {
 }
 trap finish EXIT
 
+# The folder of this script, taken before the folder changes.
+hooks=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$root" || exit
 
 # Both limits are in seconds. The variables exist for the hook tests.
@@ -151,6 +156,18 @@ case "$wait_limit$build_limit" in
   *[!0-9]*) not_run "BAGANG_CARGO_LOCK_WAIT and BAGANG_STOP_BUILD_LIMIT must be whole numbers of seconds" "Stopping again does not run them until they are." ;;
 esac
 
+# state <test filters>: the hash of everything the checks read, or nothing when stop-state.sh gives none within a minute. The `timeout` command bounds that work, so without it there is no hash.
+state() {
+  command -v timeout >/dev/null 2>&1 && timeout -k 5 60 bash "$hooks/stop-state.sh" "$@" 9>&- 2>/dev/null
+}
+# The same state as at the last pass needs no build and no lock. The mark dates the start of this run.
+record=$(git rev-parse --absolute-git-dir 2>/dev/null) && record=$record/bagang-stop-passed || record=
+before=
+mark=$(mktemp "${TMPDIR:-/tmp}/bagang-stop.XXXXXX") && before=$(state "$@") || before=
+if [ -n "$before" ] && [ -n "$record" ] && [ "$(cat "$record" 2>/dev/null)" = "$before" ]; then
+  answer "Stop checks skipped in $root: what they read is as it was when they last passed."
+fi
+
 # The system makes the runtime folder for this user alone (mode 700), so no other account can reach the lock file and the hook checks nothing about it. Opening it for reading and writing never waits, not even when it is a named pipe.
 if ! command -v flock >/dev/null 2>&1; then
   note="Stop checks work without the build lock: this system has no flock command. "
@@ -201,5 +218,9 @@ else
   check test --locked
 fi
 open=0
+# A pass is recorded only when nothing changed during the run: the hash is the same, and no file or folder below the root has a change time newer than the mark, which also shows a change that was undone.
+if [ -n "$before" ] && [ -n "$record" ] && [ "$(state "$@")" = "$before" ]; then
+  newer=$(find . \( -path ./.git -o -path ./target \) -prune -o ! -name . -cnewer "$mark" -print) && [ -z "$newer" ] && { printf '%s\n' "$before" >"$record"; } 2>/dev/null
+fi
 [ -z "$note" ] || answer ""
 exit 0
