@@ -450,13 +450,14 @@ def copy_head_tests(repo, head, directory):
     empty = git(repo, "hash-object", "-t", "tree", os.devnull).strip()
     patterns = [f":(glob){pattern}" for pattern in TEST_FILES]
     paths = git_fields(repo, "diff", "-z", "--name-only", "--no-renames", empty, head, "--", *patterns)
+    # Rust refuses a module that has both x.rs and x/mod.rs, so the other form of a head's test file goes.
+    # Only a test file of the old side goes, and never one of the head: no file name can reach another file.
+    stale = set(git_fields(directory, "ls-files", "-z", "--", *patterns)).difference(paths)
     for path in paths:
-        # Rust refuses a module that has both x.rs and x/mod.rs, and the old side can still hold the head's other form.
-        # Only that form goes: the old parent module can still declare a test file that the head removed.
         if path.endswith(".rs"):
             twin = path[:-len("/mod.rs")] + ".rs" if path.endswith("/mod.rs") else path[:-len(".rs")] + "/mod.rs"
-            if "/" in twin and twin not in paths and (stale := checkout_path(directory, twin)).is_file():
-                stale.unlink()
+            if twin in stale:
+                checkout_path(directory, twin).unlink(missing_ok=True)
         target = checkout_path(directory, path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(subprocess.run(["git", "show", f"{head}:{path}"], cwd=repo, capture_output=True, check=True).stdout)

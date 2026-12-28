@@ -140,23 +140,26 @@ def test_files_of_a_repository():
             (repo / path).write_text("x\n")
         git("add", "-A")
         git("commit", "-q", "-m", "change")
+        subprocess.run(["git", "init", "-q", old], check=True)
         fbp.copy_head_tests(repo, "HEAD", old)
-        copied = sorted(path.relative_to(old).as_posix() for path in old.rglob("*") if path.is_file())
+        copied = sorted(path.relative_to(old).as_posix() for path in old.rglob("*") if path.is_file() and ".git" not in path.parts)
         kept = git(*fbp.first_commit_diff("HEAD", "--name-only")[1:]).decode().split()
     return copied, sorted(kept)
 
 
 def stale_forms_of_a_moved_module():
-    """Return the files left in an old checkout that held, for each test module the head has, its other form.
+    """Return the files that are left in an old checkout after the copy, and those that have to be left.
 
-    It also held a test file that the head removed: the old code can still declare its module, so it stays.
+    The checkout holds the other form of each test module that the head moved, which the copy removes. It also
+    holds files that stay: product files, names that only look like the other form, and a test file that the
+    head removed, because the old code can still declare its module.
     """
     moved = {"src/a/tests/x/mod.rs": "src/a/tests/x.rs", "src/a/tests/y.rs": "src/a/tests/y/mod.rs",
              "src/b/tests/mod.rs": "src/b/tests.rs", "src/c/tests.rs": "src/c/tests/mod.rs",
              "tests/e/common.rs": "tests/e/common/mod.rs", "tests/f/common/mod.rs": "tests/f/common.rs"}
     # What shares only a part of its name with a test module of the head, and a file that the head removed: all stay.
-    head = {"src/g/tests/v1.2/mod.rs", "src/h/tests/n.rs", "tests/mod.rs"}
-    kept = ["src/d/tests.rs", "src/g/tests/v1.rs", "src/h/tests/n", "tests.rs"]
+    head = {"src/a/tests/...rs", "src/g/tests/v1.2/mod.rs", "src/h/tests/n.rs", "src/i/tests/common.sh", "tests/mod.rs"}
+    kept = ["src/a/mod.rs", "src/d/tests.rs", "src/g/tests/v1.rs", "src/h/tests/n", "src/i/tests/common/mod.rs", "tests.rs"]
     with tempfile.TemporaryDirectory() as folder:
         repo, old = Path(folder, "repo"), Path(folder, "old")
 
@@ -170,6 +173,8 @@ def stale_forms_of_a_moved_module():
         git("init", "-q")
         git("add", "-A")
         git("commit", "-q", "-m", "change")
+        subprocess.run(["git", "init", "-q", old], check=True)
+        subprocess.run(["git", "add", "-A"], cwd=old, check=True)
         fbp.copy_head_tests(repo, "HEAD", old)
         return sorted(path for path in [*moved.values(), *kept] if (old / path).exists()), kept
 
