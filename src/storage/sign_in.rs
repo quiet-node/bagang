@@ -614,17 +614,18 @@ impl Database {
         })
     }
 
-    /// Ends the connect `session` for good at `now`, after Plaid refused the exchange of its public token with the error `code` and no later exchange can succeed: a waiting session ends as cancelled with the code, and one cancelled before stays as it is. Plaid is asked nothing more about either, also after a start.
+    /// Ends the connect `session` for good at `now`, after Plaid refused the exchange of its public token with the error `code` and no later exchange can succeed: a waiting session ends as cancelled with the code, and one cancelled before stays as it is. Plaid is asked nothing more about either, also after a start. Returns whether it ended the session.
     pub(crate) fn refuse_exchange(
         &self,
         session: &SignIn,
         code: PlaidCode,
         now: Timestamp,
-    ) -> Reply<Result<(), StorageError>> {
+    ) -> Reply<Result<bool, StorageError>> {
         let (id, link_token) = (session.id, session.link_token.clone());
         keep(self, move |tx| {
-            mark_failed(tx, id, &link_token, Some(&code), now)?;
-            mark_settled(tx, &link_token)
+            let ended = mark_failed(tx, id, &link_token, Some(&code), now)?;
+            mark_settled(tx, &link_token)?;
+            Ok(ended)
         })
     }
 
