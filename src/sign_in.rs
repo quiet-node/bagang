@@ -698,7 +698,7 @@ async fn answering(
         Ok(Settled::Refused(dropped)) => {
             tracing::warn!(
                 op = "connect_bank",
-                "the bank of a sign-in turned out to be already connected, so the sign-in was refused and its connection is removed at Plaid; the state of the first connection was read"
+                "the bank of a sign-in turned out to be already connected, so the sign-in was refused and its connection is removed at Plaid"
             );
             remove(database, client, session, claim, dropped).await
         }
