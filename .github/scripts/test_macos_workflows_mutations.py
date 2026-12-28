@@ -3,6 +3,8 @@
 
 The cases are edits that a person could make to a workflow file. Each one copies the workflows and the check to a temporary folder, breaks one workflow, and requires the check to exit 1 without crashing; the unbroken copy must exit 0. The sweep then takes the part of each workflow that the check compares and, at every level, adds, removes and changes one thing at a time; the check must notice each, except a new key in a job on plain Linux, of which it compares only the name and the runner.
 """
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -57,10 +59,10 @@ class Text(str):
 
 
 def value(expression, event, base, ref):
-    """Return what GitHub's `expression` gives in a run for `event` on `ref`, with `base` as the base branch of its pull request. It may use only `github.event_name`, `github.base_ref`, `github.ref`, `github.ref_name` and `format`. Python's `and` and `or` return an operand, as GitHub's `&&` and `||` do."""
+    """Return what GitHub's `expression` gives in a run for `event` on `ref`, with `base` as the base branch of its pull request. It may use only `github.event_name`, `github.base_ref`, `github.ref`, `github.ref_name`, `format` and `fromJSON`. Python's `and` and `or` return an operand, as GitHub's `&&` and `||` do."""
     github = SimpleNamespace(event_name=Text(event), base_ref=Text(base), ref=Text(ref), ref_name=Text(ref.split("/", 2)[2]))
     code = expression.replace("&&", " and ").replace("||", " or ").strip()
-    return eval(code, {"github": github, "format": str.format})
+    return eval(code, {"github": github, "format": str.format, "fromJSON": json.loads})
 
 
 def shown(name, *run):
@@ -107,7 +109,8 @@ RELEASE_BUILD = "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 30\n"
 RELEASE_BUILD_COMMAND = '        run: cargo build --release --locked --target "$TARGET"\n'
 RELEASE_NEEDS = "needs: [guard, money-loss, macos-tests]"
 NIGHTLY_JOB = "    timeout-minutes: 45\n"
-CI_LIST = "        os: [ubuntu-latest, macos-latest]\n"
+CI_EVENT = "github.event_name == 'pull_request'"
+CI_LIST = "        os: ${{ fromJSON(" + CI_EVENT + " && '[\"ubuntu-latest\"]' || '[\"ubuntu-latest\", \"macos-latest\"]') }}\n"
 CI_RUNNER = "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 30\n"
 CI_TEST = CI_LIST + CI_RUNNER
 CI_NEEDS = "needs: [fmt, clippy, test, "
@@ -205,6 +208,8 @@ CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, 
     ("ci_macos_in_a_key_the_runner_does_not_use", ci(CI_LIST, "        os: [ubuntu-latest]\n        runner: [macos-latest]\n")),
     ("ci_runner_named_by_fromjson", ci(CI_LIST, "        os: ${{ fromJSON('[\"ubuntu-latest\", \"macos-latest\"]') }}\n")),
     ("ci_runner_with_an_exclude", ci(CI_LIST, CI_LIST + "        exclude:\n          - os: macos-latest\n")),
+    ("ci_without_macos_on_a_push_either", ci(CI_LIST, CI_LIST.replace(CI_EVENT, "github.event_name != 'workflow_dispatch'"))),
+    ("ci_without_macos_on_a_run_by_hand_either", ci(CI_LIST, CI_LIST.replace(CI_EVENT, "github.event_name != 'push'"))),
     ("ci_test_job_continues_on_error", ci(CI_TEST, CI_TEST + "    continue-on-error: true\n")),
     ("ci_test_job_skipped", ci(CI_TEST, CI_TEST + "    if: false\n")),
     ("ci_required_without_the_test_job", ci(CI_NEEDS, "needs: [fmt, clippy, ")),
@@ -333,6 +338,24 @@ class MacosWorkflowChecks(unittest.TestCase):
                 for run in (("pull_request", branch, "refs/pull/1/merge"), ("workflow_dispatch", "", f"refs/heads/{branch}")):
                     with self.subTest(check=name, run=run):
                         self.assertEqual((shown(job["name"], *run), refused(job, *run)), (name, True))
+
+    def test_only_a_pull_request_runs_no_macos_test(self):
+        job = check.parse((GITHUB / "workflows" / "ci.yml").read_text())["jobs"]["test"]
+        for event, systems in (
+            ("pull_request", ["ubuntu-latest"]),
+            ("push", ["ubuntu-latest", "macos-latest"]),
+            ("workflow_dispatch", ["ubuntu-latest", "macos-latest"]),
+        ):
+            with self.subTest(event):
+                self.assertEqual(value(job["strategy"]["matrix"]["os"][3:-2], event, "main", "refs/heads/main"), systems)
+
+    def test_the_required_job_passes_only_when_every_needed_job_succeeded(self):
+        step = check.parse((GITHUB / "workflows" / "ci.yml").read_text())["jobs"]["required"]["steps"][-1]
+        for result in ("success", "failure", "cancelled", "skipped"):
+            with self.subTest(result):
+                env = {**os.environ, "RESULTS": json.dumps(["success", result])}
+                run = subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True)
+                self.assertEqual(run.returncode == 0, result == "success")
 
     def test_each_required_check_is_posted_by_its_workflow_alone(self):
         posted = {name: [] for name in check.REQUIRED}

@@ -1,0 +1,7 @@
+{
+  "error_type": "RATE_LIMIT_EXCEEDED",
+  "error_code": "TRIAL_CONNECTION_LIMIT",
+  "error_message": "Trial connection limit exceeded. Upgrade to Production access to continue adding bank connections.",
+  "display_message": null,
+  "request_id": "request-placeholder-19"
+}
