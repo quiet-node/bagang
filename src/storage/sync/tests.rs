@@ -5313,6 +5313,8 @@ fn a_correction_repeats_only_what_the_bank_said() {
         // The bank withdrew `a` itself, and it only came back along with `c`.
         ("a | NEW | c | x c, x a | c", 0, 1, 1),
         ("a | NEW | c | x a, x c | c", 0, 1, 1),
+        // The correction withdraws the later name `c` first again, so `a` ends along with it and comes back with it.
+        ("a, b | NEW | c | x c, x a | c | NEW | c", 2, 2, 2),
         // The bank withdrew `d` itself after `d` had ended along with `c`.
         ("b, d | NEW | b, c | x c, b | a, x d", 1, 2, 2),
     ] {
@@ -5326,11 +5328,39 @@ fn a_correction_repeats_only_what_the_bank_said() {
 /// A journal from before upgrade step 23 does not tell what ended a report, so a correction repeats it as the bank's word, and also that it came back. `later` is what the feeds say after the upgrade.
 #[test]
 fn a_correction_repeats_what_an_older_journal_does_not_tell_as_before() {
-    for (history, later, before, after) in [
-        ("a | NEW | d | x d", "", 0, 0),
-        ("a | NEW | c | x c, x a | c", "", 1, 2),
+    for (history, later, place, before, after) in [
+        ("a | NEW | d | x d", "", 0, vec![], vec![]),
+        (
+            "a | NEW | c | x c, x a | c",
+            "",
+            0,
+            vec![500],
+            vec![500, 500],
+        ),
         // `a` ended along with `c` before the upgrade and came back along with it after a withdrawal that the journal tells about.
-        ("a, b | NEW | c, e | x c", "x e | c", 1, 3),
+        (
+            "a, b | NEW | c, e | x c",
+            "x e | c",
+            0,
+            vec![500],
+            vec![500, 500, 500],
+        ),
+        // Two replaced feeds reported `a`, and both reports came back with `c`.
+        (
+            "a | NEW | a | NEW | c | x c",
+            "c",
+            1,
+            vec![500],
+            vec![500, 500],
+        ),
+        // `a` came back with `c` and then only went along to 6.00, which the journal tells.
+        (
+            "a | NEW | c | x c",
+            "c | c@600",
+            0,
+            vec![600],
+            vec![500, 600],
+        ),
     ] {
         let mut sender = Sender::named();
         sender.play_named(history);
@@ -5344,8 +5374,8 @@ fn a_correction_repeats_what_an_older_journal_does_not_tell_as_before() {
         if !later.is_empty() {
             sender.play_named(later);
         }
-        assert_eq!(sender.amounts().len(), before, "{history} | {later}");
-        assert_eq!(sender.move_feed(0).len(), after, "{history} | {later}");
+        assert_eq!(sender.amounts(), before, "{history} | {later}");
+        assert_eq!(sender.move_feed(place), after, "{history} | {later}");
     }
 }
 

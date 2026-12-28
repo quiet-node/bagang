@@ -479,6 +479,8 @@ impl History {
             touched.extend(self.reports.get(transaction).into_iter().flatten().cloned());
         }
         let removed = self.removed_before(step.batch);
+        // As it was before the batch, which can bring back the reports of several replaced feeds under one identifier.
+        let untold = self.untold.clone();
         for reported in touched {
             let (account, stored) = match (self.live.get(&reported), step.left.get(&reported)) {
                 (Some(transaction), _) => {
@@ -494,7 +496,7 @@ impl History {
             let name = (self.feeds[reported.0].0, reported.1.clone());
             let itself = step.itself.get(&reported).copied();
             let went_along = if facts.is_some() {
-                self.replaced(reported.0) && !self.untold.contains(&name)
+                self.replaced(reported.0) && !untold.contains(&name)
             } else {
                 itself == Some(false)
             };
@@ -1443,10 +1445,9 @@ fn history(conn: &Connection) -> Result<History, StorageError> {
                 let (reported, transaction) = ((*place, row.get(8)?), row.get(3)?);
                 let ended = field.is_some() && !new.is_null();
                 match field.as_deref() {
-                    Some("ended_by") if ended => {
+                    Some("ended_by") => {
                         step.itself.insert(reported, row.get(12)?);
                     }
-                    Some("ended_by") => {}
                     Some("withdrawn") => history.withdrawn(&mut step, reported, transaction),
                     _ => history.link(&mut step, reported, transaction, ended),
                 }

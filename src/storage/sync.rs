@@ -1306,7 +1306,7 @@ impl Journal<'_> {
                          AND later.source_identifier = links.source_identifier
                          AND later.id > links.id
                  )
-             ORDER BY links.provider_connection_id = ?3 AND links.source_identifier = ?5 DESC, links.id DESC",
+             ORDER BY links.source_identifier = ?5 DESC, links.id DESC",
         )?;
         let rows = statement.query_map(
             params![
