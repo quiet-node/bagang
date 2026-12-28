@@ -367,6 +367,16 @@ fn every_mcp_argument_the_skill_names_is_one_the_tool_takes() {
         ("`preview` is `true`", "`preview` is `true` with `dry_run`"),
         // No example at all.
         (r#"`{"batch": 12}`"#, "the batch"),
+        // An example in another line of the section.
+        ("## Over MCP\n", "## Over MCP\n\n`{\"batch_id\": 12}`\n"),
+        // No value or name is found.
+        (
+            "`create`, `rename`, `merge`, or `change_kind`, with",
+            "a verb, with",
+        ),
+        ("`name`, `kind`, `category`, and `into`", "the fields"),
+        // The form of the cursor is not told.
+        ("is an object, not a quoted text", "is a quoted text"),
     ] {
         let copy = SKILL.replace(said, changed);
         assert_ne!(copy, SKILL, "nothing changed: {said}");
@@ -376,6 +386,40 @@ fn every_mcp_argument_the_skill_names_is_one_the_tool_takes() {
         );
     }
     assert!(argument_problem("", &tools).is_some(), "no section");
+}
+
+#[test]
+fn an_argument_renamed_in_the_server_is_found() {
+    let tools = tool_schemas();
+    let named: [(&str, &[&str]); 6] = [
+        ("classify", &["transactions", "preview"]),
+        ("correct", &["correction", "preview"]),
+        ("undo", &["batch", "preview"]),
+        (
+            "edit_categories",
+            &["change", "name", "kind", "category", "into", "preview"],
+        ),
+        (
+            "categories_and_rules",
+            &["cursor", "rules_cursor", "requests_cursor"],
+        ),
+        ("history", &["cursor"]),
+    ];
+    for (tool, arguments) in named {
+        for argument in arguments {
+            let mut renamed = tools.clone();
+            let listed = renamed.iter_mut().find(|listed| listed["name"] == tool);
+            let properties = listed.unwrap()["inputSchema"]["properties"]
+                .as_object_mut()
+                .unwrap();
+            let schema = properties.remove(*argument).expect("the tool takes it");
+            properties.insert(format!("new_{argument}"), schema);
+            assert!(
+                argument_problem(SKILL, &renamed).is_some(),
+                "the check passes when {tool} renames {argument}"
+            );
+        }
+    }
 }
 
 #[test]
