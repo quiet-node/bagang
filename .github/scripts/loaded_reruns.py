@@ -32,11 +32,14 @@ RUNS = 20
 KEYWORDS = re.compile(r"tokio::time|thread::sleep|\bInstant\b|\breqwest\b|\bTcpListener\b")
 TEST_ATTRIBUTE = re.compile(r"^\s*#\[(?:[A-Za-z_]+::)*test(?:[(\]])")
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-# Keep a local git setting or an attribute from changing which files and lines a diff shows.
-DIFF_OPTIONS = ("--no-relative", "--no-color", "--no-ext-diff", "--no-textconv", "--text")
+# The judged diffs use diff-tree: unlike `git diff`, it takes no local setting for which files and lines a diff shows,
+# but for the indent heuristic, which is pinned here. --text keeps an attribute from hiding the lines of a file.
+DIFF = ("diff-tree", "-r", "--indent-heuristic", "--text")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 CARGO = os.environ.get("CARGO", "cargo")
+# It would add lines of context to a diff, whatever its options say.
+os.environ.pop("GIT_DIFF_OPTS", None)
 
 
 def git(*args):
@@ -183,11 +186,11 @@ def timing_sensitive_tests(source):
 
 def changed_lines(base, head):
     """Return {path: set of changed line numbers in head} of the Rust files that differ from the merge base."""
-    span = f"{base}...{head}"
+    span = (git("merge-base", base, head).strip(), head)
     # With -z each name is exact; in the lines of a diff git quotes some names, and ends others with a tab.
     # `:(top)` counts from the root, so the folder the script runs in does not change the list.
     listing = subprocess.run(
-        ["git", "diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", *DIFF_OPTIONS, span, "--", ":(top)*.rs"],
+        ["git", *DIFF, "--name-only", "-z", "--diff-filter=d", *span, "--", ":(top)*.rs"],
         capture_output=True,
     )
     if listing.returncode != 0:
@@ -198,14 +201,13 @@ def changed_lines(base, head):
         if CONTROL.search(path) or path.encode() != name:
             raise ValueError(f"a changed file name holds a control character or is not UTF-8: {path!r}")
         # The name counts from the root and is no pattern.
-        diff = git("diff", "-U0", "--no-renames", *DIFF_OPTIONS, span, "--", f":(top,literal){path}")
+        diff = git(*DIFF, "-U0", *span, "--", f":(top,literal){path}")
         for line in diff.split("\n"):
             hunk = HUNK.match(line)
             if hunk:
                 start = int(hunk.group(1))
                 count = 1 if hunk.group(2) is None else int(hunk.group(2))
-                # A hunk that only removes lines names the line before them; the line after them changed too.
-                changed.setdefault(path, set()).update(range(start, start + (count or 2)))
+                changed.setdefault(path, set()).update(range(start, start + max(count, 1)))
     return changed
 
 

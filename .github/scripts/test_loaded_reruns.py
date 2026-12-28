@@ -125,6 +125,11 @@ SETTINGS = {
 }
 
 
+def setting(name, value):
+    """Return the environment of a machine whose git settings give name this value."""
+    return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": name, "GIT_CONFIG_VALUE_0": value}
+
+
 def git(repo, *args):
     """Run git in repo and return its standard output."""
     return subprocess.run(
@@ -231,16 +236,28 @@ def main():
         )
         report("an error stays out of the list of names that a workflow captures", 2, unknown.returncode, unknown.stdout + unknown.stderr,
                unknown.returncode == 2 and unknown.stdout == "" and "::error::" in unknown.stderr)
-    with tempfile.TemporaryDirectory() as tmp:
-        git(tmp, "init", "-q")
-        (Path(tmp) / "a.rs").write_text("// top\n\n#[ignore]\n" + NEW_TIMED)
-        git(tmp, "add", "-A")
-        git(tmp, "commit", "-q", "-m", "base")
-        (Path(tmp) / "a.rs").write_text("// top\n\n" + NEW_TIMED)
-        git(tmp, "commit", "-q", "-am", "change")
-        found = subprocess.run([sys.executable, str(CHECK), "--select-only", "HEAD~1", "HEAD"], cwd=tmp, capture_output=True, text=True)
-        report("a test whose first attribute is removed is selected", 0, found.returncode, found.stdout + found.stderr,
-               found.returncode == 0 and found.stdout.strip() == "new_test")
+    around = "const A: u8 = 1;\n\n" + NEW_TIMED + "\nconst B: u8 = 1;\n"
+    far_apart = (around, around.replace("= 1", "= 2"))
+    plain = "#[tokio::test]\nasync fn plain() {\n}\n\n"
+    for what, (before, after), environment in [
+        ("the test above it is deleted", ("fn a() {}\n\n" + plain + NEW_TIMED, "fn a() {}\n\n" + NEW_TIMED), {}),
+        ("GIT_DIFF_OPTS widens the diff", far_apart, {"GIT_DIFF_OPTS": "--unified=20"}),
+        ("diff.interHunkContext joins the changes around it", far_apart, setting("diff.interHunkContext", "20")),
+        ("diff.indentHeuristic slides an added test onto it", (NEW_TIMED, plain + NEW_TIMED), setting("diff.indentHeuristic", "false")),
+    ]:
+        with tempfile.TemporaryDirectory() as tmp:
+            git(tmp, "init", "-q")
+            (Path(tmp) / "a.rs").write_text(before)
+            git(tmp, "add", "-A")
+            git(tmp, "commit", "-q", "-m", "base")
+            (Path(tmp) / "a.rs").write_text(after)
+            git(tmp, "commit", "-q", "-am", "change")
+            found = subprocess.run(
+                [sys.executable, str(CHECK), "--select-only", "HEAD~1", "HEAD"],
+                cwd=tmp, capture_output=True, text=True, env={**os.environ, **environment},
+            )
+        report(f"an unchanged test is not selected when {what}", 0, found.returncode, found.stdout + found.stderr,
+               found.returncode == 0 and "new_test" not in found.stdout)
     for what, path, shown in [("a control character", "##[x\r.rs", "'#\\#[x\\r.rs'"), ("a byte that is not UTF-8", "src/a\udcff.rs", "'src/a\\\\xff.rs'")]:
         code, output, _ = run_case(NEW_TIMED, {}, path=path)
         report(f"a changed file name with {what} stops the rerun", 2, code, output,

@@ -342,6 +342,11 @@ fn reads_its_files() {
 }
 """
 
+# Stands for the entry of a submodule, which no file holds.
+SUBMODULE = object()
+# Two test files with a test that expects a panic, for a case that moves both.
+PANIC_TESTS = {f"tests/{name}.rs": f"#[test]\n#[should_panic]\nfn {name}() {{\n    panic!()\n}}\n" for name in ("one", "two")}
+
 # Each case: name, commits on the branch (each {path: text}), environment, expected code of run_case, text the output must hold.
 E2E_CASES = [
     ("a change of an existing file whose name git quotes is judged", [{"tests/naïve.txt": "2"}], {"PR_BRANCH": "fix/1-add"},
@@ -355,6 +360,10 @@ E2E_CASES = [
        ".gitattributes": "*.rs -diff\n"}],
      {"PR_BRANCH": "fix/1-add", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "color.diff", "GIT_CONFIG_VALUE_0": "always",
       "GIT_EXTERNAL_DIFF": "true"}, 1, "adds #[should_panic]"),
+    ("a changed submodule is judged, whatever a local setting or .gitmodules says",
+     [{"tests/sub": SUBMODULE, ".gitmodules": '[submodule "sub"]\n path = tests/sub\n url = ./sub\n ignore = all\n'}],
+     {"PR_BRANCH": "fix/1-add", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "diff.ignoreSubmodules", "GIT_CONFIG_VALUE_0": "all"},
+     1, "adds no test"),
     ("test files whose names git quotes are copied to the old side",
      [{**dict.fromkeys(QUOTED_NAMES, "1"), "src/tests.rs": READS_QUOTED_NAMES}], {"PR_BRANCH": "fix/1-add"},
      1, "the test passes on the old code"),
@@ -730,6 +739,17 @@ BASE_CASES = [
      {**BASE, "src/part.rs": LINK_TO_DOCUMENT},
      [{"src/part.rs": "", "src/part/tests.rs": "", "src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
      {"PR_BRANCH": "fix/1-add"}, 2, "src/part.rs is a link"),
+    ("a moved test file adds no should_panic, on a machine that detects no renames",
+     {**BASE, **PANIC_TESTS},
+     [{**dict.fromkeys(PANIC_TESTS), **{path.replace(".rs", "_moved.rs"): text + "// moved\n" for path, text in PANIC_TESTS.items()}}],
+     {"PR_BRANCH": "fix/1-add", "CARGO": "false", "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "diff.renames",
+      "GIT_CONFIG_VALUE_0": "false", "GIT_CONFIG_KEY_1": "diff.renameLimit", "GIT_CONFIG_VALUE_1": "1"},
+     2, "could not run"),
+    ("a copy of a test file adds its should_panic, on a machine that detects copies",
+     {**BASE, **PANIC_TESTS},
+     [{"tests/one.rs": PANIC_TESTS["tests/one.rs"] + "// changed\n", "tests/copy.rs": PANIC_TESTS["tests/one.rs"]}],
+     {"PR_BRANCH": "fix/1-add", "CARGO": "false", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "diff.renames",
+      "GIT_CONFIG_VALUE_0": "copies"}, 1, "adds #[should_panic]"),
     ("a CLI fix proved by an integration test that runs the binary",
      BIN_BASE, [{"src/main.rs": BIN_FIXED, "tests/cli.rs": BIN_PRINTS}], {"PR_BRANCH": "fix/1-cli"}, 0, "| fail/fail | pass/pass |"),
     ("a one-commit pull request whose tests need a new function, with no guard",
@@ -792,6 +812,10 @@ def write(repo, files):
     for path, text in files.items():
         if text is None:
             git(repo, "rm", "-q", "--", path)
+            continue
+        if text is SUBMODULE:
+            (repo / path).mkdir(parents=True)
+            git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},{path}")
             continue
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
         if (repo / path).is_symlink():
