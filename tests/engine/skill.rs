@@ -1,9 +1,9 @@
 //! The Agent Skill names only commands and options that the command-line tool has.
 
-use crate::common::{Folders, stdout};
+use crate::common::{Folders, Server, create_key, http, stdout};
 use bagang::app::Cli;
 use clap::CommandFactory;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const SKILL: &str = include_str!("../../skills/bagang/SKILL.md");
 
@@ -154,6 +154,291 @@ fn every_mcp_tool_the_skill_names_exists_in_the_server() {
             server.contains(&format!("name = \"{tool}\"")),
             "the Skill names the MCP tool {tool}, which the server does not have"
         );
+    }
+}
+
+/// The input schema of each MCP tool, as the running server lists it.
+fn tool_schemas() -> Vec<Value> {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    let key = create_key(&folders, "claude", "full");
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "skill-test", "version": "1.0.0"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }}})
+    .to_string();
+    // HTTP/1.0 keeps the answer whole: it is never sent in chunks.
+    let request = format!(
+        "POST /mcp HTTP/1.0\r\nHost: {}\r\nAuthorization: Bearer {key}\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+        server.address,
+        body.len()
+    );
+    let answer = http(&server.address, &request);
+    let json = answer.body.lines().find_map(|line| {
+        serde_json::from_str::<Value>(line.strip_prefix("data:").unwrap_or(line).trim()).ok()
+    });
+    json.and_then(|message| message["result"]["tools"].as_array().cloned())
+        .unwrap_or_else(|| panic!("no list of tools: {}", answer.body))
+}
+
+/// Whether `value` fits `schema`, a part of the input schema `root`. An object with properties takes no other field, as the server refuses one. It reads `$ref`, `oneOf`, `anyOf`, `type`, `const`, `enum`, `properties`, `required`, and `items`. A schema that is not there fits nothing.
+fn fits(value: &Value, schema: &Value, root: &Value) -> bool {
+    if !schema.is_object() {
+        return false;
+    }
+    let target = schema["$ref"].as_str().map(|path| {
+        root.pointer(path.trim_start_matches('#'))
+            .expect("a reference names a definition")
+    });
+    let any = ["oneOf", "anyOf"]
+        .iter()
+        .filter_map(|keyword| schema[*keyword].as_array())
+        .all(|choices| choices.iter().any(|choice| fits(value, choice, root)));
+    let kind = match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    let typed = match &schema["type"] {
+        Value::String(named) => named == kind,
+        Value::Array(named) => named.iter().any(|named| named == kind),
+        _ => true,
+    };
+    let fixed = schema.get("const").is_none_or(|only| only == value)
+        && schema["enum"]
+            .as_array()
+            .is_none_or(|choices| choices.contains(value));
+    let fields = match (value.as_object(), schema["properties"].as_object()) {
+        (Some(given), Some(known)) => {
+            given.iter().all(|(name, field)| {
+                known
+                    .get(name)
+                    .is_some_and(|schema| fits(field, schema, root))
+            }) && schema["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|name| name.as_str().is_some_and(|name| given.contains_key(name)))
+        }
+        _ => true,
+    };
+    let items = value
+        .as_array()
+        .is_none_or(|values| values.iter().all(|one| fits(one, &schema["items"], root)));
+    target.is_none_or(|target| fits(value, target, root))
+        && any
+        && typed
+        && fixed
+        && fields
+        && items
+}
+
+/// The inline code spans of `text`, each with the text before it.
+fn spans(text: &str) -> Vec<(&str, &str)> {
+    let parts: Vec<&str> = text.split('`').collect();
+    let (pairs, _) = parts.as_chunks::<2>();
+    pairs.iter().map(|&[before, span]| (before, span)).collect()
+}
+
+/// Why the arguments that the section "Over MCP" of `skill` names are not those of the tools, or `None` when they are.
+fn argument_problem(skill: &str, tools: &[Value]) -> Option<String> {
+    let input = |tool: &str| {
+        let listed = tools.iter().find(|listed| listed["name"] == tool);
+        &listed.expect("the server lists the tool")["inputSchema"]
+    };
+    let section = skill.split("\n## Over MCP\n").nth(1).unwrap_or_default();
+    let section = section.split("\n## ").next().unwrap_or_default();
+
+    // The JSON examples, in the lines that start with the name of their tool.
+    let with_examples = ["classify", "correct", "undo"];
+    let unchecked = section.lines().find(|line| {
+        line.contains('{')
+            && !with_examples
+                .iter()
+                .any(|tool| line.starts_with(&format!("- `{tool}`: ")))
+    });
+    if let Some(line) = unchecked {
+        return Some(format!("an example that no tool is named for: {line}"));
+    }
+    for tool in with_examples {
+        let schema = input(tool);
+        let start = format!("- `{tool}`: ");
+        let line = section.lines().find_map(|line| line.strip_prefix(&start));
+        let spans = spans(line.unwrap_or_default());
+        let mut examples = Vec::new();
+        for (before, span) in &spans {
+            if !span.starts_with('{') {
+                continue;
+            }
+            let Ok(example) = serde_json::from_str::<Value>(span) else {
+                return Some(format!("{tool}: an example that is not JSON: {span}"));
+            };
+            // One item of `transactions`, given alone.
+            examples.push(if before.ends_with("the item is ") {
+                json!({"transactions": [example]})
+            } else {
+                example
+            });
+        }
+        let Some(first) = examples.first() else {
+            return Some(format!("{tool}: no example"));
+        };
+        // The other scope of a correction is told in words: a field to set, and a name in place of another.
+        if tool == "correct" {
+            let [.., (_, set), (_, name), (_, replaced)] = spans[..] else {
+                return Some("correct: the other scope is not told".into());
+            };
+            let mut other = first.clone();
+            let set = serde_json::from_str::<Value>(&format!("{{{set}}}"));
+            let (Some(correction), Ok(Value::Object(set))) =
+                (other["correction"].as_object_mut(), set)
+            else {
+                return Some("correct: the other scope is not told".into());
+            };
+            let Some(id) = correction.remove(replaced.trim_matches('"')) else {
+                return Some(format!("correct: the example has no {replaced}"));
+            };
+            correction.insert(name.trim_matches('"').into(), id);
+            correction.extend(set);
+            examples.push(other);
+        }
+        for example in examples {
+            if !fits(&example, schema, schema) {
+                return Some(format!(
+                    "{tool}: arguments the tool does not take: {example}"
+                ));
+            }
+        }
+    }
+
+    // The arguments of `edit_categories`: the values of `change`, then the other names.
+    let line = section
+        .lines()
+        .find_map(|line| line.strip_prefix("- `edit_categories`: `change` is "));
+    let Some((values, names)) = line.and_then(|line| line.split_once(", with ")) else {
+        return Some("edit_categories: no values of change".into());
+    };
+    let schema = input("edit_categories");
+    let (values, names) = (spans(values), spans(names));
+    if values.is_empty() || names.is_empty() {
+        return Some("edit_categories: no value of change, or no name".into());
+    }
+    for (_, value) in values {
+        if !fits(&json!(value), &schema["properties"]["change"], schema) {
+            return Some(format!("edit_categories: change has no value {value}"));
+        }
+    }
+    for (_, name) in names {
+        if schema["properties"].get(name).is_none() {
+            return Some(format!("edit_categories: no argument {name}"));
+        }
+    }
+
+    // The arguments that several tools share, in the line on the preview and the cursors.
+    let line = section
+        .lines()
+        .find(|line| line.starts_with("- `preview` is "));
+    for (_, name) in spans(line.unwrap_or_default()) {
+        let takers: &[&str] = match name {
+            "true" | "false" | "history" => continue,
+            "preview" => &["classify", "correct", "undo", "edit_categories"],
+            "cursor" => &["categories_and_rules", "history"],
+            _ => &["categories_and_rules"],
+        };
+        for tool in takers {
+            if input(tool)["properties"].get(name).is_none() {
+                return Some(format!("{tool}: no argument {name}"));
+            }
+        }
+    }
+    let told = "The `cursor` of `history` is an object, not a quoted text.";
+    let history = input("history");
+    let quoted = json!(r#"{"entry":12}"#);
+    if !line.is_some_and(|line| line.contains(told))
+        || fits(&quoted, &history["properties"]["cursor"], history)
+    {
+        return Some("history: the cursor is not told, or takes a quoted text".into());
+    }
+    None
+}
+
+#[test]
+fn every_mcp_argument_the_skill_names_is_one_the_tool_takes() {
+    let tools = tool_schemas();
+    assert_eq!(argument_problem(SKILL, &tools), None);
+    for (said, changed) in [
+        // A renamed, a missing, and an extra field.
+        (r#"{"batch": 12}"#, r#"{"batch_id": 12}"#),
+        (r#""category": 7}]}"#, r#""category_id": 7}]}"#),
+        (r#", "category": 7}]}"#, "}]}"),
+        (r#""merchant_text": "#, r#""merchant": "#),
+        (r#"{"batch": 12}"#, r#"{"batch": 12, "force": true}"#),
+        (r#""expected": 7, "#, ""),
+        (r#"with `"rule"`"#, r#"with `"rule_id"`"#),
+        // A name or a value given without an example.
+        ("`change_kind`, with", "`change_type`, with"),
+        ("`category`, and `into`", "`category`, and `merge_into`"),
+        ("`rules_cursor`", "`rule_cursor`"),
+        ("`preview` is `true`", "`preview` is `true` with `dry_run`"),
+        // No example at all.
+        (r#"`{"batch": 12}`"#, "the batch"),
+        // An example in another line of the section.
+        ("## Over MCP\n", "## Over MCP\n\n`{\"batch_id\": 12}`\n"),
+        // No value or name is found.
+        (
+            "`create`, `rename`, `merge`, or `change_kind`, with",
+            "a verb, with",
+        ),
+        ("`name`, `kind`, `category`, and `into`", "the fields"),
+        // The form of the cursor is not told.
+        ("is an object, not a quoted text", "is a quoted text"),
+    ] {
+        let copy = SKILL.replace(said, changed);
+        assert_ne!(copy, SKILL, "nothing changed: {said}");
+        assert!(
+            argument_problem(&copy, &tools).is_some(),
+            "the check passes with {changed} for {said}"
+        );
+    }
+    assert!(argument_problem("", &tools).is_some(), "no section");
+}
+
+#[test]
+fn an_argument_renamed_in_the_server_is_found() {
+    let tools = tool_schemas();
+    let named: [(&str, &[&str]); 6] = [
+        ("classify", &["transactions", "preview"]),
+        ("correct", &["correction", "preview"]),
+        ("undo", &["batch", "preview"]),
+        (
+            "edit_categories",
+            &["change", "name", "kind", "category", "into", "preview"],
+        ),
+        (
+            "categories_and_rules",
+            &["cursor", "rules_cursor", "requests_cursor"],
+        ),
+        ("history", &["cursor"]),
+    ];
+    for (tool, arguments) in named {
+        for argument in arguments {
+            let mut renamed = tools.clone();
+            let listed = renamed.iter_mut().find(|listed| listed["name"] == tool);
+            let properties = listed.unwrap()["inputSchema"]["properties"]
+                .as_object_mut()
+                .unwrap();
+            let schema = properties.remove(*argument).expect("the tool takes it");
+            properties.insert(format!("new_{argument}"), schema);
+            assert!(
+                argument_problem(SKILL, &renamed).is_some(),
+                "the check passes when {tool} renames {argument}"
+            );
+        }
     }
 }
 
