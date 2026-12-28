@@ -75,6 +75,8 @@ TEST_TIMEOUT = int(os.environ.get("TEST_TIMEOUT", "120"))
 TEST_FILES = re.compile(r"^(?:src/(?:.+/)?tests\.rs|tests/.+)$")
 CODE_FILES = re.compile(r"^(?:src|tests)/")
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# Keep a local git setting or an attribute from changing which files and lines a diff shows.
+DIFF_OPTIONS = ("--no-relative", "--no-color", "--no-ext-diff", "--no-textconv", "--text")
 # Git attributes that merge a conflicting document by keeping the lines of both versions.
 DOCUMENT_ATTRIBUTES = "*.md merge=union\n/src/** !merge\n"
 RESULT = re.compile(
@@ -518,7 +520,7 @@ def main():
     try:
         merge_base = git(repo, "merge-base", base, head).strip()
         # A moved file counts under its old name too.
-        changed = git_fields(repo, "diff", "-z", "--name-only", "--no-renames", f"{merge_base}...{head}")
+        changed = git_fields(repo, "diff", "-z", "--name-only", "--no-renames", *DIFF_OPTIONS, f"{merge_base}...{head}")
         for name in changed:
             if CODE_FILES.match(name) and CONTROL.search(name):
                 raise CheckError(f"a changed file name holds a control character: {name!r}")
@@ -538,7 +540,7 @@ def main():
                 with open(output, "a", encoding="utf-8") as handle:
                     handle.write(f"labels={labels}\ntriggered=true\n")
             return 0
-        added = added_should_panic(git(repo, "diff", "-U0", f"{merge_base}...{head}", "--", "src", "tests"))
+        added = added_should_panic(git(repo, "diff", "-U0", *DIFF_OPTIONS, f"{merge_base}...{head}", "--", "src", "tests"))
         if added:
             print("::error::The pull request adds #[should_panic]; it hides the failure that proves the bug. Lines: " + plain("; ".join(added)))
             return 1

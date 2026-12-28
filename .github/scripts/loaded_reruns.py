@@ -32,6 +32,8 @@ RUNS = 20
 KEYWORDS = re.compile(r"tokio::time|thread::sleep|\bInstant\b|\breqwest\b|\bTcpListener\b")
 TEST_ATTRIBUTE = re.compile(r"^\s*#\[(?:[A-Za-z_]+::)*test(?:[(\]])")
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# Keep a local git setting or an attribute from changing which files and lines a diff shows.
+DIFF_OPTIONS = ("--no-relative", "--no-color", "--no-ext-diff", "--no-textconv", "--text")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 CARGO = os.environ.get("CARGO", "cargo")
@@ -185,7 +187,8 @@ def changed_lines(base, head):
     # With -z each name is exact; in the lines of a diff git quotes some names, and ends others with a tab.
     # `:(top)` counts from the root, so the folder the script runs in does not change the list.
     listing = subprocess.run(
-        ["git", "diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", span, "--", ":(top)*.rs"], capture_output=True
+        ["git", "diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", *DIFF_OPTIONS, span, "--", ":(top)*.rs"],
+        capture_output=True,
     )
     if listing.returncode != 0:
         raise ValueError(listing.stderr.decode("utf-8", "replace").strip())
@@ -194,14 +197,15 @@ def changed_lines(base, head):
         path = name.decode("utf-8", "backslashreplace")
         if CONTROL.search(path) or path.encode() != name:
             raise ValueError(f"a changed file name holds a control character or is not UTF-8: {path!r}")
-        # --text reads a file that git takes for binary, and the name counts from the root and is no pattern.
-        diff = git("diff", "-U0", "--text", "--no-renames", "--no-ext-diff", span, "--", f":(top,literal){path}")
+        # The name counts from the root and is no pattern.
+        diff = git("diff", "-U0", "--no-renames", *DIFF_OPTIONS, span, "--", f":(top,literal){path}")
         for line in diff.split("\n"):
             hunk = HUNK.match(line)
             if hunk:
                 start = int(hunk.group(1))
                 count = 1 if hunk.group(2) is None else int(hunk.group(2))
-                changed.setdefault(path, set()).update(range(start, start + max(count, 1)))
+                # A hunk that only removes lines names the line before them; the line after them changed too.
+                changed.setdefault(path, set()).update(range(start, start + (count or 2)))
     return changed
 
 
@@ -261,7 +265,7 @@ def main(argv):
     base, head = args
     try:
         names = selected_tests(base, head)
-    except (subprocess.CalledProcessError, ValueError) as error:
+    except (subprocess.CalledProcessError, OSError, ValueError) as error:
         # A workflow captures the standard output as the list of names, so only the error stream reaches its log.
         # git's text can quote the pull request: no line after the first may start a command for GitHub, and GitHub
         # reads `##[` as one anywhere in a line.
@@ -277,7 +281,7 @@ def main(argv):
     print(f"Timing-sensitive tests the change adds or alters: {', '.join(names)}")
     try:
         listed = listed_tests()
-    except RuntimeError as error:
+    except (RuntimeError, OSError) as error:
         print(f"::error::The loaded rerun could not run: {error}.")
         return 2
     paths = []

@@ -109,11 +109,20 @@ CASES = [
         with_added(NEW_TIMED), {"FAIL_TEST": "mod_a::tests::new_test", "FAIL_AT": "7"}, 1,
         {"mod_a::tests::new_test": 7}, "mod_a::tests::new_test failed on run 7 of 20",
     ),
+    ("a git that is missing stops the rerun", with_added(NEW_TIMED), {"PATH": "/nonexistent"}, 2, {}, "could not read the change"),
+    ("a cargo that is missing stops the rerun", with_added(NEW_TIMED), {"CARGO": "/nonexistent/cargo"}, 2, {}, "could not run"),
     (
         "a test missing from the list is skipped with a warning",
         with_added(NEW_TIMED.replace("new_test", "unlisted_test")), {}, 0, {}, "unlisted_test is not in the test list",
     ),
 ]
+
+
+# Git settings of a machine that change what a diff shows.
+SETTINGS = {
+    "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "diff.relative", "GIT_CONFIG_VALUE_0": "true",
+    "GIT_CONFIG_KEY_1": "color.diff", "GIT_CONFIG_VALUE_1": "always",
+}
 
 
 def git(repo, *args):
@@ -202,7 +211,7 @@ def main():
         for what, step, folder in [
             ("a changed line in a file with an unusual name", "change", "."),
             ("a renamed file with an unusual name", "rename", "."),
-            ("a run from another folder than the changed file's", "none", "other"),
+            ("a run from another folder, with settings that limit a diff to it and colour it", "none", "other"),
         ]:
             if step == "change":
                 (Path(tmp) / "src/é a.rs").write_text(NEW_TIMED.replace("from_millis(1)", "from_millis(2)"))
@@ -212,7 +221,8 @@ def main():
             git(tmp, "commit", "-q", "--allow-empty", "-m", what)
             before = "HEAD~2" if step == "none" else "HEAD~1"
             found = subprocess.run(
-                [sys.executable, str(CHECK), "--select-only", before, "HEAD"], cwd=Path(tmp) / folder, capture_output=True, text=True
+                [sys.executable, str(CHECK), "--select-only", before, "HEAD"], cwd=Path(tmp) / folder, capture_output=True, text=True,
+                env={**os.environ, **(SETTINGS if step == "none" else {})},
             )
             report(f"{what} is read", 0, found.returncode, found.stdout + found.stderr,
                    found.returncode == 0 and found.stdout.strip() == "new_test")
@@ -221,6 +231,16 @@ def main():
         )
         report("an error stays out of the list of names that a workflow captures", 2, unknown.returncode, unknown.stdout + unknown.stderr,
                unknown.returncode == 2 and unknown.stdout == "" and "::error::" in unknown.stderr)
+    with tempfile.TemporaryDirectory() as tmp:
+        git(tmp, "init", "-q")
+        (Path(tmp) / "a.rs").write_text("// top\n\n#[ignore]\n" + NEW_TIMED)
+        git(tmp, "add", "-A")
+        git(tmp, "commit", "-q", "-m", "base")
+        (Path(tmp) / "a.rs").write_text("// top\n\n" + NEW_TIMED)
+        git(tmp, "commit", "-q", "-am", "change")
+        found = subprocess.run([sys.executable, str(CHECK), "--select-only", "HEAD~1", "HEAD"], cwd=tmp, capture_output=True, text=True)
+        report("a test whose first attribute is removed is selected", 0, found.returncode, found.stdout + found.stderr,
+               found.returncode == 0 and found.stdout.strip() == "new_test")
     for what, path, shown in [("a control character", "##[x\r.rs", "'#\\#[x\\r.rs'"), ("a byte that is not UTF-8", "src/a\udcff.rs", "'src/a\\\\xff.rs'")]:
         code, output, _ = run_case(NEW_TIMED, {}, path=path)
         report(f"a changed file name with {what} stops the rerun", 2, code, output,
