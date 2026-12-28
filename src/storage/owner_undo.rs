@@ -148,17 +148,7 @@ impl Journal<'_> {
         target: BatchId,
         accepted: &[Operation],
     ) -> Result<Undone, StorageError> {
-        let found: Option<(String, String, Option<i64>)> = self
-            .tx
-            .query_row(
-                "SELECT actor, operation, undone_by_batch_id FROM batches WHERE id = ?1",
-                params![target.0],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let Some((actor, operation, undone_by)) = found else {
-            return Err(StorageError::BatchNotFound(target));
-        };
+        let (actor, operation, undone_by) = self.batch_to_undo(target)?;
         if actor != "owner" || !accepted.iter().any(|made| made.name() == operation) {
             return Err(StorageError::BatchNotUndoable {
                 batch: target,
