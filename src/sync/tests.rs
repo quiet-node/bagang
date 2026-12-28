@@ -216,7 +216,7 @@ async fn a_correction_updates_the_transaction_and_a_removal_ends_its_link() {
     assert!(links(setup.path())[1].removed);
 }
 
-/// A later copy that is not in US dollars is skipped, so the refusal stays open. The warning is then still true: it says nothing about the bank's latest copy, and only a copy that is taken in, or a removal, ends the refusal (ADR-0023 decisions 25 and 36).
+/// A later copy that is not in US dollars is skipped, so the refusal stays open. The warning is then still true: it says nothing about the bank's latest copy, and the transaction stays listed until a copy is taken in or the bank removes it. A copy that is refused again replaces the open refusal with a new one (ADR-0023 decisions 25 and 36).
 #[tokio::test]
 async fn a_refusal_stays_listed_with_a_true_warning_after_a_later_copy_that_is_not_in_us_dollars() {
     let setup = setup();

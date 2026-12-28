@@ -270,10 +270,13 @@ const INVALID_LINK_TOKEN: &str = "INVALID_LINK_TOKEN";
 /// Plaid's error code for an access token that is not valid.
 const INVALID_ACCESS_TOKEN: &str = "INVALID_ACCESS_TOKEN";
 
+/// Plaid's error code once the connections of the Trial plan are used: it adds no bank.
+pub(crate) const TRIAL_CONNECTION_LIMIT: &str = "TRIAL_CONNECTION_LIMIT";
+
 /// The engine's own error code for a connect that Plaid reports finished with no public token. It is stored and shown where Plaid's code of a failure is.
 pub(crate) const NO_PUBLIC_TOKEN: &str = "NO_PUBLIC_TOKEN";
 
-/// Asks Plaid for the result of a waiting sign-in, and exchanges a finished connect's public token. The result is read before the expiry is checked: a sign-in Plaid reports finished is carried on past its expiry, and only one Plaid does not report finished, a connect it reports finished with no public token, or one whose link token Plaid refuses, ends as expired. Any other failure is asked again, until Plaid no longer keeps the result. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed. A connect at a bank that is already connected ends with no exchange, and while the bank of a stored connection is not known because it could not be read, a connect whose result names its bank waits. A sign-in that failed at Plaid ends at once as cancelled, and so does a connect that Plaid still reports finished with no public token [`TOKEN_GRACE`] after its finish, unless the owner is trying again. When the time of the finish cannot be read, it waits until its address expires.
+/// Asks Plaid for the result of a waiting sign-in, and exchanges a finished connect's public token. The result is read before the expiry is checked: a sign-in Plaid reports finished is carried on past its expiry, and only one Plaid does not report finished, a connect it reports finished with no public token, or one whose link token Plaid refuses, ends as expired. Any other failure is asked again, until Plaid no longer keeps the result. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed, and so does an exchange Plaid refuses because the connections of the Trial plan are used. A connect at a bank that is already connected ends with no exchange, and while the bank of a stored connection is not known because it could not be read, a connect whose result names its bank waits. A sign-in that failed at Plaid ends at once as cancelled, and so does a connect that Plaid still reports finished with no public token [`TOKEN_GRACE`] after its finish, unless the owner is trying again. When the time of the finish cannot be read, it waits until its address expires.
 ///
 /// A connect that was cancelled, by the owner or by such an answer of Plaid, or whose row a restore replaced, is asked about for as long, and its connection is removed at Plaid instead of stored.
 async fn waiting(
@@ -389,6 +392,32 @@ async fn waiting(
                 refused(database, session, now).await
             }
         }
+        Err(PlaidError::Refused {
+            code: Some(code), ..
+        }) if code.as_str() == TRIAL_CONNECTION_LIMIT => {
+            at_trial_limit(database, session, code, now).await
+        }
+        Err(error) => failed(&error, Watch::Waiting),
+    }
+}
+
+/// Ends a connect whose exchange Plaid refused with `code` because the connections of the Trial plan are used. One the owner had not cancelled ends as cancelled with that code.
+async fn at_trial_limit(
+    database: &Database,
+    session: &SignIn,
+    code: PlaidCode,
+    now: Timestamp,
+) -> Watch {
+    match database.refuse_exchange(session, code, now).await {
+        Ok(Ok(())) => {
+            tracing::warn!(
+                op = "connect_bank",
+                reason = TRIAL_CONNECTION_LIMIT,
+                "the connection limit of Plaid's Trial plan is reached, so Plaid refused to exchange the public token of a bank sign-in. The sign-in ended, and the exchange is not tried again"
+            );
+            Watch::Done
+        }
+        Ok(Err(error)) => failed(&error, Watch::Waiting),
         Err(error) => failed(&error, Watch::Waiting),
     }
 }
@@ -469,7 +498,7 @@ async fn settle_cancelled(database: &Database, session: &SignIn) -> Watch {
 }
 
 /// Whether `error` is Plaid's refusal with the error code `refusal`.
-fn refused_as(error: &PlaidError, refusal: &str) -> bool {
+pub(crate) fn refused_as(error: &PlaidError, refusal: &str) -> bool {
     matches!(error, PlaidError::Refused { code: Some(code), .. } if code.as_str() == refusal)
 }
 

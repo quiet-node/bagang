@@ -1,5 +1,8 @@
 //! Provider connections, transactions, and their links as stored, and one provider update applied whole (ADR-0013 decisions 3, 10, 11 and 13, ADR-0023 decisions 2, 4, 5 and 28).
 
+mod correct;
+pub(crate) use correct::BankAccount;
+
 use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
 use super::refusals::{self, NewRefusal, Resolution};
 use super::rules::Setter;
@@ -545,7 +548,7 @@ struct Purchase {
 }
 
 /// A transaction's bank facts, as stored and as journaled.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Facts {
     account: i64,
     amount: i64,
@@ -888,13 +891,16 @@ impl Journal<'_> {
                  WHERE links.provider_connection_id = ?1 AND source_identifier = ?3
                  ORDER BY removed_at IS NOT NULL,
                      removed_at IS NULL AND links.provider_account IS ?2 DESC,
-                     removed_at IS NULL AND EXISTS (
-                         SELECT 1 FROM accounts
-                         WHERE accounts.provider_connection_id = ?1 AND accounts.provider_account = links.provider_account
-                     ) DESC,
+                     removed_at IS NULL AND CASE
+                         WHEN ?4 IS NULL THEN EXISTS (
+                             SELECT 1 FROM accounts
+                             WHERE accounts.provider_connection_id = ?1 AND accounts.provider_account = links.provider_account
+                         )
+                         ELSE links.provider_account IN (SELECT value FROM json_each(?4))
+                     END DESC,
                      links.id DESC
                  LIMIT 1",
-                params![connection.0, feed, identifier],
+                params![connection.0, feed, identifier, self.live_then],
                 |row| {
                     Ok(Held {
                         link: LinkId(row.get(0)?),
@@ -928,12 +934,15 @@ impl Journal<'_> {
             return Ok(None);
         };
         let live_feed: bool = self.tx.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM transaction_links AS links JOIN accounts
-                     ON accounts.provider_connection_id = links.provider_connection_id AND accounts.provider_account = links.provider_account
-                 WHERE links.id = ?1
-             )",
-            params![held.link.0],
+            "SELECT CASE
+                 WHEN ?2 IS NULL THEN EXISTS (
+                     SELECT 1 FROM accounts
+                     WHERE accounts.provider_connection_id = links.provider_connection_id AND accounts.provider_account = links.provider_account
+                 )
+                 ELSE links.provider_account IN (SELECT value FROM json_each(?2))
+             END
+             FROM transaction_links AS links WHERE links.id = ?1",
+            params![held.link.0, self.live_then],
             |row| row.get(0),
         )?;
         let decided = live_feed.then_some(held.transaction);
@@ -1086,7 +1095,7 @@ impl Journal<'_> {
         self.of_one_purchase(connection, identifier, rows)
     }
 
-    /// Those of `links` that report the purchase `connection` reports under `identifier`: each link of another connection, and each link of this one under that identifier or an earlier name of it.
+    /// Those of `links` that report the purchase `connection` reports under `identifier`: each link of another connection, and each link of this one under that identifier or an earlier name of it. While a correction says a sync again, a link of a connection that was not removed by then is not one: that connection could still withdraw its purchase itself.
     fn of_one_purchase(
         &self,
         connection: ConnectionId,
@@ -1096,10 +1105,14 @@ impl Journal<'_> {
         let mut reports = Vec::new();
         for link in links {
             let link = link?;
-            if link.connection != connection
-                || link.identifier == identifier
-                || self.earlier_name(connection, &link.identifier, identifier)?
-            {
+            let same = if link.connection == connection {
+                link.identifier == identifier
+                    || self.earlier_name(connection, &link.identifier, identifier)?
+            } else {
+                let then = self.removed_then.as_ref();
+                then.is_none_or(|removed| removed.contains(&link.connection))
+            };
+            if same {
                 reports.push(link);
             }
         }
@@ -1519,14 +1532,14 @@ impl Journal<'_> {
         )
     }
 
-    /// Gives `to`, when it has no category, `category`, which `from` held, with the batch or the rule that set it, journaled as carried from `from` so that undoing that batch or rule also reaches `to` (ADR-0023 decision 28).
+    /// Gives `to`, when it has no category, `category`, which `from` held, with the batch or the rule that set it, journaled as carried from `from` so that undoing that batch or rule also reaches `to` (ADR-0023 decision 28). A correction that says the syncs again carries nothing: it gives each category at its end.
     fn carry(
         &mut self,
         from: TransactionId,
         category: Category,
         to: TransactionId,
     ) -> Result<(), StorageError> {
-        let Some((category, set_by)) = category else {
+        let Some((category, set_by)) = category.filter(|_| self.removed_then.is_none()) else {
             return Ok(());
         };
         let held: Option<i64> = self.tx.query_row(
@@ -1594,6 +1607,26 @@ impl Journal<'_> {
         Ok(true)
     }
 
+    /// Ends the links of `connection` made after the link `after` to pending transactions. A pending transaction is the provider's promise of a posting, which a removed connection can never keep (ADR-0013 decision 13).
+    fn end_pending(&mut self, connection: ConnectionId, after: i64) -> Result<(), StorageError> {
+        let pending = {
+            let mut statement = self.tx.prepare(
+                "SELECT transaction_links.id
+                 FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
+                 WHERE transaction_links.provider_connection_id = ?1 AND transaction_links.removed_at IS NULL
+                     AND transactions.state = 'pending' AND transaction_links.id > ?2
+                 ORDER BY transaction_links.id",
+            )?;
+            let rows =
+                statement.query_map(params![connection.0, after], |row| row.get(0).map(LinkId))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for link in pending {
+            self.end(link)?;
+        }
+        Ok(())
+    }
+
     /// Marks the connection removed, ends its links to pending transactions, and closes its open accounts, each with its journal entry, and cancels a waiting repair sign-in of it. A connection already removed changes nothing.
     fn remove_connection(&mut self, connection: ConnectionId) -> Result<(), StorageError> {
         let removed_at: Option<i64> = self.tx.query_row(
@@ -1614,21 +1647,7 @@ impl Journal<'_> {
             None,
             Some(&json!(self.now)),
         )?;
-        // A pending transaction is the provider's promise of a posting, which a removed connection can never keep, so its link ends (ADR-0013 decision 13).
-        let pending = {
-            let mut statement = self.tx.prepare(
-                "SELECT transaction_links.id
-                 FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
-                 WHERE transaction_links.provider_connection_id = ?1 AND transaction_links.removed_at IS NULL
-                     AND transactions.state = 'pending'
-                 ORDER BY transaction_links.id",
-            )?;
-            let rows = statement.query_map(params![connection.0], |row| row.get(0).map(LinkId))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        for link in pending {
-            self.end(link)?;
-        }
+        self.end_pending(connection, 0)?;
         // A waiting repair of the connection ends with it, as bookkeeping, so it blocks no later sign-in.
         self.tx.execute(
             "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1

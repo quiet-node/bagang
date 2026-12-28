@@ -471,6 +471,15 @@ fn a_closed_account_the_owner_names_is_reopened_and_joined_to_the_new_connection
         .collect();
     let s = |text: &str| Some(text.to_owned());
     let joined = connection.to_string();
+    let answer = |provider_account: &str, last_four: &str| {
+        let answer = serde_json::json!({
+            "provider_connection": connection,
+            "provider_account": provider_account,
+            "name": "Checking",
+            "last_four": last_four,
+        });
+        Some(answer.to_string())
+    };
     assert_eq!(
         changes,
         [
@@ -487,6 +496,12 @@ fn a_closed_account_the_owner_names_is_reopened_and_joined_to_the_new_connection
                 s("\"old-account\""),
                 s("\"account-checking-1\"")
             ),
+            (
+                from_removed.0,
+                s("bank_account"),
+                None,
+                answer("account-checking-1", "0000")
+            ),
             (unjoined.0, s("closed"), s("true"), s("false")),
             (
                 unjoined.0,
@@ -499,6 +514,12 @@ fn a_closed_account_the_owner_names_is_reopened_and_joined_to_the_new_connection
                 s("provider_account"),
                 s("null"),
                 s("\"account-savings-1\"")
+            ),
+            (
+                unjoined.0,
+                s("bank_account"),
+                None,
+                answer("account-savings-1", "1111")
             ),
         ]
     );
