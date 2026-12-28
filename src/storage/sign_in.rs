@@ -346,6 +346,26 @@ fn hold(
     Ok(changed == 1)
 }
 
+/// Ends the waiting session of `id` and `link_token` as cancelled at `now`, with Plaid's error `code`. Returns false, and changes nothing, when the session is not waiting.
+fn mark_failed(
+    tx: &Transaction<'_>,
+    id: SignInId,
+    link_token: &Secret,
+    code: Option<&PlaidCode>,
+    now: Timestamp,
+) -> Result<bool, StorageError> {
+    let changed = tx.execute(
+        "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1, error_code = ?2 WHERE id = ?3 AND link_token = ?4 AND state = 'waiting'",
+        params![
+            now.as_millisecond(),
+            code.map(PlaidCode::as_str),
+            id.0,
+            link_token.expose()
+        ],
+    )?;
+    Ok(changed == 1)
+}
+
 /// Marks the cancelled connect whose link token is `link_token` settled, if there is one. The link token alone names it, as a restore can give it another identifier.
 fn mark_settled(tx: &Transaction<'_>, link_token: &Secret) -> Result<(), StorageError> {
     tx.execute(
@@ -590,16 +610,21 @@ impl Database {
     ) -> Reply<Result<bool, StorageError>> {
         let (id, link_token) = (session.id, session.link_token.clone());
         keep(self, move |tx| {
-            let changed = tx.execute(
-                "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1, error_code = ?2 WHERE id = ?3 AND link_token = ?4 AND state = 'waiting'",
-                params![
-                    now.as_millisecond(),
-                    code.as_ref().map(PlaidCode::as_str),
-                    id.0,
-                    link_token.expose()
-                ],
-            )?;
-            Ok(changed == 1)
+            mark_failed(tx, id, &link_token, code.as_ref(), now)
+        })
+    }
+
+    /// Ends the connect `session` for good at `now`, after Plaid refused the exchange of its public token with the error `code` and no later exchange can succeed: a waiting session ends as cancelled with the code, and one cancelled before stays as it is. Plaid is asked nothing more about either, also after a start.
+    pub(crate) fn refuse_exchange(
+        &self,
+        session: &SignIn,
+        code: PlaidCode,
+        now: Timestamp,
+    ) -> Reply<Result<(), StorageError>> {
+        let (id, link_token) = (session.id, session.link_token.clone());
+        keep(self, move |tx| {
+            mark_failed(tx, id, &link_token, Some(&code), now)?;
+            mark_settled(tx, &link_token)
         })
     }
 
@@ -804,7 +829,7 @@ impl super::Journal<'_> {
     }
 
     /// Creates an open account of `connection`, and journals the new row.
-    fn connected_account(
+    pub(super) fn connected_account(
         &mut self,
         connection: ConnectionId,
         account: &NewAccount,
@@ -840,41 +865,25 @@ impl super::Journal<'_> {
         connection: ConnectionId,
         account: &NewAccount,
     ) -> Result<AccountId, StorageError> {
-        let found = self
-            .tx
-            .query_row(
-                "SELECT accounts.provider_connection_id, accounts.provider_account
-                 FROM accounts LEFT JOIN provider_connections ON provider_connections.id = accounts.provider_connection_id
+        let fits: bool = self.tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM accounts LEFT JOIN provider_connections ON provider_connections.id = accounts.provider_connection_id
                  WHERE accounts.id = ?1 AND accounts.closed = 1 AND accounts.institution = ?2 AND accounts.last_four = ?3
-                   AND (accounts.provider_connection_id IS NULL OR provider_connections.removed_at IS NOT NULL)",
-                params![closed.0, account.institution, account.last_four],
-                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<String>>(1)?)),
-            )
-            .optional()?
-            .ok_or(StorageError::SignInAnswersInvalid)?;
-        let (old_connection, old_account) = found;
-        self.tx.execute(
-            "UPDATE accounts SET closed = 0, provider_connection_id = ?1, provider_account = ?2 WHERE id = ?3",
-            params![connection.0, account.provider_account, closed.0],
+                     AND (accounts.provider_connection_id IS NULL OR provider_connections.removed_at IS NOT NULL)
+             )",
+            params![closed.0, account.institution, account.last_four],
+            |row| row.get(0),
         )?;
-        let record = Record::Account(closed);
-        self.record(
-            record,
-            Some("closed"),
-            Some(&json!(true)),
-            Some(&json!(false)),
-        )?;
-        self.record(
-            record,
-            Some("provider_connection"),
-            Some(&json!(old_connection)),
-            Some(&json!(connection.0)),
-        )?;
-        self.record(
-            record,
-            Some("provider_account"),
-            Some(&json!(old_account)),
-            Some(&json!(account.provider_account)),
+        if !fits {
+            return Err(StorageError::SignInAnswersInvalid);
+        }
+        self.set_feed(closed, Some((connection, &account.provider_account)), false)?;
+        self.give_bank_account(
+            closed,
+            connection,
+            &account.provider_account,
+            &account.name,
+            account.last_four.as_deref(),
         )?;
         Ok(closed)
     }

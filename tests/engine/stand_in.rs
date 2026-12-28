@@ -13,19 +13,19 @@ const KEYS: &str = "sandbox\nsentinel-client-id\nsentinel-plaid-secret\n";
 
 /// One request as it arrived: its path, and its head and body as text.
 #[derive(Clone, Debug)]
-struct Received {
-    path: String,
-    text: String,
+pub struct Received {
+    pub path: String,
+    pub text: String,
 }
 
 /// A listener on a loopback port of its own that answers each request with `answer` of its path, a status line with any extra headers and a body, and keeps what it received. It listens until the test program ends.
-struct Listener {
-    address: String,
+pub struct Listener {
+    pub address: String,
     received: Arc<Mutex<Vec<Received>>>,
 }
 
 impl Listener {
-    fn start(answer: impl Fn(&str) -> (String, String) + Send + 'static) -> Self {
+    pub fn start(answer: impl Fn(&str) -> (String, String) + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let received = Arc::new(Mutex::new(Vec::new()));
@@ -48,7 +48,7 @@ impl Listener {
         Self::start(|_| ("200 OK".to_owned(), "{}".to_owned()))
     }
 
-    fn received(&self) -> Vec<Received> {
+    pub fn received(&self) -> Vec<Received> {
         self.received.lock().unwrap().clone()
     }
 }
@@ -97,16 +97,13 @@ fn fixture(name: &str) -> String {
     .unwrap()
 }
 
-/// Plaid's answer to `path` for a sign-in that is finished at once and an account list with no transactions yet.
-fn plaid(path: &str) -> (String, String) {
+/// Plaid's answer to `path` for a sign-in that is finished at once and an account list with no transactions yet, with the placeholder tokens of the fixtures.
+pub fn placeholders(path: &str) -> (String, String) {
     let body = match path {
         "/link/token/create" => fixture("link_token_create.json")
-            .replace("2026-12-08T10:30:00Z", "2999-01-01T00:00:00Z")
-            .replace("link-token-placeholder-1", "sentinel-link-token"),
-        "/link/token/get" => fixture("link_token_get_connected.json")
-            .replace("public-token-placeholder-1", "sentinel-public-token"),
-        "/item/public_token/exchange" => fixture("item_public_token_exchange.json")
-            .replace("access-token-placeholder-1", "sentinel-access-token"),
+            .replace("2026-12-08T10:30:00Z", "2999-01-01T00:00:00Z"),
+        "/link/token/get" => fixture("link_token_get_connected.json"),
+        "/item/public_token/exchange" => fixture("item_public_token_exchange.json"),
         "/item/get" => fixture("item_get_healthy.json"),
         "/accounts/get" => fixture("accounts_get.json"),
         "/transactions/sync" => fixture("transactions_sync_empty.json"),
@@ -116,8 +113,18 @@ fn plaid(path: &str) -> (String, String) {
     ("200 OK".to_owned(), body)
 }
 
+/// The same answers with sentinels for the tokens, so a test finds a token that leaves the engine.
+fn plaid(path: &str) -> (String, String) {
+    let (head, body) = placeholders(path);
+    let body = body
+        .replace("link-token-placeholder-1", "sentinel-link-token")
+        .replace("public-token-placeholder-1", "sentinel-public-token")
+        .replace("access-token-placeholder-1", "sentinel-access-token");
+    (head, body)
+}
+
 /// Names `address` as the stand-in in the settings file.
-fn name_stand_in(folders: &Folders, address: &str) {
+pub fn name_stand_in(folders: &Folders, address: &str) {
     fs::write(
         folders.data.join("settings.json"),
         format!(r#"{{"port": 0, "plaid_stand_in": "{address}"}}"#),
@@ -138,7 +145,7 @@ fn serve_behind(folders: &Folders, proxy: &Listener) -> Server {
 }
 
 /// Runs `bagang bank keys` with the made-up keys on its standard input.
-fn store_keys(folders: &Folders) -> Output {
+pub fn store_keys(folders: &Folders) -> Output {
     let mut child = folders
         .command(&["bank", "keys"])
         .stdin(Stdio::piped())

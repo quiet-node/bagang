@@ -131,6 +131,7 @@ fn every_error() -> Vec<OpError> {
             code: PlaidCode::parse("INVALID_API_KEYS"),
         },
         OpError::PlaidUnreachable,
+        OpError::PlaidTrialConnectionLimit,
         OpError::PlaidEnvironmentMismatch {
             held: Environment::Sandbox,
         },
@@ -150,6 +151,9 @@ fn every_error() -> Vec<OpError> {
         },
         OpError::ConnectionNotFound,
         OpError::ConnectionRemoved,
+        OpError::AccountOfAnotherBank,
+        OpError::AccountReportedAlready,
+        OpError::BankAccountChanged,
         OpError::BatchNotFound { batch: BatchId(9) },
         OpError::BatchNotUndoable {
             batch: BatchId(2),
@@ -302,6 +306,7 @@ fn every_error() -> Vec<OpError> {
             | OpError::PlaidOnly => {}
             OpError::PlaidKeysRefused { .. }
             | OpError::PlaidUnreachable
+            | OpError::PlaidTrialConnectionLimit
             | OpError::PlaidEnvironmentMismatch { .. } => {}
             OpError::PlaidKeysMissing
             | OpError::SignInWaiting { .. }
@@ -310,7 +315,10 @@ fn every_error() -> Vec<OpError> {
             | OpError::SignInAnswersInvalid => {}
             OpError::BankAlreadyConnected { .. }
             | OpError::ConnectionNotFound
-            | OpError::ConnectionRemoved => {}
+            | OpError::ConnectionRemoved
+            | OpError::AccountOfAnotherBank
+            | OpError::AccountReportedAlready
+            | OpError::BankAccountChanged => {}
             OpError::BatchNotFound { .. }
             | OpError::BatchNotUndoable { .. }
             | OpError::AlreadyUndone { .. }
@@ -365,12 +373,15 @@ fn codes_are_stable() {
             "account_connected",
             "account_name_invalid",
             "account_not_found",
+            "account_of_another_bank",
+            "account_reported_already",
             "already_marked",
             "already_undone",
             "backup_environment_mismatch",
             "backup_invalid",
             "backup_newer",
             "backups_unreachable",
+            "bank_account_changed",
             "bank_already_connected",
             "batch_not_found",
             "batch_not_undoable",
@@ -415,6 +426,7 @@ fn codes_are_stable() {
             "plaid_keys_missing",
             "plaid_keys_refused",
             "plaid_only",
+            "plaid_trial_connection_limit",
             "plaid_unreachable",
             "removal_not_confirmed",
             "request_too_large",
@@ -501,6 +513,18 @@ fn a_storage_error_maps_to_its_code() {
         "internal"
     );
     assert_eq!(code(StorageError::KeyNameTaken), "key_name_taken");
+    assert_eq!(
+        code(StorageError::AccountOfAnotherBank),
+        "account_of_another_bank"
+    );
+    assert_eq!(
+        code(StorageError::AccountReportedAlready),
+        "account_reported_already"
+    );
+    assert_eq!(
+        code(StorageError::BankAccountChanged),
+        "bank_account_changed"
+    );
     assert_eq!(code(StorageError::KeyNotFound), "key_not_found");
     assert_eq!(
         code(StorageError::CategoryRequestWaiting(CategoryRequestId(3))),
@@ -1088,6 +1112,8 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("repair_connection", [false, false, false, true]),
     ("check_remove_connection", [false, false, false, true]),
     ("remove_connection", [false, false, false, true]),
+    ("bank_accounts", [false, false, false, true]),
+    ("correct_account", [false, false, false, true]),
     ("undo", [false, false, true, false]),
     ("list_category_requests", [false, false, false, true]),
     ("approve_category_request", [false, false, false, true]),
@@ -1551,6 +1577,35 @@ async fn run(
             )
             .await
             .map(drop)
+        }
+        "bank_accounts" => {
+            let connection = storage::testing::add_connection(
+                database.path(),
+                &format!("item-accounts-{}", caller_name(&caller)),
+                "token",
+            );
+            super::bank_accounts(database, caller, super::BankAccountsRequest { connection })
+                .await
+                .map(drop)
+        }
+        "correct_account" => {
+            let path = database.path().to_path_buf();
+            let connection = storage::testing::add_connection(
+                &path,
+                &format!("item-correct-{}", caller_name(&caller)),
+                "token",
+            );
+            let from = storage::testing::add_account(&path, connection, "account-1");
+            storage::testing::journal_feed(&path, from, connection, "account-1");
+            let request = super::CorrectAccountRequest {
+                connection,
+                provider_account: "account-1".to_owned(),
+                from,
+                to: None,
+            };
+            super::correct_account(database, caller, request, now)
+                .await
+                .map(drop)
         }
         "undo" => {
             // Key 1, a full key, classifies; the caller undoes that batch.

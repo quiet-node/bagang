@@ -1,7 +1,7 @@
 use super::{Applied, ConnectionId, TransactionId};
 use crate::bank_text::BankText;
 use crate::money::Cents;
-use crate::plaid::{Changes, History, List, Refusal, Refused, Removed, Skipped, Transaction};
+use crate::plaid::{Changes, History, Refusal, Refused, Removed, Skipped, Transaction};
 use crate::storage::testing::{
     StoredLink, StoredRefusal, account_closed, add_account, add_connection, add_rule,
     add_spending_category, batches, classify, connection, entries, fail_links_to, links, refusals,
@@ -17,6 +17,8 @@ use proptest::prelude::*;
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+mod correct;
 
 const TOKEN: &str = "sentinel-access-token";
 
@@ -327,16 +329,14 @@ fn a_transaction_for_an_account_this_connection_does_not_hold_is_kept_as_a_refus
 /// A journal entry of a refusal: its identifier, field, old value and new value.
 type Entry = (i64, Option<String>, Option<String>, Option<String>);
 
-/// A refusal the client read from `list` of the update, with `place` readable transactions of that list before it.
-fn refusal(id: Option<&str>, reason: Refused, list: List, place: usize) -> Refusal {
+/// A refusal the client read from the update.
+fn refusal(id: Option<&str>, reason: Refused) -> Refusal {
     Refusal {
         transaction_id: id.map(str::to_owned),
         account_id: Some("account-checking-1".to_owned()),
         amount_text: Some("12.345".to_owned()),
         date: Some(day("2026-12-01")),
         reason,
-        list,
-        place,
     }
 }
 
@@ -368,18 +368,13 @@ fn each_refused_transaction_is_kept_journaled_and_the_bookmark_still_moves() {
     unknown.account_id = "account-new-7".to_owned();
     let mut changes = update(vec![unknown], vec![], &[], "c1");
     changes.refused = vec![
-        refusal(
-            Some("t-cents"),
-            Refused::MoreThanTwoDecimals,
-            List::Added,
-            0,
-        ),
+        refusal(Some("t-cents"), Refused::MoreThanTwoDecimals),
         Refusal {
             transaction_id: None,
             account_id: None,
             amount_text: None,
             date: None,
-            ..refusal(None, Refused::Unreadable, List::Modified, 0)
+            ..refusal(None, Refused::Unreadable)
         },
     ];
     let applied = setup.apply(changes, 0);
@@ -510,7 +505,7 @@ fn a_refusal_dated_before_year_zero_is_kept_with_no_date() {
     let mut changes = update(vec![], vec![], &[], "c1");
     changes.refused = vec![Refusal {
         date: Some(day("-000001-01-01")),
-        ..refusal(Some("t-1"), Refused::MoreThanTwoDecimals, List::Added, 0)
+        ..refusal(Some("t-1"), Refused::MoreThanTwoDecimals)
     }];
     assert_kept(
         &setup,
@@ -560,7 +555,7 @@ fn a_refusal_dated_on_the_last_day_of_year_9999_keeps_its_date() {
     let mut changes = update(vec![], vec![], &[], "c1");
     changes.refused = vec![Refusal {
         date: Some(day("9999-12-31")),
-        ..refusal(Some("t-1"), Refused::MoreThanTwoDecimals, List::Added, 0)
+        ..refusal(Some("t-1"), Refused::MoreThanTwoDecimals)
     }];
     assert_kept(
         &setup,
@@ -631,7 +626,7 @@ fn a_refusal_with_an_empty_identifier_and_account_is_kept_with_neither() {
     let mut changes = update(vec![], vec![], &[], "c1");
     changes.refused = vec![Refusal {
         account_id: Some(String::new()),
-        ..refusal(Some(""), Refused::Unreadable, List::Added, 0)
+        ..refusal(Some(""), Refused::Unreadable)
     }];
     assert_kept(
         &setup,
@@ -656,9 +651,9 @@ fn a_later_update_resolves_a_refusal_by_the_bank_s_latest_word() {
     let setup = setup();
     let mut first = update(vec![], vec![], &[], "c1");
     first.refused = vec![
-        refusal(Some("t-1"), Refused::MoreThanTwoDecimals, List::Added, 0),
-        refusal(Some("t-2"), Refused::MoreThanTwoDecimals, List::Added, 0),
-        refusal(Some("t-3"), Refused::Unreadable, List::Added, 0),
+        refusal(Some("t-1"), Refused::MoreThanTwoDecimals),
+        refusal(Some("t-2"), Refused::MoreThanTwoDecimals),
+        refusal(Some("t-3"), Refused::Unreadable),
     ];
     setup.apply(first, 0);
     let entries_before = entries(path(&setup)).len();
@@ -669,12 +664,7 @@ fn a_later_update_resolves_a_refusal_by_the_bank_s_latest_word() {
         &["t-2"],
         "c2",
     );
-    second.refused = vec![refusal(
-        Some("t-3"),
-        Refused::MoreThanTwoDecimals,
-        List::Modified,
-        1,
-    )];
+    second.refused = vec![refusal(Some("t-3"), Refused::MoreThanTwoDecimals)];
     let applied = setup.apply(second, 1);
     assert_eq!((applied.added, applied.refused), (1, 1));
     assert_eq!(
@@ -732,109 +722,12 @@ fn a_later_update_resolves_a_refusal_by_the_bank_s_latest_word() {
     );
 }
 
-/// Inside one update the bank's latest word decides, as two separate updates would end: a removal of an identifier wins over its refusal, a readable copy sent after a refusal of the same identifier wins over it, and a refusal sent after a readable copy is kept open beside the transaction taken in.
-#[test]
-fn inside_one_update_the_bank_s_latest_word_on_a_refused_identifier_decides() {
-    let setup = setup();
-    let mut changes = update(
-        vec![
-            posted("t-later", 100, "2026-12-01", "A"),
-            posted("t-earlier", 200, "2026-12-01", "B"),
-        ],
-        vec![posted("t-modified", 300, "2026-12-01", "C")],
-        &["t-removed"],
-        "c1",
-    );
-    changes.refused = vec![
-        refusal(
-            Some("t-removed"),
-            Refused::MoreThanTwoDecimals,
-            List::Added,
-            0,
-        ),
-        // Before `t-later`, the first readable added transaction.
-        refusal(
-            Some("t-later"),
-            Refused::MoreThanTwoDecimals,
-            List::Added,
-            0,
-        ),
-        // After every added transaction, before the modified one of the same identifier.
-        refusal(
-            Some("t-modified"),
-            Refused::MoreThanTwoDecimals,
-            List::Added,
-            2,
-        ),
-        // After `t-earlier`, in the modified list.
-        refusal(
-            Some("t-earlier"),
-            Refused::MoreThanTwoDecimals,
-            List::Modified,
-            1,
-        ),
-    ];
-    let applied = setup.apply(changes, 0);
-    assert_eq!((applied.added, applied.refused), (3, 1));
-    assert_eq!(
-        refusal_states(&setup),
-        [state_of(Some("t-earlier"), "more_than_two_decimals", None)]
-    );
-}
-
-/// The modified list comes after the whole added list: a refusal before the first readable modified transaction is still later than a readable added copy of the same identifier, so it is kept.
-#[test]
-fn a_refusal_at_the_start_of_the_modified_list_is_later_than_an_added_copy() {
-    let setup = setup();
-    let mut changes = update(
-        vec![posted("t-1", 100, "2026-12-01", "A")],
-        vec![],
-        &[],
-        "c1",
-    );
-    changes.refused = vec![refusal(
-        Some("t-1"),
-        Refused::MoreThanTwoDecimals,
-        List::Modified,
-        0,
-    )];
-    let applied = setup.apply(changes, 0);
-    assert_eq!((applied.added, applied.refused), (1, 1));
-    assert_eq!(
-        refusal_states(&setup),
-        [state_of(Some("t-1"), "more_than_two_decimals", None)]
-    );
-}
-
-/// A copy for an unknown account and a refused copy of one identifier: whichever the bank sent last is the one refusal kept.
-#[test]
-fn the_last_of_an_unknown_account_copy_and_a_refused_copy_is_the_one_kept() {
-    for (place, reason) in [(1, "more_than_two_decimals"), (0, "unknown_account")] {
-        let setup = setup();
-        let mut unknown = posted("t-x", 100, "2026-12-01", "A");
-        unknown.account_id = "account-new-7".to_owned();
-        let mut changes = update(vec![unknown], vec![], &[], "c1");
-        changes.refused = vec![refusal(
-            Some("t-x"),
-            Refused::MoreThanTwoDecimals,
-            List::Added,
-            place,
-        )];
-        let applied = setup.apply(changes, 0);
-        assert_eq!(applied.refused, 1, "{reason}");
-        assert_eq!(
-            refusal_states(&setup),
-            [state_of(Some("t-x"), reason, None)]
-        );
-    }
-}
-
 /// An update that only refuses writes a batch for its refusals; an update that resolves nothing and refuses nothing writes none.
 #[test]
 fn an_update_that_only_refuses_still_writes_its_batch() {
     let setup = setup();
     let mut changes = update(vec![], vec![], &[], "c1");
-    changes.refused = vec![refusal(Some("t-1"), Refused::Unreadable, List::Added, 0)];
+    changes.refused = vec![refusal(Some("t-1"), Refused::Unreadable)];
     assert!(setup.apply(changes, 0).batch.is_some());
     assert_eq!(
         setup.apply(update(vec![], vec![], &["t-9"], "c2"), 1).batch,
@@ -1780,6 +1673,7 @@ fn replay(path: &Path) -> (BTreeMap<i64, serde_json::Value>, Vec<StoredLink>) {
             (("transaction_link_id", link), Some("removed_at")) => {
                 links.get_mut(&link).unwrap().removed = new.is_some();
             }
+            (("account_id" | "provider_connection_id", _), _) => {}
             other => panic!("unexpected entry {other:?}"),
         }
     }
@@ -2530,12 +2424,7 @@ fn a_connection_the_provider_no_longer_knows_ends_its_waiting_repair() {
 fn a_refusal_whose_identifier_starts_with_a_nul_character_is_kept_with_its_identifier() {
     let setup = setup();
     let mut changes = update(vec![], vec![], &[], "c1");
-    changes.refused = vec![refusal(
-        Some("\u{0}abc"),
-        Refused::Unreadable,
-        List::Added,
-        0,
-    )];
+    changes.refused = vec![refusal(Some("\u{0}abc"), Refused::Unreadable)];
     assert_kept(
         &setup,
         changes,

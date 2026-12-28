@@ -275,6 +275,14 @@ It shows the bank that ends and how many of its accounts close, then asks. Read 
 
 After a `yes` you see `"removed":true`. Its accounts close. Posted purchases and their categories stay counted, and pending ones no longer count. On the Trial plan, the connection is not given back.
 
+**To see which stored account each of the bank's accounts belongs to, or to correct a wrong one:**
+
+```bash
+bagang bank accounts 1
+```
+
+Answer by number, or press Enter to change nothing. To take a correction back, run it again and choose the earlier account. `v0.0.3` does not have this command.
+
 ### Sleep, restart and logs
 
 - **Start.** The installed server starts when you log in, not when the machine starts. On Linux, the `loginctl` command in [Install](#install) makes it start with the machine. After a failure it starts again by itself. On Linux it stops at your last logout, unless you ran that command.

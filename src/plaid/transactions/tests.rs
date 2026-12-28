@@ -1,8 +1,9 @@
-use super::{History, List, Refusal, Refused, Skipped, read_page};
+use super::{History, Refusal, Refused, Skipped, read_page};
 use crate::money::Cents;
 use crate::plaid::PlaidError;
 use crate::plaid::tests::{
-    ACCESS_TOKEN, Reply, access_token, assert_no_secret, everything_printed, fixture, serve,
+    ACCESS_TOKEN, Reply, access_token, assert_no_secret, everything_printed, fixture, page_of,
+    serve,
 };
 use jiff::civil::date;
 use proptest::prelude::*;
@@ -183,35 +184,18 @@ fn a_transaction_missing_a_field_the_engine_uses_is_skipped_and_counted() {
             unreadable: 4
         }
     );
-    let kept: Vec<(Option<&str>, Option<jiff::civil::Date>, List, usize)> = page
+    let kept: Vec<(Option<&str>, Option<jiff::civil::Date>)> = page
         .refused
         .iter()
-        .map(|refusal| {
-            (
-                refusal.transaction_id.as_deref(),
-                refusal.date,
-                refusal.list,
-                refusal.place,
-            )
-        })
+        .map(|refusal| (refusal.transaction_id.as_deref(), refusal.date))
         .collect();
     assert_eq!(
         kept,
         [
-            (None, Some(date(2026, 11, 30)), List::Added, 0),
-            (Some("transaction-2"), None, List::Added, 0),
-            (
-                Some("transaction-3"),
-                Some(date(2026, 12, 2)),
-                List::Added,
-                0
-            ),
-            (
-                Some("transaction-4"),
-                Some(date(2026, 11, 28)),
-                List::Modified,
-                0
-            ),
+            (None, Some(date(2026, 11, 30))),
+            (Some("transaction-2"), None),
+            (Some("transaction-3"), Some(date(2026, 12, 2))),
+            (Some("transaction-4"), Some(date(2026, 11, 28))),
         ]
     );
     assert!(
@@ -240,8 +224,6 @@ fn a_refused_transaction_keeps_what_could_be_read_of_it() {
             amount_text: Some("12.345".to_owned()),
             date: Some(date(2026, 12, 1)),
             reason: Refused::MoreThanTwoDecimals,
-            list: List::Added,
-            place: 0,
         }
     );
     for (amount, text, reason) in [
@@ -316,11 +298,9 @@ fn a_transaction_that_is_not_an_object_is_refused_with_nothing_read() {
                 &refusal.transaction_id,
                 &refusal.account_id,
                 &refusal.amount_text,
-                &refusal.date,
-                refusal.list,
-                refusal.place
+                &refusal.date
             ),
-            (&None, &None, &None, &None, List::Added, 0),
+            (&None, &None, &None, &None),
             "{place}"
         );
     }
@@ -426,66 +406,50 @@ async fn every_page_of_an_update_is_fetched_and_held_together() {
     );
 }
 
-/// A page of an update whose added and modified lists hold the given transactions, each written as `(identifier, amount)`.
-fn page_of(added: &[(&str, &str)], modified: &[(&str, &str)], next: &str, more: bool) -> String {
-    let list = |items: &[(&str, &str)]| {
-        items
-            .iter()
-            .map(|(id, amount)| format!(r#"{{"transaction_id": "{id}", "account_id": "account-checking-1", "amount": {amount}, "iso_currency_code": "USD", "date": "2026-12-01", "authorized_date": null, "name": "SHOP", "pending": false, "pending_transaction_id": null}}"#))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    format!(
-        r#"{{"added": [{}], "modified": [{}], "removed": [], "next_cursor": "{next}", "has_more": {more}, "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE"}}"#,
-        list(added),
-        list(modified)
-    )
-}
-
-/// Each refusal names its list and how many readable transactions of that list the whole update holds before it, across pages, so the sync can tell whether a readable copy of it comes later.
+/// The later page decides about each identifier it sends in readable form or removes, so nothing an earlier page said about it is left. A refused copy leaves what the earlier page said, and a refusal without an identifier always stays.
 #[tokio::test]
-async fn each_refusal_holds_its_place_in_the_whole_update() {
-    let fake = serve(vec![
-        Reply::ok(page_of(
-            &[("a-1", "1.00"), ("r-1", "1.001"), ("a-2", "2.00")],
-            &[("m-1", "3.00"), ("r-2", "3.001")],
-            "cursor-2",
-            true,
-        )),
-        Reply::ok(page_of(
-            &[("r-3", "4.001"), ("a-3", "4.00")],
-            &[("r-4", "5.001")],
-            "cursor-3",
-            false,
-        )),
-    ])
-    .await;
+async fn a_later_page_replaces_what_earlier_pages_said_about_the_identifiers_it_names() {
+    let first = page_of(
+        &[("a-1", "1.00"), ("r-1", "2.001")],
+        &[("m-1", "3.00"), ("no-id", "4.001")],
+        &["x-1", "x-2"],
+        "cursor-2",
+        true,
+    )
+    .replace(r#""transaction_id": "no-id", "#, "");
+    let second = page_of(
+        &[("r-1", "2.00"), ("x-1", "5.00")],
+        &[("a-1", "1.001")],
+        &["m-1"],
+        "cursor-3",
+        false,
+    );
+    let fake = serve(vec![Reply::ok(first), Reply::ok(second)]).await;
     let changes = fake
         .client()
         .fetch_changes(&access_token(), "cursor-1")
         .await
         .unwrap();
-    let places: Vec<(Option<&str>, List, usize)> = changes
+    let added: Vec<_> = changes
+        .added
+        .iter()
+        .map(|sent| (sent.transaction_id.as_str(), sent.amount.count()))
+        .collect();
+    assert_eq!(added, [("a-1", 100), ("r-1", 200), ("x-1", 500)]);
+    assert!(changes.modified.is_empty(), "{:?}", changes.modified);
+    let removed: Vec<_> = changes
+        .removed
+        .iter()
+        .map(|removed| removed.transaction_id.as_str())
+        .collect();
+    assert_eq!(removed, ["x-2", "m-1"]);
+    let refused: Vec<_> = changes
         .refused
         .iter()
-        .map(|refusal| {
-            (
-                refusal.transaction_id.as_deref(),
-                refusal.list,
-                refusal.place,
-            )
-        })
+        .map(|refusal| refusal.transaction_id.as_deref())
         .collect();
-    assert_eq!(
-        places,
-        [
-            (Some("r-1"), List::Added, 1),
-            (Some("r-2"), List::Modified, 1),
-            (Some("r-3"), List::Added, 2),
-            (Some("r-4"), List::Modified, 1),
-        ]
-    );
-    assert_eq!(changes.skipped.unreadable, 4);
+    assert_eq!(refused, [None, Some("a-1")]);
+    assert_eq!(changes.skipped.unreadable, 3);
 }
 
 #[tokio::test]
@@ -550,8 +514,8 @@ proptest! {
 #[tokio::test]
 async fn an_accepted_correction_on_every_page_of_an_update_is_kept() {
     let fake = serve(vec![
-        Reply::ok(page_of(&[], &[("m-1", "3.00")], "cursor-2", true)),
-        Reply::ok(page_of(&[], &[("m-2", "5.25")], "cursor-3", false)),
+        Reply::ok(page_of(&[], &[("m-1", "3.00")], &[], "cursor-2", true)),
+        Reply::ok(page_of(&[], &[("m-2", "5.25")], &[], "cursor-3", false)),
     ])
     .await;
     let changes = fake
