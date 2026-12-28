@@ -770,7 +770,11 @@ impl Journal<'_> {
     /// Applies one update (ADR-0006 decision 6). First its removals, so a purchase the update removes and sends again under a new identifier is matched once its old report has ended, as in two separate updates. Then each transaction it sends, those the connection still links before the others: one it links, or linked before, is applied to the transaction that holds it, as [`Self::report`] does; any other is linked to the copy it matches, which keeps its category, or stored as a new transaction (ADR-0006 decisions 2 to 7 and 10). [`Update::join`] has settled which removal or copy of an identifier decides, so at most one of each identifier is applied, and a later copy for an unknown account is refused beside it. Then it stores each purchase the update sent and withdrew, as [`Self::keep_withdrawn`] does, links each posted transaction to the pending one it replaced (ADR-0023 decision 28), and applies the rules to each transaction this update supplied anew that still has no category (ADR-0004 decision 1): no rule runs for a purchase the connection still reported before the update.
     ///
     /// Last, each purchase the update changed, as it was before and as it is after, is settled, so as many copies are counted as the live source that reports the most of them reports, as [`Self::settle_copies`] does. The category of a copy no longer counted is read only then, once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
-    fn apply(&mut self, connection: ConnectionId, update: Update) -> Result<Applied, StorageError> {
+    pub(super) fn apply(
+        &mut self,
+        connection: ConnectionId,
+        update: Update,
+    ) -> Result<Applied, StorageError> {
         // Read once, so the pages are joined and the copies are refused by the same answer.
         let accounts = self.accounts_of(connection)?;
         let (changes, sent_and_withdrawn) = update.join(|account| accounts.contains_key(account));

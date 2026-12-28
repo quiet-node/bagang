@@ -4770,7 +4770,7 @@ impl Sender {
         amounts
     }
 
-    /// How many journal entries, batches with such an entry, links and purchases are stored. The entry that only repeats the withdrawal of a report that had ended does not count: it changes no report.
+    /// How many journal entries, batches with such an entry, links and purchases are stored. The entry that only repeats the withdrawal of a report that had ended does not count until issue #550 is solved: it changes no report.
     fn written(&self) -> [i64; 4] {
         let conn = self.setup.raw();
         [
@@ -4923,6 +4923,41 @@ fn least(told: &BTreeMap<String, Told>, amount: i64, here: impl Fn(&Told) -> boo
     least.max().unwrap_or_default()
 }
 
+/// As [`part_step`], of three identifiers at three amounts, each in an update of its own or with one other, with more new feeds and withdrawals, so that a later name often takes an earlier one to another amount and is withdrawn by a feed that never sent it. No connection is removed: a report that a removed one left can stay at the amount of a withdrawn purchase (issue #544).
+fn renaming_step() -> impl Strategy<Value = PartStep> {
+    let amount = prop::sample::select(vec![500_i64, 600, 700]);
+    let reports = (
+        prop::sample::subsequence(vec!["t-0", "t-1", "t-2"], 1..=2),
+        prop::collection::vec(said(68, 4, amount), 2),
+    );
+    prop_oneof![
+        12 => reports.prop_map(|(ids, said)| said_of(ids, said)),
+        5 => Just(PartStep::NewFeed),
+    ]
+}
+
+/// The live reports at an amount that is not the last word of the bank on them, and not on the transaction of a later name at its last word either (issue #534), each as its account and identifier.
+fn at_a_strange_amount(sender: &Sender, told: &BTreeMap<String, Told>) -> Vec<(String, String)> {
+    let stored = transactions(path(&sender.setup));
+    let links = sender.setup.feed_links();
+    let live = || links.iter().filter(|(.., ended)| !ended);
+    let last_word = |transaction: i64, one: &Told| {
+        let row = usize::try_from(transaction - 1).unwrap();
+        one.latest == Some(stored[row].amount)
+    };
+    live()
+        .filter(|(transaction, _, id, _)| {
+            !last_word(*transaction, &told[id])
+                && !live().any(|(beside, _, other, _)| {
+                    beside == transaction
+                        && told[other].feeds.first() > told[id].feeds.last()
+                        && last_word(*transaction, &told[other])
+                })
+        })
+        .map(|(_, account, id, _)| (account.clone(), id.clone()))
+        .collect()
+}
+
 /// What a history of [`PartStep`]s leaves: the sender, what the bank said of each identifier, and what the live feed reports.
 type Played = (Sender, BTreeMap<String, Told>, BTreeMap<String, i64>);
 
@@ -4977,21 +5012,20 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
                 withdrawn.push(id.as_str());
             }
         }
-        // An update that sends and withdraws a purchase at once says nothing new the second time.
+        // An update says nothing new the second time. One that sends and withdraws a purchase at once can come on one page or on two.
         let at_once = sent.iter().any(|(id, _)| withdrawn.contains(id));
         let pages = if at_once { 1 + sent.len() % 2 } else { 1 };
         sender.send_on(pages, &sent, &withdrawn);
-        if at_once {
-            let first = (sender.written(), sender.live_reports());
-            for pages in [1, 2] {
-                sender.send_on(pages, &sent, &withdrawn);
-                prop_assert_eq!(
-                    &(sender.written(), sender.live_reports()),
-                    &first,
-                    "sent again: {:?}",
-                    changes
-                );
-            }
+        let first = (sender.written(), sender.live_reports());
+        let again: &[usize] = if at_once { &[1, 2] } else { &[1] };
+        for pages in again {
+            sender.send_on(*pages, &sent, &withdrawn);
+            prop_assert_eq!(
+                &(sender.written(), sender.live_reports()),
+                &first,
+                "sent again: {:?}",
+                changes
+            );
         }
         let setup = &sender.setup;
         let stored = transactions(path(setup));
@@ -5015,7 +5049,13 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
                 latest
             );
         }
-        for amount in [500, 600] {
+        let strange = at_a_strange_amount(&sender, &told);
+        prop_assert!(
+            strange.is_empty(),
+            "at the amount of another: {:?}",
+            strange
+        );
+        for amount in [500, 600, 700] {
             let amounts = setup.counted_amounts();
             let counted = amounts.into_iter().filter(|one| *one == amount).count();
             let least = least(&told, amount, |_| true);
@@ -5044,6 +5084,68 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
     Ok((sender, told, live))
 }
 
+/// Moves the feed at `place`, of those that sent the purchases `told`, to a new account, and checks what the two accounts count then: together at least what the bank holds for certain, and each what only its own feeds sent, as `a_moved_feed_that_sent_only_a_part_loses_no_purchase_and_adds_none` says.
+fn check_moved(
+    sender: &Sender,
+    told: &BTreeMap<String, Told>,
+    place: prop::sample::Index,
+) -> Result<(), TestCaseError> {
+    let sent: std::collections::BTreeSet<(usize, usize)> =
+        told.values().flat_map(|one| one.feeds.clone()).collect();
+    let moved = *place.get(&sent.into_iter().collect::<Vec<_>>());
+    let account = sender.setup.account;
+    let first = sender.setup.connection.0 + 1 - i64::try_from(sender.connection).unwrap();
+    let connection = ConnectionId(first + i64::try_from(moved.0).unwrap() - 1);
+    let feed = format!("account-{}-{}", moved.0, moved.1);
+    let new = sender.correct(connection, &feed, account, None);
+    if new == account {
+        return Ok(());
+    }
+    let first = (sender.written(), sender.live_reports());
+    prop_assert_eq!(sender.correct(connection, &feed, new, Some(new)), new);
+    let second = (sender.written(), sender.live_reports());
+    prop_assert_eq!(second, first, "the same correction again");
+    let strange = at_a_strange_amount(sender, told);
+    prop_assert!(
+        strange.is_empty(),
+        "at the amount of another: {:?}",
+        strange
+    );
+    let stored = transactions(path(&sender.setup));
+    for amount in [500, 600, 700] {
+        let counted = |holder: AccountId| {
+            let counted = stored.iter().filter(|transaction| {
+                transaction.counted && transaction.account == holder && transaction.amount == amount
+            });
+            counted.count()
+        };
+        let all = counted(account) + counted(new);
+        prop_assert!(
+            all >= least(told, amount, |_| true),
+            "{} counted at {} in both accounts",
+            all,
+            amount
+        );
+        for (holder, here) in [(account, false), (new, true)] {
+            let ours = |feed: &(usize, usize)| (*feed == moved) == here;
+            let least = least(told, amount, |one| one.feeds.iter().all(ours));
+            let sent = told.iter().filter(|(_, one)| one.feeds.iter().any(ours));
+            let sent = sent.map(|(id, one)| (id.clone(), one.clone())).collect();
+            let most = most(&sent, amount);
+            prop_assert!(
+                (least..=most).contains(&counted(holder)),
+                "{} counted at {}, the feeds sent {} to {}: {:?}",
+                counted(holder),
+                amount,
+                least,
+                most,
+                sender.live_reports()
+            );
+        }
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(crate::proptest_cases::config(48))]
 
@@ -5070,6 +5172,31 @@ proptest! {
         prop_assert_eq!((sender.live_reports(), sender.amounts()), before);
     }
 
+    /// A later name takes an earlier one along to other amounts, over several feeds. The earlier one is then at the amount of a later name that the bank still reports, or at its own ([`play_parts`] checks it after each update). When a new feed withdraws a purchase and then sends it unchanged, the total is as if it had only sent it.
+    #[test]
+    fn an_earlier_name_is_at_the_amount_of_a_later_one_or_at_its_own(
+        steps in prop::collection::vec(renaming_step(), 4..=14),
+        again in any::<prop::sample::Index>(),
+    ) {
+        let (mut sender, told, _) = play_parts(steps.clone())?;
+        let held: Vec<(&str, i64)> = told
+            .iter()
+            .filter_map(|(id, one)| Some((id.as_str(), one.latest?)))
+            .collect();
+        if held.is_empty() {
+            return Ok(());
+        }
+        let again = *again.get(&held);
+        let (mut other, ..) = play_parts(steps)?;
+        for sender in [&mut sender, &mut other] {
+            sender.replace_feed();
+        }
+        sender.send(&[again], &[]);
+        other.send(&[], &[again.0]);
+        other.send(&[again], &[]);
+        prop_assert_eq!(other.amounts(), sender.amounts(), "{:?} again", again);
+    }
+
     /// The bank sends `t-0` and `t-1` and withdraws `t-0` at once, on the first connection or the second one, a new feed sends `t-0`, and other updates come before and after it. The live feed can send and withdraw `t-0` at last, and once more after the correction, which changes nothing then. A correction moves one feed to a new account. Both accounts together then count at least what the bank holds for certain. Each account counts at least the purchases that only its own feeds sent and that are two for certain, and at most one for each identifier that its feeds sent and that the bank did not withdraw. A purchase that a feed of the other account sent later, under its identifier or a later one, can belong there.
     #[test]
     fn a_moved_feed_that_sent_only_a_part_loses_no_purchase_and_adds_none(
@@ -5093,35 +5220,7 @@ proptest! {
             history.push(said_of(vec!["t-0"], vec![vec![Some(500), None]]));
         }
         let (mut sender, told, _) = play_parts(history)?;
-        let sent: std::collections::BTreeSet<(usize, usize)> = told.values().flat_map(|one| one.feeds.clone()).collect();
-        let moved = *place.get(&sent.into_iter().collect::<Vec<_>>());
-        let account = sender.setup.account;
-        let first = sender.setup.connection.0 + 1 - i64::try_from(sender.connection).unwrap();
-        let connection = ConnectionId(first + i64::try_from(moved.0).unwrap() - 1);
-        let new = sender.correct(connection, &format!("account-{}-{}", moved.0, moved.1), account, None);
-        if new == account {
-            return Ok(());
-        }
-        let all = sender.amounts().len();
-        prop_assert!(all >= least(&told, 500, |_| true), "{} counted in both accounts", all);
-        for (holder, here) in [(account, false), (new, true)] {
-            let counted = transactions(path(&sender.setup))
-                .into_iter()
-                .filter(|transaction| transaction.counted && transaction.account == holder)
-                .count();
-            let ours = |feed: &(usize, usize)| (*feed == moved) == here;
-            let least = least(&told, 500, |one| one.feeds.iter().all(ours));
-            let sent = told.iter().filter(|(_, one)| one.feeds.iter().any(ours));
-            let most = most(&sent.map(|(id, one)| (id.clone(), one.clone())).collect(), 500);
-            prop_assert!(
-                (least..=most).contains(&counted),
-                "{} counted, the feeds sent {} to {}: {:?}",
-                counted,
-                least,
-                most,
-                sender.live_reports()
-            );
-        }
+        check_moved(&sender, &told, place)?;
         // The live feed says its last word again, which the correction said again too.
         if last {
             let name = format!("{}-t-0", sender.connection);
@@ -5130,6 +5229,18 @@ proptest! {
                 sender.send_on(pages, &[(&name, 500)], &[&name]);
                 prop_assert_eq!(&(sender.written(), sender.live_reports()), &first);
             }
+        }
+    }
+
+    /// As [`an_earlier_name_is_at_the_amount_of_a_later_one_or_at_its_own`], with a correction that says again what the feeds said and moves one of them to a new account.
+    #[test]
+    fn an_earlier_name_is_at_its_own_amount_after_a_correction(
+        steps in prop::collection::vec(renaming_step(), 4..=12),
+        place in any::<prop::sample::Index>(),
+    ) {
+        let (sender, told, _) = play_parts(steps)?;
+        if !told.is_empty() {
+            check_moved(&sender, &told, place)?;
         }
     }
 }
@@ -5314,6 +5425,355 @@ fn two_names_that_a_new_feed_withdraws_unsent_end_each_on_its_own() {
             &expected,
         );
     }
+}
+
+/// `a` is taken for a new name of `b` and takes it along to 6.00, an amount the bank never reported for `b` (issue #534).
+#[test]
+fn an_earlier_name_does_not_keep_the_amount_of_a_purchase_that_was_withdrawn() {
+    let mut sender = Sender::new();
+    sender.play("b, d | NEW | a | a@600 | NEW | x a | a");
+    assert_eq!(sender.amounts(), [500, 500]);
+}
+
+/// `a` never took `b` to another amount in the first history. In the second one the feed that sent `a` withdraws it, so its earlier name ends with it.
+#[test]
+fn an_earlier_name_at_its_own_amount_stays_and_one_a_live_feed_withdraws_ends() {
+    assert_counted("b, d | NEW | a | NEW | x a", &[2, 2, 2]);
+    let sender = assert_counted("b, d | NEW | a | a@600 | x a", &[2, 2, 2, 1]);
+    assert_eq!(sender.amounts(), [500]);
+}
+
+#[test]
+fn an_earlier_name_goes_back_to_what_the_bank_said_of_it_last() {
+    for (history, amounts) in [
+        ("b, d | NEW | a | a@600 | NEW | x a", &[500, 500][..]),
+        ("b, d | NEW | a | a@600 | a@700 | NEW | x a", &[500, 500]),
+        ("b | b@550 | NEW | a@550 | a@600 | NEW | x a", &[550]),
+        // Each name of a chain goes back to its own amount, and an earlier one goes with a later one that stays.
+        ("b | NEW | a | NEW | c | c@600 | NEW | x c", &[500]),
+        (
+            "b | NEW | a | a@600 | NEW | c@600 | c@700 | NEW | x c",
+            &[600],
+        ),
+        (
+            "b | NEW | a | a@600 | NEW | c@600 | c@700 | NEW | x c | x a",
+            &[500],
+        ),
+        (
+            "b | NEW | a | a@600 | NEW | c@600 | c@700 | NEW | x a",
+            &[700],
+        ),
+        (
+            "b | NEW | a | a@600 | NEW | c@600 | c@700 | NEW | x a, x c",
+            &[500],
+        ),
+        // `a` took `b` away from `z`, which came to its amount later.
+        (
+            "b | NEW | a | NEW | z | a@600 | z@700 | NEW | x a",
+            &[500, 700],
+        ),
+        // `z` came to the place that `b` left, and the bank changed its amount there.
+        ("b | NEW | a | a@600 | z | z@550 | NEW | x a", &[500, 550]),
+        // `z` has the place that `b` left.
+        ("b, d | NEW | a | a@600 | NEW | z | x a", &[500, 500]),
+        // The row of a file is the purchase again.
+        ("FILE 1 | b | NEW | a | a@600 | NEW | x a", &[500]),
+        ("b, d | NEW | a | a@600 | FILE 1 | NEW | x a", &[500, 500]),
+        // `b` has reports of two feeds, and each row of the file is a purchase of one of them already.
+        (
+            "FILE 2 | d, g | b | NEW | b, e | NEW | a, y, w | w@600 | x d | NEW | x w",
+            &[500, 500],
+        ),
+        // The report of the removed connection goes along with `b`.
+        ("p | REMOVE | b | NEW | a | a@600 | NEW | x a", &[500]),
+        // The bank withdrew the earlier name too, which came back only along with `c`.
+        ("a, b | NEW | c | x a, x c | c | NEW | x c", &[500]),
+    ] {
+        let mut sender = Sender::new();
+        sender.play(history);
+        assert_eq!(sender.amounts(), amounts, "{history}");
+        assert_journal_explains(&sender.setup);
+    }
+}
+
+/// What the owner did meanwhile is no word of the bank: an import excluded and included again, and a correction, which said again that `b` went along to 6.00.
+#[test]
+fn an_earlier_name_goes_back_to_the_banks_word_after_the_owner_changed_something() {
+    for (before, after, amounts) in [
+        (
+            "FILE 1 | b | NEW | a | a@600 | EXCLUDE 1",
+            "NEW | x a",
+            &[500][..],
+        ),
+        (
+            "FILE 1 | b | NEW | a | a@600 | EXCLUDE 1 | UNDO",
+            "NEW | x a",
+            &[500],
+        ),
+        (
+            "FILE 1 | b | NEW | a | a@600 | NEW | x a | EXCLUDE 1",
+            "a@600",
+            &[600],
+        ),
+    ] {
+        let mut sender = Sender::new();
+        sender.play(before);
+        sender.play(after);
+        assert_eq!(sender.amounts(), amounts, "{before} | {after}");
+        assert_journal_explains(&sender.setup);
+    }
+    // The correction moves `z`, which the third feed sent, to a new account, before or after the withdrawal.
+    for (before, moved, after, amounts) in [
+        ("", [500, 600], "x a", &[500, 500][..]),
+        ("", [500, 600], "x a | a@600", &[500, 600]),
+        ("", [500, 600], "x a | b@550", &[500, 550]),
+        (" | x a", [500, 500], "a@600", &[500, 600]),
+        (" | x a | a@600", [500, 600], "z", &[500, 600]),
+    ] {
+        let mut sender = Sender::named();
+        sender.play_named(&format!("b | NEW | a | a@600 | NEW | z{before}"));
+        assert_eq!(sender.move_feed(2), moved, "{before}");
+        sender.play(after);
+        assert_eq!(sender.amounts(), amounts, "{before} | {after}");
+        assert_journal_explains(&sender.setup);
+    }
+}
+
+/// The bank sends `a` again, so it is one purchase with `b` again, as if it had not been withdrawn.
+#[test]
+fn an_earlier_name_goes_along_again_with_a_purchase_that_comes_back() {
+    for (history, amounts) in [
+        ("b | NEW | a | a@600 | NEW | x a | a@600", &[600][..]),
+        ("b | NEW | a | a@600 | NEW | x a | a", &[500]),
+        ("b, d | NEW | a | a@600 | NEW | x a | a@600", &[500, 600]),
+        ("b, d | NEW | a | a@600 | NEW | x a | a@700", &[500, 700]),
+        ("b | NEW | a | NEW | c | c@600 | NEW | x c | c@600", &[600]),
+        (
+            "p | REMOVE | b | NEW | a | a@600 | NEW | x a | a@600",
+            &[600],
+        ),
+        // `a` came back once, and its second withdrawal gives `b` back too.
+        ("b | NEW | a | a@600 | NEW | x a | a@600 | x a", &[]),
+        (
+            "b | NEW | a | a@600 | NEW | x a | a@600 | NEW | x a",
+            &[500],
+        ),
+        // A name that came meanwhile changes nothing: `z` is the new name of `d` then, or another purchase.
+        (
+            "b, d | NEW | a | a@600 | NEW | x a | z | a@600",
+            &[500, 600],
+        ),
+        (
+            "b | NEW | a | a@600 | NEW | x a | z | z@700 | a@600",
+            &[600, 700],
+        ),
+        // The third feed sent `b` beside `a`, so they are two purchases.
+        ("b | NEW | a | a@600 | NEW | x a | b | a@600", &[500, 600]),
+        ("b | NEW | a | a@600 | NEW | x a | b | a@600 | x a", &[500]),
+    ] {
+        let mut sender = Sender::new();
+        sender.play(history);
+        assert_eq!(sender.amounts(), amounts, "{history}");
+        assert_journal_explains(&sender.setup);
+    }
+}
+
+/// The bank sends one update twice, as after a sync that did not save its bookmark. The second one finds everything done.
+#[test]
+fn an_update_that_gives_an_earlier_name_back_writes_nothing_the_second_time() {
+    for (history, update) in [
+        ("b, d | NEW | a | a@600 | NEW", "x a"),
+        ("b, d | NEW | a | a@600 | NEW", "x a, x b"),
+        ("b, d | NEW | a | a@600 | NEW | x a", "a@600"),
+        ("b | NEW | a | NEW | c | c@600 | NEW", "x c, x a"),
+        ("a, b | NEW | c | x a, x c | c | NEW", "x c"),
+    ] {
+        let mut sender = Sender::new();
+        sender.play(history);
+        sender.play(update);
+        let first = (sender.written(), sender.live_reports());
+        sender.play(update);
+        let second = (sender.written(), sender.live_reports());
+        assert_eq!(second, first, "{history} | {update}");
+    }
+}
+
+/// `a` takes `b` to another day, or back to a pending purchase, and the withdrawal of `a` gives `b` back its own day and state.
+#[test]
+fn an_earlier_name_goes_back_to_its_own_day_and_state() {
+    for (posted, pending) in [("2026-12-02", false), ("2026-12-01", true)] {
+        let mut sender = Sender::new();
+        sender.play("b | NEW | a");
+        let changed = Transaction {
+            date: day(posted),
+            pending,
+            ..sent_by(&sender.account(), "a", 500)
+        };
+        let from = connection(&sender.setup.path, sender.setup.connection).cursor;
+        sender
+            .setup
+            .apply_as(
+                "item-1",
+                &from,
+                update(vec![], vec![changed], &[], "changed"),
+                5,
+            )
+            .unwrap();
+        sender.minute = 6;
+        sender.play("NEW | x a");
+        let stored = transactions(path(&sender.setup));
+        let counted: Vec<_> = stored.iter().filter(|row| row.counted).collect();
+        assert_eq!(counted.len(), 1, "{posted} {pending}");
+        assert_eq!(counted[0].id, TransactionId(1), "{posted} {pending}");
+    }
+}
+
+/// The accounts and amounts of the counted transactions, in order.
+fn counted_in(sender: &Sender) -> Vec<(AccountId, i64)> {
+    let stored = transactions(path(&sender.setup)).into_iter();
+    let mut counted: Vec<_> = stored
+        .filter(|row| row.counted)
+        .map(|row| (row.account, row.amount))
+        .collect();
+    counted.sort_unstable();
+    counted
+}
+
+/// The bank sends `a` for its other account, and `b` goes along there and back.
+#[test]
+fn an_earlier_name_goes_back_to_its_own_account() {
+    let mut sender = Sender::new();
+    let (bank, account) = (sender.setup.connection, sender.setup.account);
+    let other = add_account(&sender.setup.path, bank, "other-0");
+    let feed = |sender: &Sender, feed: &str| {
+        crate::storage::testing::journal_feed(&sender.setup.path, other, bank, feed);
+    };
+    feed(&sender, "other-0");
+    sender.play("b | NEW | a");
+    let from = connection(&sender.setup.path, bank).cursor;
+    let moved = update(vec![], vec![sent_by("other-0", "a", 500)], &[], "moved");
+    sender.setup.apply_as("item-1", &from, moved, 5).unwrap();
+    assert_eq!(counted_in(&sender), [(other, 500)]);
+    sender
+        .setup
+        .raw()
+        .execute(
+            "UPDATE accounts SET provider_account = 'other-1' WHERE id = ?1",
+            [other.0],
+        )
+        .unwrap();
+    feed(&sender, "other-1");
+    sender.minute = 6;
+    sender.play("NEW | x a");
+    assert_eq!(counted_in(&sender), [(account, 500)]);
+}
+
+/// The owner moves the first feed, which sent `b`, to a new account, and a later feed of that account takes `b` along. The withdrawal gives `b` its amount back there, not in the account it was in at first.
+#[test]
+fn an_earlier_name_goes_back_in_the_account_that_the_owner_gave_its_feed() {
+    let mut sender = Sender::named();
+    let (bank, account) = (sender.setup.connection, sender.setup.account);
+    sender.play_named("b | NEW | a");
+    let new = sender.correct(bank, "account-1-0", account, None);
+    assert_eq!(counted_in(&sender), [(account, 500), (new, 500)]);
+    sender.setup.account = new;
+    sender.play_named("NEW | c | c@600");
+    assert_eq!(counted_in(&sender), [(account, 500), (new, 600)]);
+    sender.play_named("NEW | x c");
+    assert_eq!(counted_in(&sender), [(account, 500), (new, 500)]);
+}
+
+/// The category follows `b` to 6.00 and back, and `b` alone has it: one that was set at either amount counts from then on, also on the transaction that `b` was on before.
+#[test]
+fn an_earlier_name_keeps_its_category_on_the_way_back() {
+    let amount_of = |sender: &Sender, amount| {
+        let stored = transactions(path(&sender.setup));
+        let row = stored
+            .iter()
+            .find(|row| row.counted && row.amount == amount);
+        row.unwrap().id
+    };
+    let mut sender = Sender::new();
+    let (_, key) = sender
+        .setup
+        .owner(Operation::CreateKey, |journal| {
+            journal.create_key("claude", KeyKind::Full, &[1; 32])
+        })
+        .unwrap();
+    let agent = Actor::Agent(key);
+    let [food, rent, books] = ["Test food", "Test rent", "Test books"]
+        .map(|name| add_spending_category(path(&sender.setup), name));
+    let correct = |sender: &Sender, amount, from: i64, to: i64| {
+        let transaction = amount_of(sender, amount);
+        let (batch, _) = sender
+            .setup
+            .by(agent, Operation::Correct, move |journal| {
+                journal.correct_transaction(transaction, CategoryId(from), CategoryId(to))
+            })
+            .unwrap();
+        batch.unwrap()
+    };
+    let undo = |sender: &Sender, batch| {
+        sender
+            .setup
+            .by(agent, Operation::Undo, move |journal| journal.undo(batch))
+            .unwrap();
+    };
+
+    sender.play("b, d");
+    categorize(&sender.setup, 1, food);
+    sender.play("NEW | a | a@600");
+    assert_eq!(
+        counted_categories(&sender.setup),
+        [(500, None), (600, Some(food))]
+    );
+    sender.play("NEW | x a");
+    assert_eq!(
+        counted_categories(&sender.setup),
+        [(500, None), (500, Some(food))]
+    );
+    sender.play("a@600");
+    assert_eq!(
+        counted_categories(&sender.setup),
+        [(500, None), (600, Some(food))]
+    );
+    let set = correct(&sender, 600, food, rent);
+    sender.play("NEW | x a");
+    assert_eq!(
+        counted_categories(&sender.setup),
+        [(500, None), (500, Some(rent))]
+    );
+    assert_journal_explains(&sender.setup);
+    undo(&sender, set);
+    assert_eq!(
+        counted_categories(&sender.setup),
+        [(500, None), (500, Some(food))]
+    );
+    let set = correct(&sender, 500, food, books);
+    sender.play("a@600");
+    assert_eq!(
+        counted_categories(&sender.setup),
+        [(500, None), (600, Some(books))]
+    );
+    assert_journal_explains(&sender.setup);
+    undo(&sender, set);
+    assert_eq!(
+        counted_categories(&sender.setup),
+        [(500, None), (600, Some(food))]
+    );
+}
+
+/// `z` is another purchase with a category of its own, on the transaction that `b` goes back to.
+#[test]
+fn an_earlier_name_leaves_the_category_of_the_purchase_that_has_its_place() {
+    let mut sender = Sender::new();
+    let [food, rent] =
+        ["Test food", "Test rent"].map(|name| add_spending_category(path(&sender.setup), name));
+    sender.play("b | NEW | a | a@600 | NEW | z");
+    categorize(&sender.setup, 1, food);
+    categorize(&sender.setup, 2, rent);
+    sender.play("x a");
+    assert_eq!(counted_categories(&sender.setup), [(500, Some(food))]);
 }
 
 /// The second feed reports `t-2` on another copy than the third one, and that report comes back too.
