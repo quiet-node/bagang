@@ -176,11 +176,14 @@ fn confirmed(
     }
     write!(prompts, "{}", question.asked)?;
     prompts.flush()?;
-    let mut answer = String::new();
-    if input.read_line(&mut answer)? == 0 {
+    // Read as bytes: an answer that is not valid text is an answer other than yes, not a failure.
+    let mut answer = Vec::new();
+    if input.read_until(b'\n', &mut answer)? == 0 {
         writeln!(prompts)?;
     }
-    let confirmed = answer.trim().eq_ignore_ascii_case("yes");
+    let confirmed = String::from_utf8_lossy(&answer)
+        .trim()
+        .eq_ignore_ascii_case("yes");
     if !confirmed {
         writeln!(prompts, "{}", question.declined)?;
     }
@@ -405,11 +408,11 @@ const NO_BANK_NAME: &str = "a bank with no name";
 
 /// What `bagang bank connect` says before it opens a sign-in: each live connection of `accounts` with its bank, and what a second sign-in there can do. `None` when no bank is connected.
 fn connected_notice(accounts: &[SuppliedAccount]) -> Option<String> {
-    let banks: std::collections::BTreeMap<ConnectionId, &str> = accounts
+    let banks: std::collections::BTreeMap<ConnectionId, String> = accounts
         .iter()
         .filter_map(|account| {
             let connection = account.connection.as_ref()?;
-            let bank = account.institution.as_deref().unwrap_or(NO_BANK_NAME);
+            let bank = shown_bank(account.institution.as_deref());
             connection
                 .removed_at
                 .is_none()
@@ -421,7 +424,7 @@ fn connected_notice(accounts: &[SuppliedAccount]) -> Option<String> {
     }
     let mut notice = String::from("These banks are already connected:\n");
     for (connection, bank) in banks {
-        notice.push_str(&format!("connection {}: {}\n", connection.0, shown(bank)));
+        notice.push_str(&format!("connection {}: {}\n", connection.0, bank));
     }
     notice.push_str("A second sign-in at one of them can break its connection, and is refused when Plaid says it is the same bank. To sign in again there, run bagang bank repair <connection> instead. If the repair does not help, leave the bank connected: its posted purchases stay counted, and bagang sync-status --owner shows its state. One more account of that bank cannot be shared in this version.");
     Some(notice)
@@ -625,9 +628,21 @@ fn cancelled_notice(code: Option<&str>, resume: &str, connects: bool) -> String 
     )
 }
 
-/// Text from the engine shown on the terminal, with control characters removed, so a name cannot move the cursor or change the terminal.
+/// Text from the engine shown on the terminal, with control and invisible characters removed, so a name cannot move the cursor, change the terminal, or show in another order.
 fn shown(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
+    text.chars()
+        .filter(|&c| crate::bank_text::shown(c))
+        .collect()
+}
+
+/// The bank `institution` as [`shown`] on the terminal, or [`NO_BANK_NAME`] when that leaves no name to read.
+fn shown_bank(institution: Option<&str>) -> String {
+    let name = shown(institution.unwrap_or_default());
+    if name.trim().is_empty() {
+        NO_BANK_NAME.to_owned()
+    } else {
+        name
+    }
 }
 
 /// Asks on `prompts`, for each new account with closed matches, whether it is one of them, and reads the answers from `input`, a line each. One match is answered y or n; several are answered by number, or n for a new account. A question is asked again until its answer is one of those.

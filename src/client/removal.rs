@@ -1,8 +1,8 @@
 //! The owner command `bagang bank remove`, which shows what a removal ends and asks before it (ADR-0013 decision 13).
 
 use super::{
-    ENGINE_ERROR, NO_BANK_NAME, Question, Terminals, UNREACHABLE, ask_owner, confirmed,
-    owner_command, refusal, shown,
+    ENGINE_ERROR, Question, Terminals, UNREACHABLE, ask_owner, confirmed, owner_command, refusal,
+    shown_bank,
 };
 use crate::ops::{OpError, RemoveConnectionRequest};
 use crate::settings::Settings;
@@ -17,8 +17,8 @@ const REMOVAL: Question = Question {
     no_terminal: "Standard input or standard error is not a terminal, so the command cannot ask, and nothing was removed. To remove this bank, run the command again with --yes.",
 };
 
-/// What the command says when a yes was given to a connection that is no longer as it was shown.
-const REMOVAL_CHANGED: &str = "The connection changed while the question waited, so nothing was removed. Run the command again to see what a removal ends now.";
+/// What the command says when the connection is no longer as it was shown.
+const REMOVAL_CHANGED: &str = "The connection changed after it was shown, so nothing was removed. Run the command again to see what a removal ends now.";
 
 /// The answer of `check_remove_connection`, as the command reads it.
 #[derive(PartialEq, Eq, serde::Deserialize)]
@@ -102,7 +102,7 @@ async fn check_removal(
 
 /// What the command says before it removes `connection`: its bank, how many open accounts close, and what a removal cannot give back.
 pub(super) fn removal_notice(connection: ConnectionId, ends: &Removable) -> String {
-    let bank = shown(ends.institution.as_deref().unwrap_or(NO_BANK_NAME));
+    let bank = shown_bank(ends.institution.as_deref());
     let accounts = match ends.open_accounts {
         0 => "which has no open account".to_owned(),
         1 => "and closes its 1 open account".to_owned(),

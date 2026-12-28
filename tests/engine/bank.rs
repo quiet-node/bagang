@@ -132,6 +132,10 @@ fn connect_first_lists_the_connected_banks_and_what_a_second_sign_in_can_break()
             seed::bank(&folders, None, false),
             "a bank with no name".to_owned(),
         ),
+        (
+            seed::bank(&folders, Some("\u{200b}"), false),
+            "a bank with no name".to_owned(),
+        ),
     ];
     // More accounts than one page of sync status holds.
     for number in 1..=60 {
@@ -257,6 +261,23 @@ fn a_removal_with_no_terminal_shows_what_ends_removes_nothing_and_names_the_flag
     for account in status["data"]["accounts"].as_array().unwrap() {
         assert_eq!(account["closed"], false, "{status}");
         assert!(account["connection"]["removed_at"].is_null(), "{status}");
+    }
+}
+
+#[test]
+fn removing_a_bank_that_was_removed_answers_that_nothing_was_removed_with_no_question() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    let bank = seed::bank(&folders, Some("Removed Bank"), true);
+    for args in [
+        &["bank", "remove", &bank][..],
+        &["bank", "remove", &bank, "--yes"],
+    ] {
+        let output = folders.run(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(answer["data"]["removed"], false, "{args:?}: {answer}");
+        assert_eq!(stderr(&output), "", "{args:?}");
     }
 }
 

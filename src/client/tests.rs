@@ -238,6 +238,14 @@ fn the_lost_notice_names_each_connection_made_after_the_backup_and_its_trial_slo
 }
 
 #[test]
+fn text_shown_on_the_terminal_holds_no_control_and_no_invisible_character() {
+    assert_eq!(
+        super::shown("\u{202e}Tar\u{200b}tan\u{1b}[2J\u{2028} Bank\u{feff}"),
+        "Tartan[2J Bank"
+    );
+}
+
+#[test]
 fn no_lost_connection_means_no_notice() {
     assert_eq!(
         super::lost_notice(&serde_json::from_value(checked(vec![])).unwrap()),
@@ -822,6 +830,16 @@ fn the_removal_notice_names_the_connection_its_bank_and_how_many_open_accounts_c
             0,
             "This ends connection 4: a bank with no name, which has no open account.",
         ),
+        (
+            Some("\u{202e}First\u{200b} Platypus\u{2066} Bank"),
+            2,
+            "This ends connection 4: First Platypus Bank, and closes its 2 open accounts.",
+        ),
+        (
+            Some(" \u{200b}\u{202e} "),
+            2,
+            "This ends connection 4: a bank with no name, and closes its 2 open accounts.",
+        ),
     ] {
         let notice = notice(institution, open_accounts);
         assert!(notice.starts_with(said), "{notice}");
@@ -965,6 +983,96 @@ async fn a_connection_that_does_not_exist_or_was_removed_is_answered_with_no_que
     served.stop().await;
 }
 
+/// Standard error of a command, where `meanwhile` happens once the command wrote there.
+struct ThenChanges<F: FnOnce()> {
+    meanwhile: Option<F>,
+    written: Vec<u8>,
+}
+
+impl<F: FnOnce()> std::io::Write for ThenChanges<F> {
+    fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+        if let Some(meanwhile) = self.meanwhile.take() {
+            meanwhile();
+        }
+        self.written.write(text)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_yes_flag_removes_nothing_when_the_bank_changed_and_speaks_of_no_question() {
+    let served = Served::start().await;
+    let bank = served.connect_bank(BANK, crate::storage::testing::CONNECTED_AT);
+    let database = served.database();
+    let mut prompts = ThenChanges {
+        meanwhile: Some(|| {
+            crate::storage::testing::add_account(&database, bank, "account-new");
+        }),
+        written: Vec::new(),
+    };
+    let mut answers = Vec::new();
+    let code = super::removal::remove_asking(
+        &served.settings,
+        bank,
+        true,
+        NOT_TERMINALS[0],
+        &mut Unread,
+        &mut prompts,
+        &mut answers,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, std::process::ExitCode::from(1));
+    let answers = String::from_utf8(answers).unwrap();
+    assert!(answers.contains("removal_not_confirmed"), "{answers}");
+    let prompts = String::from_utf8(prompts.written).unwrap();
+    assert!(
+        prompts.contains("The connection changed after it was shown"),
+        "{prompts}"
+    );
+    assert!(!prompts.contains("question"), "{prompts}");
+    assert!(served.is_live(bank).await);
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_that_is_not_text_is_no_for_a_removal_and_for_a_restore() {
+    let served = Served::start().await;
+    let bank = served.connect_bank(BANK, crate::storage::testing::CONNECTED_AT);
+    for answer in [&b"\xff\n"[..], b"yes\xff\n", b"\xffyes"] {
+        let (code, prompts, refusal) = served.remove(bank, false, TERMINALS, &mut &*answer).await;
+        assert_eq!(code, std::process::ExitCode::from(1), "{answer:?}");
+        assert_eq!(refusal.as_deref(), Some("removal_not_confirmed"));
+        assert!(prompts.ends_with("Nothing was removed.\n"), "{prompts}");
+        // The restore checks its refusal on standard output itself.
+        let (code, prompts) = served.restore(false, TERMINALS, &mut &*answer).await;
+        assert_eq!(code, std::process::ExitCode::from(1), "{answer:?}");
+        assert!(prompts.contains(super::NOT_RESTORED), "{prompts}");
+        assert!(served.is_live(bank).await, "{answer:?}");
+    }
+    served.stop().await;
+}
+
+#[test]
+fn a_yes_to_a_bank_removed_while_the_question_waited_prints_that_nothing_was_removed() {
+    // The command prints the server's answer on its own standard output, so this runs the test of that removal in a child process and reads what it printed.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "client::tests::a_yes_to_a_bank_removed_while_the_question_waited_is_answered_as_already_removed",
+            "--exact",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert!(printed.contains("1 passed"), "{printed}");
+    assert!(printed.contains(r#""removed":false"#), "{printed}");
+}
+
 #[tokio::test]
 async fn a_yes_to_a_bank_that_changed_while_the_question_waited_removes_nothing() {
     let fake = plaid().await;
@@ -979,7 +1087,7 @@ async fn a_yes_to_a_bank_that_changed_while_the_question_waited_removes_nothing(
     assert_eq!(code, std::process::ExitCode::from(1), "{prompts}");
     assert_eq!(refusal.as_deref(), Some("removal_not_confirmed"));
     assert!(
-        prompts.contains("The connection changed while the question waited"),
+        prompts.contains("The connection changed after it was shown"),
         "{prompts}"
     );
     assert!(served.is_live(bank).await);

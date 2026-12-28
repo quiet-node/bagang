@@ -149,8 +149,8 @@ pub(crate) fn fold_case(text: &str) -> String {
         .collect()
 }
 
-/// True for a character an agent receives: neither a control character nor an invisible one.
-fn shown(c: char) -> bool {
+/// True for a character an agent receives, and the terminal shows: neither a control character nor an invisible one.
+pub(crate) fn shown(c: char) -> bool {
     !c.is_control() && !invisible(c)
 }
 
