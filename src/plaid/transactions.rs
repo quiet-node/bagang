@@ -386,6 +386,17 @@ impl From<Changes> for Update {
     }
 }
 
+#[cfg(test)]
+impl Update {
+    /// This update with `next` as one more page at its end.
+    pub(crate) fn then(mut self, next: Changes) -> Self {
+        let next = Self::from(next);
+        self.pages.extend(next.pages);
+        self.changes = next.changes;
+        self
+    }
+}
+
 impl PlaidClient {
     /// Fetches every page of the update after `cursor`, the stored bookmark, which is empty for a connection never fetched. The pages are held in memory and returned together with the new bookmark. On any failure the pages fetched so far are dropped, and the caller starts again from the bookmark it holds (ADR-0013 decision 3).
     pub(crate) async fn fetch_update(

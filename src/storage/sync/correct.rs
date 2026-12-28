@@ -177,6 +177,8 @@ struct History {
     said: BTreeMap<(ConnectionId, String), (usize, Option<Facts>)>,
     /// Everything the feeds said, in the order of the syncs.
     statements: Vec<Statement>,
+    /// The names said last to be gone in a sync from before upgrade step 24, whose entries do not tell whether the bank said so.
+    untold: BTreeSet<(ConnectionId, String)>,
 }
 
 /// What the entries of one batch did.
@@ -189,6 +191,8 @@ struct Step {
     before: BTreeMap<Reported, Option<i64>>,
     /// Each ended report, with the account that held its transaction then.
     left: BTreeMap<Reported, Option<i64>>,
+    /// Whether the bank itself withdrew each ended report, or another name of its purchase. Entries from before upgrade step 24 do not tell.
+    itself: BTreeMap<Reported, bool>,
     /// The transactions that got other facts.
     changed: BTreeSet<i64>,
     /// The changes of categories, in their order.
@@ -381,6 +385,21 @@ impl History {
         step.before.entry(reported).or_insert(before);
     }
 
+    /// Reads the entry of a link whose name the bank withdrew after the withdrawal of another one had ended it.
+    fn withdrawn(&self, step: &mut Step, reported: Reported, transaction: i64) {
+        step.itself.insert(reported.clone(), true);
+        step.left.insert(reported, self.held(transaction));
+    }
+
+    /// Whether another feed took the place of the feed at `place`: the row of its account does not name it.
+    fn replaced(&self, place: usize) -> bool {
+        let feed = &self.feeds[place];
+        let row = self.holder(feed).and_then(|held| self.named.get(&held.0));
+        row.is_some_and(|(connection, provider)| {
+            feed_of(connection, provider).as_ref() != Some(feed)
+        })
+    }
+
     /// Reads the entry of a new transaction, or of one `field` of a transaction.
     fn transaction(
         &mut self,
@@ -430,7 +449,7 @@ impl History {
                 .is_none_or(|holder| Some(holder.0) == account)
     }
 
-    /// Ends the batch `step`. What a sync did to a report is a statement of its feed when the report is the bank's word; every other report only went along with one that is (ADR-0006 decision 14).
+    /// Ends the batch `step`. What a sync did to a report is a statement of its feed when the report is the bank's word and the bank itself said it; every other report only went along with one that is (ADR-0006 decision 14).
     fn close(&mut self, mut step: Step) -> Result<(), StorageError> {
         if let Some(connection) = step.removed {
             self.removed.insert(connection, step.batch);
@@ -455,10 +474,13 @@ impl History {
             return Ok(());
         }
         let mut touched: BTreeSet<Reported> = step.before.into_keys().collect();
+        touched.extend(step.left.keys().cloned());
         for transaction in &step.changed {
             touched.extend(self.reports.get(transaction).into_iter().flatten().cloned());
         }
         let removed = self.removed_before(step.batch);
+        // As it was before the batch, which can bring back the reports of several replaced feeds under one identifier.
+        let untold = self.untold.clone();
         for reported in touched {
             let (account, stored) = match (self.live.get(&reported), step.left.get(&reported)) {
                 (Some(transaction), _) => {
@@ -470,11 +492,27 @@ impl History {
             if !self.is_word(&removed, reported.0, account) {
                 continue;
             }
+            let itself = step.itself.get(&reported).copied();
+            // A report whose name the bank withdrew in this batch is live only because it came back along with another name of its purchase.
+            let stored = stored.filter(|_| itself != Some(true));
             let facts = stored.map(facts).transpose()?;
             let name = (self.feeds[reported.0].0, reported.1.clone());
+            let went_along = if facts.is_some() {
+                self.replaced(reported.0) && !untold.contains(&name)
+            } else {
+                itself == Some(false)
+            };
+            if went_along {
+                continue;
+            }
             let said = (reported.0, facts.clone());
             let known = self.said.get(&name);
             if known.map_or(facts.is_some(), |known| *known != said) {
+                if facts.is_none() && itself.is_none() {
+                    self.untold.insert(name.clone());
+                } else {
+                    self.untold.remove(&name);
+                }
                 self.said.insert(name, said);
                 self.statements.push(Statement {
                     time: step.time,
@@ -1025,12 +1063,13 @@ impl Journal<'_> {
         let mut changed = BTreeSet::new();
         let mut held = Vec::new();
         let mut others = Vec::new();
-        for (feed, _, statement) in sync {
-            let identifier = statement.reported.1.as_str();
-            if statement.facts.is_some() {
-                continue;
-            }
-            if let Some(purchase) = self.withdraw(feed.connection, identifier)? {
+        let connection = sync[0].0.connection;
+        let withdrawn = sync
+            .iter()
+            .filter(|(.., statement)| statement.facts.is_none())
+            .map(|(.., statement)| statement.reported.1.as_str());
+        for identifier in self.later_names_first(connection, withdrawn)? {
+            if let Some(purchase) = self.withdraw(connection, identifier)? {
                 changed.insert(purchase);
             }
         }
@@ -1118,6 +1157,7 @@ impl Journal<'_> {
                     own: true,
                     transaction: TransactionId(row.get(1)?),
                     removed_at: None,
+                    ended_by: None,
                     facts: Facts {
                         account: row.get(2)?,
                         amount: row.get(3)?,
@@ -1369,11 +1409,14 @@ fn history(conn: &Connection) -> Result<History, StorageError> {
         "SELECT entries.batch_id, batches.operation, batches.created_at,
              coalesce(links.transaction_id, entries.transaction_id), entries.field, entries.new_value,
              links.provider_connection_id, links.provider_account, links.source_identifier, entries.account_id,
-             entries.provider_connection_id, entries.old_value
+             entries.provider_connection_id, entries.old_value,
+             withdrawn.source_identifier IS links.source_identifier
          FROM journal_entries AS entries
          JOIN batches ON batches.id = entries.batch_id
          LEFT JOIN transaction_links AS links ON links.id = entries.transaction_link_id
-         WHERE (links.provider_connection_id IS NOT NULL AND (entries.field IS NULL OR entries.field = 'removed_at'))
+         LEFT JOIN transaction_links AS withdrawn ON entries.field = 'ended_by' AND withdrawn.id = entries.new_value
+         WHERE (links.provider_connection_id IS NOT NULL
+                 AND (entries.field IS NULL OR entries.field IN ('removed_at', 'ended_by', 'withdrawn')))
              OR (entries.transaction_id IS NOT NULL
                  AND (entries.field IS NULL OR entries.field IN
                      ('amount', 'posted_date', 'authorized_date', 'description', 'state', 'account', 'category')))
@@ -1402,8 +1445,17 @@ fn history(conn: &Connection) -> Result<History, StorageError> {
         if let Some(connection) = row.get(6)? {
             let feed = (ConnectionId(connection), row.get(7)?);
             if let Some(place) = places.get(&feed) {
+                let (reported, transaction) = ((*place, row.get(8)?), row.get(3)?);
                 let ended = field.is_some() && !new.is_null();
-                history.link(&mut step, (*place, row.get(8)?), row.get(3)?, ended);
+                match field.as_deref() {
+                    Some("ended_by") if ended => {
+                        step.itself.insert(reported, row.get(12)?);
+                    }
+                    // A report that comes back takes nothing from what the bank said in the same batch.
+                    Some("ended_by") => {}
+                    Some("withdrawn") => history.withdrawn(&mut step, reported, transaction),
+                    _ => history.link(&mut step, reported, transaction, ended),
+                }
             }
         } else if let Some(account) = row.get(9)? {
             history.name(&mut step, account, field.as_deref(), new);
