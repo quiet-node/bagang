@@ -120,7 +120,7 @@ pub(crate) struct Applied {
     pub(crate) linked: usize,
     /// Transactions held from this connection whose bank facts changed, or that the connection reported again after removing them.
     pub(crate) updated: usize,
-    /// Links this connection ended.
+    /// Withdrawals that ended a report, and changed purchases that moved to another transaction. A name that ended along with another one in the same update is not counted again.
     pub(crate) removed: usize,
     /// Posted transactions linked to the pending transaction they replaced.
     pub(crate) replaced_pending: usize,
