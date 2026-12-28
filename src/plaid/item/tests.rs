@@ -1,4 +1,4 @@
-use super::{ConnectionState, UnreadableTime};
+use super::{ConnectionState, ItemState, UnreadableTime};
 use crate::plaid::PlaidCode;
 use crate::plaid::tests::{ACCESS_TOKEN, Reply, access_token, fixture, serve};
 
@@ -141,46 +141,89 @@ async fn the_time_consent_ends_is_read_and_an_unreadable_time_is_told_apart_from
 }
 
 #[tokio::test]
-async fn the_last_time_plaid_reached_the_bank_is_read_and_no_time_never_fails_the_read() {
-    let updated = |time: serde_json::Value| serde_json::json!({"transactions": {"last_successful_update": time, "last_failed_update": "2026-12-09T10:06:00Z"}});
+async fn the_last_time_plaid_reached_the_bank_is_read_and_no_form_of_it_fails_the_read() {
+    let reached = || Ok(Some("2026-12-08T10:06:00Z".parse().unwrap()));
+    let nested = format!(
+        r#"{{"last_webhook": {}{}, "transactions": {{"last_successful_update": "2026-12-08T10:06:00Z"}}}}"#,
+        "[".repeat(200),
+        "]".repeat(200)
+    );
     for (status, expected) in [
         (
-            Some(updated("2026-12-08T10:06:00Z".into())),
-            Ok(Some("2026-12-08T10:06:00Z".parse().unwrap())),
+            r#"{"transactions": {"last_successful_update": "2026-12-08T10:06:00Z", "last_failed_update": "2026-12-09T10:06:00Z"}}"#,
+            reached(),
         ),
-        (Some(updated(serde_json::Value::Null)), Ok(None)),
-        (Some(serde_json::json!({"transactions": {}})), Ok(None)),
-        (Some(serde_json::json!({"transactions": null})), Ok(None)),
-        (Some(serde_json::json!({})), Ok(None)),
-        (Some(serde_json::json!("another form")), Ok(None)),
-        (Some(serde_json::Value::Null), Ok(None)),
-        (None, Ok(None)),
         (
-            Some(updated("2026-12-08T10:06:00".into())),
+            r#"{"transactions": {"last_successful_update": "2026-12-08T10:06:00Z"}, "last_webhook": 1e999}"#,
+            reached(),
+        ),
+        (
+            r#"{"transactions": {"last_successful_update": "2026-12-08T10:06:00Z"}, "last_webhook": "\ud800"}"#,
+            reached(),
+        ),
+        (nested.as_str(), reached()),
+        (
+            r#"{"transactions": {"last_successful_update": null}}"#,
+            Ok(None),
+        ),
+        (r#"{"transactions": {}}"#, Ok(None)),
+        (r#"{"transactions": null}"#, Ok(None)),
+        ("{}", Ok(None)),
+        ("null", Ok(None)),
+        (
+            r#"{"transactions": {"last_successful_update": "2026-12-08T10:06:00"}}"#,
             Err(UnreadableTime),
         ),
-        (Some(updated("not a time".into())), Err(UnreadableTime)),
-        (Some(updated(1_765_188_360.into())), Err(UnreadableTime)),
+        (
+            r#"{"transactions": {"last_successful_update": "not a time"}}"#,
+            Err(UnreadableTime),
+        ),
+        (
+            r#"{"transactions": {"last_successful_update": 1e999}}"#,
+            Err(UnreadableTime),
+        ),
+        (
+            r#"{"transactions": {"last_successful_update": "\ud800"}}"#,
+            Err(UnreadableTime),
+        ),
+        (
+            r#"{"transactions": null, "transactions": null}"#,
+            Err(UnreadableTime),
+        ),
+        (r#""another form""#, Err(UnreadableTime)),
+        ("1e999", Err(UnreadableTime)),
     ] {
-        let mut body: serde_json::Value =
-            serde_json::from_str(&fixture("item_get_healthy.json")).unwrap();
-        body["item"]["consent_expiration_time"] = "2026-12-30T00:00:00Z".into();
-        match &status {
-            Some(status) => body["status"] = status.clone(),
-            None => drop(body.as_object_mut().unwrap().remove("status")),
-        }
-        let fake = serve(vec![Reply::ok(body.to_string())]).await;
-        let item = fake
-            .client()
-            .connection_state(&access_token())
-            .await
-            .unwrap();
-        assert_eq!(item.provider_reached_at, expected, "{status:?}");
-        assert_eq!(item.state, ConnectionState::Healthy, "{status:?}");
-        assert_eq!(
-            item.consent_expires_at,
-            Ok(Some("2026-12-30T00:00:00Z".parse().unwrap())),
-            "{status:?}"
-        );
+        let item = state_with(&format!(r#""status": {status},"#)).await;
+        assert_eq!(item.provider_reached_at, expected, "{status}");
     }
+    assert_eq!(state_with("").await.provider_reached_at, Ok(None));
+    let twice = state_with(r#""status": null, "status": null,"#).await;
+    assert_eq!(twice.provider_reached_at, Err(UnreadableTime));
+}
+
+/// What is read from the `/item/get` answer that starts with `status`, raw JSON text, and holds no other `status`, after a check that the rest of the state was read.
+async fn state_with(status: &str) -> ItemState {
+    let mut body: serde_json::Value =
+        serde_json::from_str(&fixture("item_get_healthy.json")).unwrap();
+    body.as_object_mut().unwrap().remove("status");
+    body["item"]["consent_expiration_time"] = "2026-12-30T00:00:00Z".into();
+    let body = body.to_string().replacen('{', &format!("{{{status}"), 1);
+    let fake = serve(vec![Reply::ok(body)]).await;
+    let item = fake
+        .client()
+        .connection_state(&access_token())
+        .await
+        .unwrap();
+    assert_eq!(item.state, ConnectionState::Healthy, "{status}");
+    assert_eq!(
+        item.institution_id.as_deref(),
+        Some("institution-placeholder-1"),
+        "{status}"
+    );
+    assert_eq!(
+        item.consent_expires_at,
+        Ok(Some("2026-12-30T00:00:00Z".parse().unwrap())),
+        "{status}"
+    );
+    item
 }

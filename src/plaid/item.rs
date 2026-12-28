@@ -73,9 +73,22 @@ struct WireItem {
 #[derive(serde::Deserialize)]
 struct ItemResponse {
     item: WireItemState,
-    /// Plaid's record of its own updates from the bank. It is read as plain JSON, so a form the client does not know never fails the read.
-    #[serde(default)]
-    status: serde_json::Value,
+}
+
+/// The part of the `/item/get` answer about Plaid's own updates from the bank. It is read apart from [`ItemResponse`], so no form of it can fail the read of the state.
+#[derive(serde::Deserialize)]
+struct StatusResponse {
+    status: Option<WireStatus>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireStatus {
+    transactions: Option<WireUpdates>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireUpdates {
+    last_successful_update: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -88,6 +101,17 @@ struct WireItemState {
 /// Plaid's identifier for a bank, or `None` when Plaid names none or an empty one.
 pub(super) fn named(institution_id: Option<String>) -> Option<String> {
     institution_id.filter(|id| !id.is_empty())
+}
+
+/// When Plaid last reached the bank, from the body of an `/item/get` answer.
+fn reached_at(body: &[u8]) -> Result<Option<Timestamp>, UnreadableTime> {
+    let response: StatusResponse = serde_json::from_slice(body).map_err(|_| UnreadableTime)?;
+    response
+        .status
+        .and_then(|status| status.transactions)
+        .and_then(|updates| updates.last_successful_update)
+        .map(|time| time.parse().map_err(|_| UnreadableTime))
+        .transpose()
 }
 
 impl PlaidClient {
@@ -121,23 +145,14 @@ impl PlaidClient {
         let request = ForConnection {
             access_token: access_token.expose(),
         };
-        let response: ItemResponse = self.call("/item/get", &request).await?;
+        let body = self.post("/item/get", &request).await?;
+        let response: ItemResponse =
+            serde_json::from_slice(&body).map_err(|_| PlaidError::Unreadable)?;
         let consent_expires_at = response
             .item
             .consent_expiration_time
             .map(|time| time.parse().map_err(|_| UnreadableTime))
             .transpose();
-        let provider_reached_at = match response
-            .status
-            .pointer("/transactions/last_successful_update")
-        {
-            None | Some(serde_json::Value::Null) => Ok(None),
-            Some(time) => time
-                .as_str()
-                .and_then(|time| time.parse().ok())
-                .map(Some)
-                .ok_or(UnreadableTime),
-        };
         let state = match response.item.error.map(WireError::code) {
             None => ConnectionState::Healthy,
             Some(Some(code))
@@ -151,7 +166,7 @@ impl PlaidClient {
             institution_id: named(response.item.institution_id),
             state,
             consent_expires_at,
-            provider_reached_at,
+            provider_reached_at: reached_at(&body),
         })
     }
 
