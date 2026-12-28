@@ -232,11 +232,12 @@ fn a_command_on_a_connection_that_does_not_exist_is_refused_with_its_code() {
     }
 }
 
-/// Answers the next owner commands on the socket of `folders` in place of the engine, each with the next body of `answers`.
-fn answer_with(folders: &Folders, answers: &[String]) -> std::thread::JoinHandle<()> {
+/// Answers the next owner commands on the socket of `folders` in place of the engine, each with the next body of `answers`. Returns the requests.
+fn answer_with(folders: &Folders, answers: &[String]) -> std::thread::JoinHandle<Vec<String>> {
     let listener = std::os::unix::net::UnixListener::bind(folders.socket()).unwrap();
     let answers = answers.to_vec();
     std::thread::spawn(move || {
+        let mut requests = Vec::new();
         for body in answers {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = Vec::new();
@@ -252,8 +253,29 @@ fn answer_with(folders: &Folders, answers: &[String]) -> std::thread::JoinHandle
                 "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
             )
             .unwrap();
+            requests.push(String::from_utf8(request).unwrap());
         }
+        requests
     })
+}
+
+/// The number of a connection can stand for another bank after a restore, so the server can judge a removal only by what the command read before it.
+#[test]
+fn a_removal_carries_what_the_command_read_of_the_connection() {
+    for removed in [true, false] {
+        let read = serde_json::json!({"institution": "First Platypus Bank", "open_accounts": 2, "connected_at": "2026-12-01T00:00:00Z", "removed": removed});
+        let checked = serde_json::json!({"ok": true, "data": read});
+        let answered = serde_json::json!({"ok": true, "data": {"removed": !removed}});
+        let folders = Folders::new();
+        let engine = answer_with(&folders, &[checked.to_string(), answered.to_string()]);
+        let output = folders.run(&["bank", "remove", "1", "--yes"]);
+        assert!(output.status.success(), "{output:?}");
+        let requests = engine.join().unwrap();
+        assert!(requests[1].starts_with("POST /owner/remove_connection "));
+        let (_, body) = requests[1].split_once("\r\n\r\n").unwrap();
+        let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(sent, serde_json::json!({"connection": 1, "shown": read}));
+    }
 }
 
 #[test]
