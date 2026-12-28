@@ -3347,3 +3347,92 @@ async fn a_failure_at_plaid_read_too_late_changes_no_sign_in() {
         assert!(answer["error_code"].is_null(), "{answer}");
     }
 }
+
+/// Plaid's documented refusal once the connections of the Trial plan are used.
+fn at_trial_limit() -> Reply {
+    Reply::status(429, fixture("error_trial_connection_limit.json"))
+}
+
+#[tokio::test]
+async fn a_connect_whose_exchange_plaid_refuses_at_the_trial_limit_ends_for_good() {
+    // With the long interval only the step that is refused runs before the server stops.
+    for every in [EVERY, Duration::from_secs(3600)] {
+        for cancelled in [false, true] {
+            let (captured, _guard) = capture();
+            let setup = setup();
+            let session = setup.stored(LATER).await;
+            if cancelled {
+                setup.cancel(&session).await;
+            }
+            let fake = serve(vec![
+                connected(),
+                at_trial_limit(),
+                // Served only if the refused exchange were tried again.
+                connected(),
+                exchanged(),
+            ])
+            .await;
+            let watcher = SignIns::new(
+                Arc::clone(&setup.database),
+                Arc::new(Bank::new(Some(fake.client()))),
+                every,
+            );
+            watcher.watch(session.clone());
+            calls(&fake, 2).await;
+            tokio::time::sleep(EVERY * 10).await;
+            watcher.stop().await;
+            assert_eq!(
+                paths(fake),
+                ["/link/token/get", "/item/public_token/exchange"]
+            );
+            assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+            assert_eq!(settled(&setup.path), 1, "{every:?} {cancelled}");
+            setup.asks_nothing_after_a_start().await;
+            // A connect the owner cancelled keeps no code; its reason is in the log.
+            let code = (!cancelled).then_some("TRIAL_CONNECTION_LIMIT");
+            assert_eq!(
+                answer(&setup, &session).await["error_code"],
+                serde_json::json!(code)
+            );
+            let logged = captured.text();
+            assert!(logged.contains("TRIAL_CONNECTION_LIMIT"), "{logged}");
+            assert!(!logged.contains("sentinel"), "{logged}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_finished_connect_whose_exchange_plaid_rate_limits_otherwise_is_exchanged_again() {
+    for body in [
+        fixture("error_rate_limit.json"),
+        "{}".to_owned(),
+        "not json".to_owned(),
+    ] {
+        let setup = setup();
+        let fake = serve(vec![
+            connected(),
+            Reply::status(429, body),
+            connected(),
+            exchanged(),
+            accounts(),
+        ])
+        .await;
+        let watcher = setup.watcher(&fake);
+        setup.stored(LATER).await;
+        watcher.resume().await;
+        setup.until(&[("finished", false)]).await;
+        watcher.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_that_ends_on_plaid_s_page_at_the_trial_limit_keeps_that_code() {
+    let setup = setup();
+    let session = setup.stored(LATER).await;
+    let ending = failed_with(&serde_json::json!("TRIAL_CONNECTION_LIMIT"));
+    end_at_plaid(&setup, session.clone(), ending).await;
+    assert_eq!(
+        answer(&setup, &session).await["error_code"],
+        "TRIAL_CONNECTION_LIMIT"
+    );
+}
