@@ -1380,47 +1380,57 @@ for event in Stop SubagentStop; do
 done
 
 echo "-- a repeat on the same state"
-# A variable that names a program or compiler flags turns the skip off, so these cases run without any.
-for v in $(compgen -e); do
-  case $v in CARGO | RUSTC* | RUSTDOC | *FLAGS* | CC | CC_* | *_CC | CXX* | AR | AR_* | LD_* | DYLD_*) unset "$v" ;; esac
-done
-export CARGO_HOME="$work/cargo-home" ON_BUILD real_rustc real_cc work
+# A variable with a name that the hook does not know turns the skip off, so these cases run the hook in an environment of their own.
+export CARGO_HOME="$work/cargo-home"
 mkdir -p "$CARGO_HOME"
-real_rustc=$(command -v rustc)
-real_cc=$(command -v cc)
-ON_BUILD=
-# Stand-ins that build nothing: cargo logs each clippy and test run to $work/built and runs the shell text in $ON_BUILD. The file $work/version.<name> is added to the version that <name> reports.
+# Stand-ins that build nothing: cargo logs each clippy and test run to $work/built and then reads the shell text in $work/on-build. The file $work/version.<name> is added to the version that <name> reports.
 repeat="$work/repeat"
 mkdir -p "$repeat"
+printf 'work=%q\nreal_cargo=%q\nreal_rustc=%q\nreal_cc=%q\n' "$work" "$REAL_CARGO" "$(command -v rustc)" "$(command -v cc)" >"$repeat/settings"
 cat >"$repeat/cargo" <<'EOF'
 #!/usr/bin/env bash
+. "${0%/*}/settings"
 case "$1 $2" in
   "clippy --all-targets" | "test --locked")
     echo "$1" >>"$work/built"
-    eval "$ON_BUILD"
+    . "$work/on-build"
     exit
     ;;
   "-vV ") cat "$work/version.cargo" 2>/dev/null ;;
   "clippy -V") cat "$work/version.clippy" 2>/dev/null ;;
 esac
-exec "$REAL_CARGO" "$@"
+exec "$real_cargo" "$@"
 EOF
 cat >"$repeat/rustc" <<'EOF'
 #!/usr/bin/env bash
+. "${0%/*}/settings"
 [ "$1" != -vV ] || cat "$work/version.rustc" 2>/dev/null
 exec "$real_rustc" "$@"
 EOF
 cat >"$repeat/cc" <<'EOF'
 #!/usr/bin/env bash
+. "${0%/*}/settings"
 [ "$1" != --version ] || cat "$work/version.cc" 2>/dev/null
 exec "$real_cc" "$@"
 EOF
 chmod +x "$repeat/cargo" "$repeat/rustc" "$repeat/cc"
 
-# stop_again: one stop of the crate, with an empty build log.
+# on_build <shell text>: what clippy and the tests do from now on.
+on_build() {
+  printf '%s\n' "$1" >"$work/on-build"
+}
+# The home folder the hook is given, and more variables as name=value, which cases add to extra.
+hook_home=$HOME
+extra=()
+in_clean_env() {
+  env -i HOME="$hook_home" PATH="$repeat:$PATH" TMPDIR="$hooktmp" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" ${CARGO_HOME:+"CARGO_HOME=$CARGO_HOME"} RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" ${RUSTUP_TOOLCHAIN:+"RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN"} BAGANG_CARGO_LOCK_WAIT="$BAGANG_CARGO_LOCK_WAIT" BAGANG_STOP_BUILD_LIMIT="$BAGANG_STOP_BUILD_LIMIT" ${extra[@]+"${extra[@]}"} "$@"
+}
+# stop_again [stop_hook_active]: one stop of the crate, with an empty build log.
 stop_again() {
   : >"$work/built"
-  PATH="$repeat:$PATH" run stop-checks.sh "$(stop false)"
+  stop "${1:-false}" | in_clean_env bash "$here/stop-checks.sh" >"$work/out" 2>"$work/err"
+  code=$?
+  out=$(cat "$work/out")
 }
 # built <name> <log>: the last stop left these lines in the build log.
 built() {
@@ -1450,33 +1460,44 @@ refused() {
 passed_crate() {
   make_crate b-passes
   printf '.env\n' >>.gitignore
+  on_build ''
   bump
   runs "a new state"
 }
+# holds <name> <command...>: passes when the command succeeds.
+holds() {
+  "${@:2}"
+  code=$?
+  out=
+  err="$1"
+  check "$1" 0 stderr "$1"
+}
 
 if command -v timeout >/dev/null 2>&1; then
-  passed_crate
+  # The key alone, so that nothing else the hook does touches the index. The ignored file holds text that no object has yet.
+  make_crate b-passes
+  printf '.env\n' >>.gitignore
+  printf 'text that no object holds\n' >.env
+  bump
   cp .git/index "$work/index"
   objects=$(git count-objects)
+  holds "the key script gives a hash" eval 'in_clean_env bash "$here/stop-state.sh" a:: >/dev/null'
+  holds "computing the key: the index stays as it was" cmp -s .git/index "$work/index"
+  holds "computing the key: no object is written" test "$(git count-objects)" = "$objects"
+
+  passed_crate
   skips "the same state"
   check "same stop: the message says the checks were skipped" 0 stdout "Stop checks skipped"
   case "$out" in *'"decision"'*) echo "FAIL  a skip blocks the stop" && failures=$((failures + 1)) ;; esac
-  PATH="$repeat:$PATH" run stop-checks.sh "$(stop true)"
+  stop_again true
   check "same state with stop_hook_active true: the message says the checks were skipped" 0 stdout "Stop checks skipped"
-  cmp -s .git/index "$work/index" && [ "$(git count-objects)" = "$objects" ] && code=0 || code=1
-  out=
-  err="index and objects"
-  check "computing the key: the index and the object store stay as they were" 0 stderr "index"
   check_tmp_empty "a skipped stop leaves no temporary file behind"
-  printf '#!/bin/sh\n: >"%s"\n' "$work/monitor.ran" >"$work/monitor"
-  chmod +x "$work/monitor"
-  git config core.fsmonitor "$work/monitor"
+  printf '#!/bin/sh\n: >"%s"\ncat\n' "$work/program.ran" >"$work/program-of-git"
+  chmod +x "$work/program-of-git"
+  git config core.fsmonitor "$work/program-of-git"
   skips "the settings of the repository name a monitor of changed files"
-  [ ! -e "$work/monitor.ran" ] && code=0 || code=1
-  out=
-  err="no monitor"
-  check "computing the key: the monitor that the settings name never starts" 0 stderr "no monitor"
   git config --unset core.fsmonitor
+  holds "the monitor that the settings name never starts" test ! -e "$work/program.ran"
 
   echo "-- files"
   bump
@@ -1485,27 +1506,49 @@ if command -v timeout >/dev/null 2>&1; then
   changed "a new file"
   printf 'more\n' >>notes.txt
   changed "the new file changed"
-  rm notes.txt
-  changed "the new file removed"
+  mv notes.txt notet.txt
+  changed "a file renamed, with the same content and place in the order"
+  rm notet.txt
+  changed "a file removed"
   printf 'A=1\n' >.env
   changed "a new ignored file"
   printf 'A=2\n' >.env
   changed "a changed ignored file"
   chmod +x .env
   changed "a file made executable"
+  chmod a-w .env
+  changed "a file made read-only"
+  rm -f .env
+  mkdir empty
+  : >full
+  changed "an empty folder and an empty file"
+  rmdir empty
+  mv full empty
+  mkdir full
+  changed "a file and an empty folder trade names"
+  # The filter would hide the x that is added, and leaves a mark when git runs it.
+  rm -f "$work/program.ran"
+  git config filter.x.clean "printf ran >>'$work/program.ran'; tr -d x"
+  printf '*.dat filter=x\n' >.gitattributes
+  printf 'data\n' >a.dat
+  changed "a file that the settings give a filter"
+  printf 'x\n' >>a.dat
+  changed "a change that the filter would hide"
+  holds "the filter that the settings name never starts" test ! -e "$work/program.ran"
   mkdir -p target
   printf 'out\n' >target/out
   skips "a change under target"
   git add -A
   git -c user.name=t -c user.email=t@t.invalid commit -qm on-branch
   skips "the same files committed"
+
+  passed_crate
   printf '// more\n' >>src/b.rs
   changed "a second changed module"
-  bump
   git add src/a.rs
   git -c user.name=t -c user.email=t@t.invalid commit -qm a
   git update-ref refs/remotes/origin/main HEAD
-  changed "origin/main moved, so the tests are scoped to other modules"
+  changed "origin/main moved and no file changed, so other tests run"
 
   passed_crate
   ln -s "$work" linked
@@ -1535,21 +1578,20 @@ if command -v timeout >/dev/null 2>&1; then
 
   echo "-- environment and tools"
   passed_crate
-  export BAGANG_HOOK_CASE=1
-  changed "a new environment variable"
-  BAGANG_HOOK_CASE=2
-  changed "a changed environment variable"
-  unset BAGANG_HOOK_CASE
-  changed "a removed environment variable"
-  export CARGO_PROFILE_DEV_DEBUG=0
-  changed "a cargo variable"
-  unset CARGO_PROFILE_DEV_DEBUG
-  host=$("$real_rustc" -vV | sed -n 's/^host: //p')
-  for v in "CARGO=$REAL_CARGO" "RUSTC=$real_rustc" "RUSTC_WRAPPER=" "RUSTDOC=rustdoc" "RUSTFLAGS=" "CARGO_ENCODED_RUSTFLAGS=" "CARGO_BUILD_RUSTC=$real_rustc" "CARGO_BUILD_RUSTC_WRAPPER=" "CARGO_BUILD_RUSTDOC=rustdoc" "CARGO_BUILD_TARGET=$host" "CARGO_TARGET_X_LINKER=cc" "CARGO_TARGET_X_RUNNER=env" "CLIPPY_CONF_DIR=$crate" "CC=cc" "HOST_CC=cc" "CXX=c++" "AR=ar" "CFLAGS=" "LDFLAGS=" "LD_LIBRARY_PATH="; do
+  extra=(BAGANG_HOOK_CASE=1)
+  changed "a new variable with a known name"
+  extra=(BAGANG_HOOK_CASE=2)
+  changed "a changed variable"
+  extra=()
+  changed "a removed variable"
+  extra=(TERM=xterm LANG=C LC_ALL=C USER=u LOGNAME=u SHELL=/bin/sh COLUMNS=80 LINES=24 TMUX=t TMUX_PANE=p SSH_CLIENT=c XDG_SESSION_ID=1 CLAUDECODE=1 CLAUDE_PROJECT_DIR=d AI_AGENT=a GIT_EDITOR=true INVOCATION_ID=i CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 "CARGO_TARGET_DIR=$work/elsewhere")
+  changed "the variables of a real hook"
+  extra=()
+  for v in A_NEW_VARIABLE RANLIB CMAKE PKG_CONFIG CC CC_x86_64-unknown-linux-gnu CXX AR CFLAGS RUSTC RUSTC_WRAPPER RUSTFLAGS CARGO_BUILD_RUSTC CARGO_PROFILE_DEV_RUSTFLAGS CARGO_TARGET_X_LINKER CLIPPY_CONF_DIR LD_LIBRARY_PATH BASH_ENV; do
     passed_crate
-    export "$v"
-    runs "the variable ${v%%=*}, which can name a program"
-    unset "${v%%=*}"
+    extra=("$v=/dev/null")
+    refused "a variable with the unknown name $v"
+    extra=()
   done
   for tool in cargo rustc clippy cc; do
     passed_crate
@@ -1575,13 +1617,35 @@ if command -v timeout >/dev/null 2>&1; then
     rm "$f"
   done
   rmdir "$work/.cargo"
+  mkdir -p "$work/home/.cargo"
+  real_cargo_home=$CARGO_HOME
+  CARGO_HOME=
+  hook_home="$work/home"
+  # The first call of cargo fills a new home folder, and a run during which that happens is not recorded.
+  make_crate b-passes
+  in_clean_env cargo metadata --format-version 1 --offline >/dev/null 2>&1
+  passed_crate
+  skips "no CARGO_HOME and no configuration in the home folder"
+  for f in config.toml config; do
+    : >"$work/home/.cargo/$f"
+    refused "$f in the home folder, without CARGO_HOME"
+    rm "$work/home/.cargo/$f"
+  done
+  hook_home=
+  refused "neither CARGO_HOME nor HOME"
+  hook_home=$HOME
+  CARGO_HOME=$real_cargo_home
   # The worktrees of a checkout are inside it, below its clippy.toml, which clippy does not read when the root has its own.
   : >"$work/clippy.toml"
   make_crate b-passes
   : >clippy.toml
+  on_build ''
   bump
   runs "clippy.toml in the root and in a parent folder"
   skips "clippy.toml in the root and in a parent folder, a second time"
+  rm clippy.toml
+  mkdir clippy.toml
+  refused "a folder named clippy.toml in the root and a file in a parent folder"
   rm "$work/clippy.toml"
   mkdir -p "$work/beside/src"
   printf '[package]\nname = "beside"\nversion = "0.0.0"\nedition = "2021"\n' >"$work/beside/Cargo.toml"
@@ -1594,6 +1658,22 @@ if command -v timeout >/dev/null 2>&1; then
   : >"$work/outside.rs"
   printf '\n[[example]]\nname = "outside"\npath = "../outside.rs"\n' >>Cargo.toml
   refused "a source file of a target outside the worktree"
+  passed_crate
+  mkdir target
+  : >target/inside.rs
+  printf '\n[[example]]\nname = "inside"\npath = "target/inside.rs"\n' >>Cargo.toml
+  refused "a source file of a target under target"
+  passed_crate
+  mkdir -p target/dep/src
+  printf '[package]\nname = "dep"\nversion = "0.0.0"\nedition = "2021"\n[lib]\npath = "../../src/a.rs"\n' >target/dep/Cargo.toml
+  printf '\n[dependencies]\ndep = { path = "target/dep" }\n' >>Cargo.toml
+  "$REAL_CARGO" generate-lockfile --quiet --offline
+  refused "a path dependency under target"
+  passed_crate
+  printf '[workspace]\nresolver = "2"\nmembers = ["crate"]\n' >"$work/Cargo.toml"
+  "$REAL_CARGO" generate-lockfile --quiet --offline
+  refused "a workspace in a parent folder"
+  rm "$work/Cargo.toml" "$work/Cargo.lock"
   passed_crate
   rm Cargo.lock
   refused "cargo cannot describe the crate"
@@ -1615,24 +1695,67 @@ if command -v timeout >/dev/null 2>&1; then
   echo "-- what is never recorded"
   passed_crate
   bump
-  ON_BUILD='[ "$1" != test ]'
+  on_build '[ "$1" != test ]'
   runs "failing tests"
   runs "failing tests, a second time"
-  ON_BUILD='[ "$1" != clippy ]'
+  on_build '[ "$1" != clippy ]'
   stop_again
   built "failing clippy: the checks run" "clippy"
-  ON_BUILD=
+  on_build ''
   changed "the same state after the failures"
+  # during <name> <shell text>: a pass during which the text ran is not recorded.
+  during() {
+    bump
+    on_build "[ \"\$1\" != test ] || { sleep 0.1; $2; }"
+    runs "$1 during the run"
+    on_build ''
+    changed "after a run during which $1"
+  }
+  during "a file changes" 'echo "// during the run" >>src/b.rs'
+  during "a file changes and changes back" 'cp src/b.rs "$work/b.rs"; echo broken >>src/b.rs; cp "$work/b.rs" src/b.rs'
+  during "a file in the root comes and goes" ': >passing; rm passing'
+  during "a file in a folder comes and goes" ': >src/passing; rm src/passing'
+  during "cargo's folder gets a configuration that goes again" ': >"$CARGO_HOME/config.toml"; rm "$CARGO_HOME/config.toml"'
+  mkdir -p "$work/.cargo"
+  during "a .cargo folder above gets a configuration that goes again" ": >'$work/.cargo/config.toml'; rm '$work/.cargo/config.toml'"
+  rmdir "$work/.cargo"
+  crate="$work/above/between/crate"
+  mkdir -p "$work/above/between"
+  hook_home="$work/above"
+  passed_crate
+  during "a file comes and goes in a folder between the root and the home folder" ': >"$work/above/between/passing"; rm "$work/above/between/passing"'
   bump
-  ON_BUILD='[ "$1" != test ] || echo "// during the run" >>src/b.rs'
-  runs "a file changes during the run"
-  ON_BUILD=
-  changed "after a run during which a file changed"
+  on_build '[ "$1" != test ] || { sleep 0.1; : >"$work/above/passing"; rm "$work/above/passing"; }'
+  runs "a file comes and goes in the home folder during the run"
+  on_build ''
+  skips "after a run during which the home folder changed"
+  hook_home=$HOME
+  crate="$work/crate"
+  # A tool that changes during the run and is then as before: only the hash after the run shows it.
   bump
-  ON_BUILD='[ "$1" != test ] || { sleep 0.1; cp src/b.rs "$work/b.rs"; echo broken >>src/b.rs; cp "$work/b.rs" src/b.rs; }'
-  runs "a file changes and changes back during the run"
-  ON_BUILD=
-  changed "after a run during which a file changed back"
+  on_build "[ \"\$1\" != test ] || echo other >'$work/version.cc'"
+  runs "a tool changes during the run"
+  on_build ''
+  rm "$work/version.cc"
+  changed "after a run during which a tool changed"
+  passed_crate
+  bump
+  on_build '[ "$1" != test ] || mkdir -p target'
+  runs "the first build makes target, which changes the root"
+  on_build ''
+  changed "the run after it"
+  # A failure on a state that passed before, met while there was no key, takes the record away.
+  mkdir -p "$work/nokey"
+  printf '#!/usr/bin/env bash\ncase "$*" in *stop-state.sh*) exit 124 ;; esac\nexec "%s" "$@"\n' "$(command -v timeout)" >"$work/nokey/timeout"
+  chmod +x "$work/nokey/timeout"
+  passed_crate
+  repeat="$work/nokey:$repeat_path"
+  refused "the key takes too long"
+  on_build '[ "$1" != test ]'
+  runs "failing tests while there is no key"
+  repeat=$repeat_path
+  on_build ''
+  changed "after a failure on a state that had passed"
   if command -v flock >/dev/null 2>&1; then
     BAGANG_CARGO_LOCK_WAIT=1
     bump
@@ -1645,17 +1768,10 @@ if command -v timeout >/dev/null 2>&1; then
     changed "after a wait that ran out"
     BAGANG_CARGO_LOCK_WAIT=120
   fi
-  # This stand-in for timeout ends the key script as if its time had run out.
-  mkdir -p "$work/nokey"
-  printf '#!/usr/bin/env bash\ncase "$*" in *stop-state.sh*) exit 124 ;; esac\nexec "%s" "$@"\n' "$(command -v timeout)" >"$work/nokey/timeout"
-  chmod +x "$work/nokey/timeout"
-  passed_crate
-  repeat="$work/nokey:$repeat_path"
-  refused "the key takes too long"
-  repeat=$repeat_path
   check_tmp_empty "the repeated stops leave no temporary file behind"
 else
   make_crate b-passes
+  on_build ''
   bump
   refused "no timeout command"
 fi
