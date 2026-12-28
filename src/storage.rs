@@ -63,8 +63,8 @@ pub(crate) use sign_in::{
     RepairEnd, SignIn, SignInId, SignInKind, SignInState,
 };
 pub(crate) use sync::{
-    Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, RefusalId, SyncFailure,
-    TransactionId,
+    Applied, BankAccount, ConnectionId, ConnectionToken, LinkId, PolledConnection, RefusalId,
+    SyncFailure, TransactionId,
 };
 pub(crate) use sync_status::{AccountStatus, LoadingConnection, Notices, StoppedConnection};
 #[cfg(test)]
@@ -274,6 +274,15 @@ pub(crate) enum StorageError {
     /// The bank of an answering connect has this live connection by now, so the connect was refused and ended (ADR-0013 decision 5).
     #[error("the bank is already connected")]
     BankAlreadyConnected(ConnectionId),
+    /// The account chosen for a bank's account is of another bank, or Plaid has not named the bank of one of them (issue #329).
+    #[error("the chosen account is of another bank, or the bank of one of the two is not known")]
+    AccountOfAnotherBank,
+    /// The account chosen for a bank's account is one that another account at a bank belongs to (issue #329).
+    #[error("another account at a bank belongs to the chosen account")]
+    AccountReportedAlready,
+    /// The bank's account does not belong to the account that the owner's list showed (issue #329).
+    #[error("the bank account changed since it was listed")]
+    BankAccountChanged,
 }
 
 impl StorageError {
@@ -341,7 +350,7 @@ pub(crate) struct Database {
     path: PathBuf,
     /// Held while a backup or a restore runs, so one runs at a time.
     maintenance: Arc<tokio::sync::Mutex<()>>,
-    /// Held while Plaid keys are checked and stored, a connect is started, or a restore runs: see [`Database::environment_turn`].
+    /// Held while Plaid keys are checked and stored, a connect or a repair is started, or a restore runs: see [`Database::environment_turn`].
     environment: tokio::sync::Mutex<()>,
     /// Set while the database is newer than this engine knows and no connection is open.
     newer: std::sync::Mutex<Option<NewerDatabase>>,
@@ -438,7 +447,7 @@ impl Database {
         receiver
     }
 
-    /// Waits until no keys are being replaced, no connect or repair is being started, and no restore runs, and holds the turn until the guard is dropped. Each of them compares the Plaid environment of the stored keys with that of what the database holds, so two at once could leave keys of one environment beside a connection of the other.
+    /// Waits until no keys are being replaced, no connect or repair is being started, and no restore runs, and holds the turn until the guard is dropped. Storing keys and a restore compare Plaid environments, so both at once could leave keys of one environment beside a connection of the other. A connect or a repair compares none: it holds the turn until its sign-in is stored, so that neither of those runs meanwhile.
     pub(crate) async fn environment_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.environment.lock().await
     }
