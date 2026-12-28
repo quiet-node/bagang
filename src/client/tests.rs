@@ -834,6 +834,27 @@ fn following_a_sign_in_that_fails_at_plaid_prints_the_error_code_and_the_command
     assert!(!printed.contains("sentinel"), "{printed}");
 }
 
+#[test]
+fn a_sign_in_that_ended_at_the_trial_limit_says_so_and_advises_no_other_try() {
+    for (resume, connects) in [
+        ("bagang bank connect", true),
+        ("bagang bank repair 1", false),
+    ] {
+        let notice = super::cancelled_notice(Some("TRIAL_CONNECTION_LIMIT"), resume, connects);
+        for part in [
+            "The sign-in ended",
+            "connection limit of Plaid's Trial plan is reached",
+            "removed bank gives no connection back",
+            "paid plan",
+        ] {
+            assert!(notice.contains(part), "{notice}");
+        }
+        for advice in ["again", "new address", "TRIAL_CONNECTION_LIMIT"] {
+            assert!(!notice.contains(advice), "{notice}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn following_a_connect_finished_with_no_public_token_ends_as_an_engine_error() {
     let served = Served::start().await;

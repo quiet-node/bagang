@@ -299,6 +299,40 @@ async fn connect_while_a_repair_is_open_is_refused() {
 }
 
 #[tokio::test]
+async fn connect_at_the_trial_plan_s_connection_limit_says_so_and_stores_nothing() {
+    let setup = setup();
+    let refusal = Reply::status(429, fixture("error_trial_connection_limit.json"));
+    let fake = serve(vec![refusal]).await;
+    let error = setup.connect(&bank_of(&fake)).await.unwrap_err();
+    assert_eq!(error.code(), "plaid_trial_connection_limit");
+    let said = format!("{error}. {}", error.hint());
+    for part in [
+        "connection limit of Plaid's Trial plan is reached",
+        "removed bank gives no connection back",
+        "paid plan",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+    assert!(!said.contains("again"), "{said}");
+    assert!(sign_ins(&setup.path).is_empty());
+}
+
+#[tokio::test]
+async fn connect_that_plaid_rate_limits_otherwise_is_answered_as_unreachable() {
+    let setup = setup();
+    for body in [
+        fixture("error_rate_limit.json"),
+        "{}".to_owned(),
+        "not json".to_owned(),
+    ] {
+        let fake = serve(vec![Reply::status(429, body)]).await;
+        let error = setup.connect(&bank_of(&fake)).await.unwrap_err();
+        assert!(matches!(error, OpError::PlaidUnreachable), "{error}");
+    }
+    assert!(sign_ins(&setup.path).is_empty());
+}
+
+#[tokio::test]
 async fn connect_when_plaid_cannot_be_reached_stores_nothing() {
     let setup = setup();
     for reply in [

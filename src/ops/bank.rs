@@ -6,7 +6,7 @@ use super::{Caller, OpError, gone, owner_only};
 use crate::bank_text::invisible;
 use crate::plaid::{Bank, PlaidClient, PlaidCode, PlaidError, SessionKind};
 use crate::secret::Secret;
-use crate::sign_in::SignIns;
+use crate::sign_in::{SignIns, TRIAL_CONNECTION_LIMIT, refused_as};
 use crate::storage::{
     Account, AccountId, Actor, BankAccount, BatchId, Connected, ConnectionId, ConnectionToken,
     Database, DroppedConnection, Ending, Mode, NewAccount, NewBatch, NewSignIn, Operation, SignIn,
@@ -672,9 +672,10 @@ fn account_name(reported: &str) -> String {
     }
 }
 
-/// The error for a failed call to Plaid during the owner command `op`: unreachable when Plaid could not be reached, sent an answer the engine could not read, or failed on its side; internal otherwise, with Plaid's error code in the log.
+/// The error for a failed call to Plaid during the owner command `op`: its own for the Trial plan's connection limit; unreachable when Plaid could not be reached, sent an answer the engine could not read, or failed on its side; internal otherwise, with Plaid's error code in the log.
 fn plaid_failure(error: PlaidError, op: &'static str) -> OpError {
     match error {
+        error if refused_as(&error, TRIAL_CONNECTION_LIMIT) => OpError::PlaidTrialConnectionLimit,
         PlaidError::Transport(source) => {
             tracing::warn!(reason = %source, op, "Plaid could not be reached");
             OpError::PlaidUnreachable
