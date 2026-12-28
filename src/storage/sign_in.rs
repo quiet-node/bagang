@@ -346,6 +346,26 @@ fn hold(
     Ok(changed == 1)
 }
 
+/// Ends the waiting session of `id` and `link_token` as cancelled at `now`, with Plaid's error `code`. Returns false, and changes nothing, when the session is not waiting.
+fn mark_failed(
+    tx: &Transaction<'_>,
+    id: SignInId,
+    link_token: &Secret,
+    code: Option<&PlaidCode>,
+    now: Timestamp,
+) -> Result<bool, StorageError> {
+    let changed = tx.execute(
+        "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1, error_code = ?2 WHERE id = ?3 AND link_token = ?4 AND state = 'waiting'",
+        params![
+            now.as_millisecond(),
+            code.map(PlaidCode::as_str),
+            id.0,
+            link_token.expose()
+        ],
+    )?;
+    Ok(changed == 1)
+}
+
 /// Marks the cancelled connect whose link token is `link_token` settled, if there is one. The link token alone names it, as a restore can give it another identifier.
 fn mark_settled(tx: &Transaction<'_>, link_token: &Secret) -> Result<(), StorageError> {
     tx.execute(
@@ -590,16 +610,21 @@ impl Database {
     ) -> Reply<Result<bool, StorageError>> {
         let (id, link_token) = (session.id, session.link_token.clone());
         keep(self, move |tx| {
-            let changed = tx.execute(
-                "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1, error_code = ?2 WHERE id = ?3 AND link_token = ?4 AND state = 'waiting'",
-                params![
-                    now.as_millisecond(),
-                    code.as_ref().map(PlaidCode::as_str),
-                    id.0,
-                    link_token.expose()
-                ],
-            )?;
-            Ok(changed == 1)
+            mark_failed(tx, id, &link_token, code.as_ref(), now)
+        })
+    }
+
+    /// Ends the connect `session` for good at `now`, after Plaid refused the exchange of its public token with the error `code` and no later exchange can succeed: a waiting session ends as cancelled with the code, and one cancelled before stays as it is. Plaid is asked nothing more about either, also after a start.
+    pub(crate) fn refuse_exchange(
+        &self,
+        session: &SignIn,
+        code: PlaidCode,
+        now: Timestamp,
+    ) -> Reply<Result<(), StorageError>> {
+        let (id, link_token) = (session.id, session.link_token.clone());
+        keep(self, move |tx| {
+            mark_failed(tx, id, &link_token, Some(&code), now)?;
+            mark_settled(tx, &link_token)
         })
     }
 
