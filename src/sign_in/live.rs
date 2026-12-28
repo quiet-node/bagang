@@ -744,7 +744,7 @@ impl Live {
             Outcome::Failed { .. } => Err(
                 match self.recorder.refused_since(since, "/transactions/sync") {
                     Some(refused) => refused,
-                    None => match self.client.fetch_changes(&token, &cursor).await {
+                    None => match self.client.fetch_update(&token, &cursor).await {
                         Err(error) => Fail::from(error),
                         Ok(_) => Fail::new("SYNC_NOT_SAVED"),
                     },
