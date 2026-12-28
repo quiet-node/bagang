@@ -895,7 +895,7 @@ impl Journal<'_> {
             return Err(StorageError::BankAccountChanged);
         }
         let accounts = stored_accounts(self.tx)?;
-        let named = self.account_of(connection, provider_account)? == Some(from);
+        let named = self.accounts_of(connection)?.get(provider_account) == Some(&from);
         let (name, last_four) = described(&history, &key, &accounts)?;
         let joined = if let Some(to) = to {
             let (chosen, reported) = find(&accounts, to)?;
@@ -1197,7 +1197,7 @@ impl Journal<'_> {
     /// - Otherwise it gets the first category that a purchase here has: that of a live report before that of an ended one, that of an older feed before that of a newer one, that of a file last. When none has one, it gets none.
     /// - When a purchase here was given that category, and another one later, the later one counts.
     /// - A transaction with only withdrawn purchases keeps a category that was set on it directly too, so that an undo finds it, until the purchase that left with it shows it where it is now. One that no purchase is on any more keeps it in any case.
-    /// - A transaction with a live purchase that the correction does not concern is the exception to all of these: it keeps what it shows.
+    /// - The exception to all of these is a transaction with a purchase that a feed still reports and that the correction does not concern: it keeps what it shows. The row of a file is no such purchase.
     ///
     /// Everything is read before anything is written, so the order of the transactions changes nothing.
     fn move_categories(
