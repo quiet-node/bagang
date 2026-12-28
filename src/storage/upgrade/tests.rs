@@ -1583,11 +1583,40 @@ fn step_22_lets_only_a_cancelled_sign_in_hold_an_error_code_and_keeps_every_sign
     }
 }
 
-/// Step 23 adds the withdrawn link that ended a provider link. A link that ended before it is kept and names none, and only an ended link can name one.
+/// The step adds the time Plaid last reached a connection's bank. A connection stored before it is kept and has no such time until the next sync reads one.
 #[test]
-fn step_23_adds_an_empty_ending_link_and_keeps_every_link() {
-    let (_dir, mut conn) = before_feed_step();
+fn the_reached_time_step_adds_an_empty_time_and_keeps_every_connection() {
+    let (_dir, mut conn) = database();
     run(&mut conn, &before_step(23)).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id, last_ok_at, consent_expires_at)
+             VALUES (1, 'sandbox', 'item-1', 'token', 1, 5, 6);",
+    )
+    .unwrap();
+    run(&mut conn, STEPS).unwrap();
+    let stored = |conn: &Connection| -> (String, i64, i64, Option<i64>) {
+        conn.query_row(
+            "SELECT provider_item, last_ok_at, consent_expires_at, provider_reached_at FROM provider_connections WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(stored(&conn), ("item-1".to_owned(), 5, 6, None));
+    conn.execute(
+        "UPDATE provider_connections SET provider_reached_at = 7 WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    assert_eq!(stored(&conn), ("item-1".to_owned(), 5, 6, Some(7)));
+}
+
+/// Step 24 adds the withdrawn link that ended a provider link. A link that ended before it is kept and names none, and only an ended link can name one.
+#[test]
+fn step_24_adds_an_empty_ending_link_and_keeps_every_link() {
+    let (_dir, mut conn) = before_feed_step();
+    run(&mut conn, &before_step(24)).unwrap();
     let links = |conn: &Connection| -> Vec<String> {
         let kept = "SELECT json_array(id, transaction_id, provider_connection_id, provider_account, file_import_id, source_identifier, removed_at)
              FROM transaction_links ORDER BY id";

@@ -177,7 +177,7 @@ struct History {
     said: BTreeMap<(ConnectionId, String), (usize, Option<Facts>)>,
     /// Everything the feeds said, in the order of the syncs.
     statements: Vec<Statement>,
-    /// The names said last to be gone in a sync from before upgrade step 23, whose entries do not tell whether the bank said so.
+    /// The names said last to be gone in a sync from before upgrade step 24, whose entries do not tell whether the bank said so.
     untold: BTreeSet<(ConnectionId, String)>,
 }
 
@@ -191,7 +191,7 @@ struct Step {
     before: BTreeMap<Reported, Option<i64>>,
     /// Each ended report, with the account that held its transaction then.
     left: BTreeMap<Reported, Option<i64>>,
-    /// Whether the bank itself withdrew each ended report, or another name of its purchase. Entries from before upgrade step 23 do not tell.
+    /// Whether the bank itself withdrew each ended report, or another name of its purchase. Entries from before upgrade step 24 do not tell.
     itself: BTreeMap<Reported, bool>,
     /// The transactions that got other facts.
     changed: BTreeSet<i64>,

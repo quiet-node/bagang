@@ -24,7 +24,9 @@ pub(crate) struct ConnectionStatus {
     pub(crate) initial_import_running: bool,
     /// Whether the owner must sign in to the bank again before the connection can update (ADR-0013 decision 6). A removed connection is no longer polled or repaired, so it never needs repair.
     pub(crate) needs_repair: bool,
-    /// In words, why the connection is no longer read, so totals can be too low. The overview gives the same warning, in its notice of a load while the history is not complete. A removed connection has none.
+    /// When Plaid last reached the bank, as Plaid reports it. `None` while Plaid has reported no time: how current the bank's data is at Plaid is then not known, and no warning says so.
+    pub(crate) provider_reached_at: Option<Timestamp>,
+    /// In words, why the connection is no longer read or what Plaid holds of it is old, so totals can be too low. The overview gives the same warning, in its notice of a load while the history is not complete. A removed connection has none.
     pub(crate) not_updating_warning: Option<&'static str>,
     /// When the bank's consent for the connection ends, for a bank whose consent expires (ADR-0013 decision 6).
     pub(crate) consent_expires_at: Option<Timestamp>,
@@ -44,13 +46,13 @@ pub(crate) struct LoadingConnection {
     pub(crate) warning: &'static str,
 }
 
-/// A connection that is not removed, has its whole history, and is no longer read, so totals can be too low (ADR-0004 decision 8).
+/// A connection that is not removed, has its whole history, and is no longer read or not reached by Plaid itself, so totals can be too low (ADR-0004 decision 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct StoppedConnection {
     pub(crate) connection: ConnectionId,
     /// The time of the last successful update.
     pub(crate) last_ok_at: Option<Timestamp>,
-    /// Why it is not read and what that means for the totals, in words that hold no text of the bank.
+    /// Why its data can be old and what that means for the totals, in words that hold no text of the bank.
     pub(crate) warning: &'static str,
 }
 
@@ -78,14 +80,21 @@ const SIGN_IN_NEEDED: &str = "This bank needs the owner to sign in again, so it 
 /// The warning for a connection whose last successful sync is further away than [`CURRENT_FOR`].
 const NOT_SYNCED: &str = "This bank has had no successful sync in the last 24 hours, so the totals can be too low. Say so when you give them. Accounts and sync status shows any error.";
 
+/// The warning for a connection whose bank Plaid itself last reached further away than [`REACHED_FOR`].
+const NOT_REACHED: &str = "Plaid has reported no successful update from this bank in the last 48 hours, so the totals can be too low even when the syncs with Plaid succeed. Say so when you give them.";
+
 /// How long a connection counts as read after a successful sync.
 const CURRENT_FOR: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
 
-/// Why a connection is no longer read at `now`, or `None` when it is. `since` is its last successful sync, or the time it was made before the first one. It is judged by its age and not by a stored error, which can be missing when the failure could not be stored. A time further ahead of `now` than [`CURRENT_FOR`] means the clock was set back, so its age is unknown and it counts as old.
+/// How long Plaid's own data counts as current after Plaid last reached the bank. Plaid checks some banks only once a day, so a limit of 24 hours would warn about a bank that is read as planned.
+const REACHED_FOR: jiff::SignedDuration = jiff::SignedDuration::from_hours(48);
+
+/// Why a connection's data can be old at `now`, or `None` when nothing says so. `since` is its last successful sync, or the time it was made before the first one. It is judged by its age and not by a stored error, which can be missing when the failure could not be stored. A time further ahead of `now` than [`CURRENT_FOR`] means the clock was set back, so its age is unknown and it counts as old. `reached` is when Plaid last reached the bank, judged in the same way by [`REACHED_FOR`]; `None` means that it is not known, or not to be judged, and gives no reason.
 fn stopped(
     keys_stored: bool,
     needs_repair: bool,
     since: Timestamp,
+    reached: Option<Timestamp>,
     now: Timestamp,
 ) -> Option<&'static str> {
     if !keys_stored {
@@ -94,6 +103,8 @@ fn stopped(
         Some(SIGN_IN_NEEDED)
     } else if now.duration_since(since).abs() > CURRENT_FOR {
         Some(NOT_SYNCED)
+    } else if reached.is_some_and(|reached| now.duration_since(reached).abs() > REACHED_FOR) {
+        Some(NOT_REACHED)
     } else {
         None
     }
@@ -106,7 +117,7 @@ struct LiveConnection {
     last_sync_failed: bool,
     needs_repair: bool,
     last_ok_at: Option<Timestamp>,
-    /// Why the connection is no longer read, if it is not.
+    /// Why the connection's data can be old, as [`stopped`] judges it.
     stopped: Option<&'static str>,
 }
 
@@ -142,6 +153,7 @@ struct RawStatus {
     error: Option<String>,
     removed_at: Option<i64>,
     consent_expires_at: Option<i64>,
+    provider_reached_at: Option<i64>,
 }
 
 impl RawStatus {
@@ -159,6 +171,7 @@ impl RawStatus {
             error: row.get(7)?,
             removed_at: row.get(8)?,
             consent_expires_at: row.get(9)?,
+            provider_reached_at: row.get(10)?,
         })
     }
 
@@ -182,6 +195,7 @@ impl RawStatus {
                     error: self.error,
                     initial_import_running: live.is_some_and(|live| live.loading),
                     needs_repair: live.is_some_and(|live| live.needs_repair),
+                    provider_reached_at: time(self.provider_reached_at)?,
                     not_updating_warning: live.and_then(|live| live.stopped),
                     consent_expires_at,
                     consent_warning,
@@ -205,7 +219,7 @@ impl Reader<'_> {
     ) -> Result<Vec<LiveConnection>, StorageError> {
         let mut statement = self.conn.prepare(
             "SELECT provider_connections.id, history_complete, last_error IS NOT NULL, repair_needed_at IS NOT NULL,
-                    last_ok_at, batches.created_at
+                    last_ok_at, batches.created_at, provider_reached_at
              FROM provider_connections JOIN batches ON batches.id = provider_connections.created_batch_id
              WHERE removed_at IS NULL ORDER BY provider_connections.id",
         )?;
@@ -217,6 +231,8 @@ impl Reader<'_> {
             let last_ok_at = time(row.get(4)?)?;
             let made_at = Timestamp::from_millisecond(row.get(5)?)
                 .map_err(|error| StorageError::Internal(Box::new(error)))?;
+            // A bank that still sends its history has its own notice, so the age of Plaid's data is not judged yet.
+            let reached = time(row.get(6)?)?.filter(|_| complete);
             live.push(LiveConnection {
                 id: ConnectionId(row.get(0)?),
                 loading: !complete,
@@ -227,6 +243,7 @@ impl Reader<'_> {
                     keys_stored,
                     needs_repair,
                     last_ok_at.unwrap_or(made_at),
+                    reached,
                     now,
                 ),
             });
@@ -294,7 +311,7 @@ impl Reader<'_> {
             "SELECT accounts.id, accounts.name, accounts.institution, accounts.last_four, accounts.closed,
                     provider_connections.id, provider_connections.last_ok_at, provider_connections.last_error,
                     provider_connections.removed_at,
-                    provider_connections.consent_expires_at
+                    provider_connections.consent_expires_at, provider_connections.provider_reached_at
              FROM accounts LEFT JOIN provider_connections ON provider_connections.id = accounts.provider_connection_id
              WHERE accounts.id >= ?1 ORDER BY accounts.id LIMIT ?2",
         )?;

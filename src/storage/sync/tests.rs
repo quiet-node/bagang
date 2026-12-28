@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod correct;
+mod reachable;
 
 const TOKEN: &str = "sentinel-access-token";
 
@@ -5002,7 +5003,7 @@ fn a_purchase_sent_again_brings_back_the_reports_that_ended_with_it() {
     assert_counted("A, A2 | NEW | B | x B | B", &[2, 2, 1, 2]);
 }
 
-/// A withdrawal that the engine applied before upgrade step 23 stored on no report what ended it. Those that ended at the same time on the same copy come back, and those under the identifier itself on any copy.
+/// A withdrawal that the engine applied before upgrade step 24 stored on no report what ended it. Those that ended at the same time on the same copy come back, and those under the identifier itself on any copy.
 #[test]
 fn a_purchase_withdrawn_before_the_upgrade_comes_back_with_what_ended_at_the_same_time() {
     for (withdrawn, again, counted) in [
@@ -5255,7 +5256,7 @@ fn a_correction_repeats_only_what_the_bank_said() {
     }
 }
 
-/// A journal from before upgrade step 23 does not tell what ended a report, so a correction repeats it as the bank's word, and also that it came back. `later` is what the feeds say after the upgrade.
+/// A journal from before upgrade step 24 does not tell what ended a report, so a correction repeats it as the bank's word, and also that it came back. `later` is what the feeds say after the upgrade.
 #[test]
 fn a_correction_repeats_what_an_older_journal_does_not_tell_as_before() {
     for (history, later, place, before, after) in [

@@ -1,8 +1,4 @@
--- Step 23: a provider link that a withdrawal ended names the withdrawn link, so that a purchase the bank sends again brings back every report that ended with it (ADR-0006 decision 14, issue #477).
+-- Step 23: when Plaid last reached a connection's bank (ADR-0013 decision 6, issue #420).
 
--- `ended_by_link_id` is the link that the bank withdrew, on each link its withdrawal ended, that link included. It is empty on a live link, on a link that ended in another way, and on every link that ended before this step.
-ALTER TABLE transaction_links ADD COLUMN ended_by_link_id INTEGER REFERENCES transaction_links (id)
-    CHECK (ended_by_link_id IS NULL OR removed_at IS NOT NULL);
-
-CREATE INDEX transaction_links_by_ending_link ON transaction_links (ended_by_link_id)
-    WHERE ended_by_link_id IS NOT NULL;
+-- `provider_reached_at` is the time Plaid reports in `status.transactions.last_successful_update`, in milliseconds since the Unix epoch. It is empty until a state read reports one. A state read that reports no time, or one that cannot be read, keeps the stored one.
+ALTER TABLE provider_connections ADD COLUMN provider_reached_at INTEGER;
