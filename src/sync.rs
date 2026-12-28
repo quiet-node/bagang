@@ -100,11 +100,11 @@ pub(crate) async fn sync(
         now,
     };
     let mut gone = false;
-    let outcome = match client.fetch_changes(&access_token, &cursor).await {
-        Ok(changes) => {
-            let (skipped, history) = (changes.skipped, changes.history);
+    let outcome = match client.fetch_update(&access_token, &cursor).await {
+        Ok(update) => {
+            let (skipped, history) = (update.changes.skipped, update.changes.history);
             let applied = database
-                .apply_changes(id, provider_item.clone(), cursor, changes, now)
+                .apply_update(id, provider_item.clone(), cursor, update, now)
                 .await;
             match applied {
                 Ok(Err(StorageError::ConnectionRemoved)) => Outcome::RemovedMeanwhile,

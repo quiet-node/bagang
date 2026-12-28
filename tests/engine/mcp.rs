@@ -773,6 +773,16 @@ fn the_sorting_tools_answer_by_key_kind_and_log_no_bank_text() {
         json!({"batch": 999, "preview": true}),
     );
     assert_eq!(refused["error"]["code"], "batch_not_found");
+    let (history, _) = tool_2026(&server, &full, "history", json!({}));
+    let next = history["data"]["entries"][0]["batch"].as_i64().unwrap() + 1;
+    for preview in [false, true] {
+        let arguments = json!({"batch": next, "preview": preview});
+        let (refused, is_error) = tool_2026(&server, &full, "undo", arguments);
+        assert!(is_error);
+        assert_eq!(refused["error"]["code"], "batch_not_found", "{refused}");
+        let (after, _) = tool_2026(&server, &full, "history", json!({}));
+        assert_eq!(after["data"], history["data"]);
+    }
     let correction =
         json!({"correction": {"scope": "rule", "rule": 999, "expected": 1, "category": 2}});
     let (refused, is_error) = tool_2026(&server, &sorter, "correct", correction.clone());

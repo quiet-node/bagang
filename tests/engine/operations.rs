@@ -670,6 +670,35 @@ fn a_full_key_undoes_a_classify_batch_once_and_other_batches_and_keys_are_refuse
 }
 
 #[test]
+fn an_undo_of_the_next_batch_number_is_not_found_and_changes_nothing() {
+    let e = engine();
+    let account = seed::account(&e.folders, "Checking");
+    seed::import(&e.folders, &account, &[ONE_PURCHASE], &[]);
+    let shown = || {
+        [&["history"][..], &["queue"], &["category", "list"]]
+            .map(|args| printed(&agent(&e.folders, &e.full, args))["data"].clone())
+    };
+    let before = shown();
+    let next = (before[0]["entries"][0]["batch"].as_i64().unwrap() + 1).to_string();
+
+    for args in [&["undo", &next][..], &["undo", &next, "--preview"]] {
+        let answer = agent(&e.folders, &e.full, args);
+        refused(&answer, "batch_not_found");
+        assert_eq!(
+            printed(&answer)["error"]["message"],
+            format!("no batch has the identifier {next}")
+        );
+        assert_eq!(shown(), before);
+    }
+    refused(
+        &e.folders.run(&["undo", &next, "--owner"]),
+        "batch_not_found",
+    );
+    assert_eq!(shown(), before);
+    assert!(e.server.stop().success());
+}
+
+#[test]
 fn a_full_key_corrects_a_category_it_expects_once_and_other_keys_are_refused() {
     let e = engine();
     let account = seed::account(&e.folders, "Checking");
