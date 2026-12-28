@@ -1709,8 +1709,7 @@ fn replay(path: &Path) -> Replayed {
 }
 
 /// What is stored.
-fn stored(setup: &Setup) -> Replayed {
-    let path = path(setup);
+fn stored(path: &Path) -> Replayed {
     let rows = transactions(path)
         .into_iter()
         .map(|row| {
@@ -1725,12 +1724,12 @@ fn stored(setup: &Setup) -> Replayed {
             (row.id.0, value)
         })
         .collect();
-    (rows, links(path), endings(setup).into_iter().collect())
+    (rows, links(path), endings(path).into_iter().collect())
 }
 
 /// Each link that names the withdrawn link that ended it, as both of them.
-fn endings(setup: &Setup) -> Vec<(i64, i64)> {
-    let conn = setup.raw();
+fn endings(path: &Path) -> Vec<(i64, i64)> {
+    let conn = Connection::open(path).unwrap();
     let mut statement = conn
         .prepare(
             "SELECT id, ended_by_link_id FROM transaction_links WHERE ended_by_link_id IS NOT NULL ORDER BY id",
@@ -1777,7 +1776,7 @@ fn check_replay(updates: Vec<Vec<Change>>) {
             }
         }
         setup.apply(next, minute);
-        assert_eq!(replay(path(&setup)), stored(&setup));
+        assert_eq!(replay(path(&setup)), stored(path(&setup)));
     }
 }
 
@@ -5050,7 +5049,7 @@ fn a_withdrawal_stores_what_ended_each_report_and_the_return_empties_it() {
         i64::try_from(place.unwrap()).unwrap() + 1
     };
     let withdrawn = place("B");
-    let ended = endings(&sender.setup);
+    let ended = endings(path(&sender.setup));
     assert_eq!(ended.len(), 2, "{links:?}");
     assert!(ended.contains(&(withdrawn, withdrawn)), "{ended:?}");
     assert!(ended.iter().all(|(_, by)| *by == withdrawn), "{ended:?}");
@@ -5078,7 +5077,10 @@ fn a_withdrawal_stores_what_ended_each_report_and_the_return_empties_it() {
 
     sender.play("B");
     let other = ended.iter().filter(|(link, _)| *link != withdrawn);
-    assert_eq!(endings(&sender.setup), other.copied().collect::<Vec<_>>());
+    assert_eq!(
+        endings(path(&sender.setup)),
+        other.copied().collect::<Vec<_>>()
+    );
     assert_eq!(journaled(&sender)[2..], [(withdrawn, by, None)]);
 }
 
@@ -5214,7 +5216,7 @@ fn a_correction_stores_what_ended_each_report_again() {
     let new = sender.correct(connection, &feed, account, None);
     sender.correct(connection, &feed, new, Some(account));
 
-    let ended = endings(&sender.setup);
+    let ended = endings(path(&sender.setup));
     let (_, withdrawn) = *ended.last().unwrap();
     let with_it = ended.iter().filter(|(_, by)| *by == withdrawn);
     assert_eq!(with_it.count(), 2, "{ended:?}");

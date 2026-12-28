@@ -4250,7 +4250,7 @@ proptest! {
                 }
             }
             if others.len() == 1 {
-                prop_assert_eq!(replay(path(&setup)), stored(&setup));
+                prop_assert_eq!(replay(path(&setup)), stored(path(&setup)));
             }
         }
     }
