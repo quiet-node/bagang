@@ -19,8 +19,8 @@ The check runs when a ticket named by `Closes #n` or `Part of #n` carries `bug` 
 carries `flaky-test` (every named ticket, when none carries those labels).
 
 New tests are the test IDs at the head commit that the merge base does not have. The
-old side is the merge base with the head's test files (`src/**/tests.rs`, `tests/**`)
-copied onto it, or, when that does not build, the merge base with the changes that the pull
+old side is the merge base with the head's test files (`src/**/tests.rs`, the Rust files under
+`src/**/tests/`, `tests/**`) copied onto it, or, when that does not build, the merge base with the changes that the pull
 request's first commit made to other files applied, and the same copy. The fallback replays the
 first commit on the merge base, not the commit itself, so a change of the default branch that the
 pull request merged stays on the old side with the head's test files that hold its tests. When the
@@ -72,7 +72,8 @@ CARGO = os.environ.get("CARGO", "cargo")
 BUILD = [CARGO, "test", "--locked", "--no-run", "--message-format=json"]
 RUNS = 2
 TEST_TIMEOUT = int(os.environ.get("TEST_TIMEOUT", "120"))
-TEST_FILES = re.compile(r"^(?:src/(?:.+/)?tests\.rs|tests/.+)$")
+# The test files, as git glob patterns: the old side gets the head's, and the first commit's changes leave them out.
+TEST_FILES = ("src/**/tests.rs", "src/**/tests/**/*.rs", "tests/**")
 CODE_FILES = re.compile(r"^(?:src|tests)/")
 # Git attributes that merge a conflicting document by keeping the lines of both versions.
 DOCUMENT_ATTRIBUTES = "*.md merge=union\n/src/** !merge\n"
@@ -446,18 +447,20 @@ def declare_tests_module(directory, path):
 
 def copy_head_tests(repo, head, directory):
     """Copy the head's test files onto the worktree at directory."""
-    for path in git(repo, "ls-tree", "-r", "--name-only", head).split("\n"):
-        if TEST_FILES.match(path):
-            target = checkout_path(directory, path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(subprocess.run(["git", "show", f"{head}:{path}"], cwd=repo, capture_output=True, check=True).stdout)
-            if path == "src/tests.rs" or (path.startswith("src/") and path.endswith("/tests.rs")):
-                declare_tests_module(directory, path)
+    empty = git(repo, "hash-object", "-t", "tree", os.devnull).strip()
+    patterns = [f":(glob){pattern}" for pattern in TEST_FILES]
+    for path in git_fields(repo, "diff", "-z", "--name-only", "--no-renames", empty, head, "--", *patterns):
+        target = checkout_path(directory, path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(subprocess.run(["git", "show", f"{head}:{path}"], cwd=repo, capture_output=True, check=True).stdout)
+        if path == "src/tests.rs" or (path.startswith("src/") and path.endswith("/tests.rs")):
+            declare_tests_module(directory, path)
 
 
 def first_commit_diff(commit, *options):
     """Return the command that prints the changes commit made to files other than test files."""
-    return ["git", "diff", *(options or ["--binary"]), f"{commit}^", commit, "--", ".", ":(exclude)tests", ":(exclude,glob)src/**/tests.rs"]
+    excluded = [f":(exclude,glob){pattern}" for pattern in TEST_FILES]
+    return ["git", "diff", *(options or ["--binary"]), f"{commit}^", commit, "--", ".", *excluded]
 
 
 def apply_first_commit(repo, commit, directory):

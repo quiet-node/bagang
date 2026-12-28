@@ -119,6 +119,33 @@ def refusal_of_a_linked_parent(content):
         return ""
 
 
+# What the check takes as a test file, and what it does not.
+TEST_PATHS = ["src/a/tests.rs", "src/a/tests/b/c.rs", "src/tests.rs", "src/tests/x.rs", "tests/cli.rs", "tests/data.txt"]
+OTHER_PATHS = ["other/tests/x.rs", "src/a.rs", "src/a/tests_helper.rs", "src/a/xtests.rs", "src/lib.rs", "src/mytests/x.rs", "src/tests/data.txt"]
+
+
+def test_files_of_a_repository():
+    """Return the paths that the copy to the old side writes, and those that the first commit's diff keeps."""
+    with tempfile.TemporaryDirectory() as folder:
+        repo, old = Path(folder, "repo"), Path(folder, "old")
+
+        def git(*args):
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo, capture_output=True, check=True).stdout
+
+        repo.mkdir()
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "base")
+        for path in TEST_PATHS + OTHER_PATHS:
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_text("x\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "change")
+        fbp.copy_head_tests(repo, "HEAD", old)
+        copied = sorted(path.relative_to(old).as_posix() for path in old.rglob("*") if path.is_file())
+        kept = git(*fbp.first_commit_diff("HEAD", "--name-only")[1:]).decode().split()
+    return copied, sorted(kept)
+
+
 PANIC = "thread 'a' (1) panicked at src/tests.rs:3:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n"
 
 # Each case: name, actual, expected.
@@ -147,6 +174,10 @@ UNIT_CASES = [
     ("a file name that git lists is read exactly", fields_of_a_tree(b"a\xe9\r\n.md"), ["a\udce9\r\n.md"]),
     ("a git command that fails while it lists file names says why",
      "not-a-commit" in error_of(fbp.git_fields, CHECK.parent, "ls-tree", "-z", "not-a-commit").partition("failed: ")[2], True),
+    ("only tests.rs files, the Rust files under a tests folder of src and the tests folder are test files",
+     test_files_of_a_repository(), (TEST_PATHS, OTHER_PATHS)),
+    ("the docstring names the Rust files under a tests folder as test files",
+     "the Rust files under `src/**/tests/`" in " ".join(fbp.__doc__.split()), True),
     ("a ticket from Closes", fbp.ticket_numbers("Closes #12.\n"), [12]),
     ("a ticket from Part of", fbp.ticket_numbers("Part of #7"), [7]),
     ("a ticket named in a link is not a ticket", fbp.ticket_numbers("See #5 and issue 6"), []),
@@ -577,6 +608,10 @@ CUSTOM_TEST = '''fn main() {
 # Each case: name, commits on the branch before main moves, commits on main, commits on the branch
 # after it merges main, environment, expected exit code, pattern the output must match.
 MERGE_CASES = [
+    ("a first commit with a file under tests/ that main also added still applies",
+     [{"src/lib.rs": SUB_STUB_LIB, "src/tests.rs": SUB_TEST, "src/tests/note.rs": "// branch\n"}, {"src/tests/note.rs": None}],
+     [{"src/tests/note.rs": "// main\n"}], [{"src/lib.rs": SUB_FIXED_LIB}], {"PR_BRANCH": "fix/1-sub"}, 0,
+     r"(?=[\s\S]*\| fail/fail \| pass/pass \|)[\s\S]*old side apply, the first commit's changes"),
     ("a stub commit first, then a merge of main that changed a test file",
      [{"src/lib.rs": SUB_STUB_LIB, "tests/sub.rs": SUB_TEST_FILE}], [MAIN_MUL], [{"src/lib.rs": MUL + SUB_FIXED_LIB}],
      {"PR_BRANCH": "fix/1-sub"}, 0,
@@ -686,7 +721,29 @@ MERGE_CASES = [
 ]
 
 # Each case: name, base files, commits on the branch, environment, expected exit code, pattern the output must match.
+# A module whose tests are a tests.rs with a helper and a file under its tests folder that calls it.
+ADDS = "\n#[test]\nfn adds_two_numbers() {\n    assert_eq!(add(2, 3), 5);\n}\n"
+HELPED_TESTS = "use super::*;\n\nmod correct;\n\npub fn two() -> i32 {\n    2\n}\n"
+CALLER = "use super::*;\n\n#[test]\nfn two_is_two() {\n    assert_eq!(two(), 2);\n}\n"
+HELPED_BASE = {**BASE, "src/tests.rs": HELPED_TESTS, "src/tests/correct.rs": CALLER}
+NEW_HELPER = HELPED_TESTS.replace("two() -> i32 {\n    2", "two(one: i32) -> i32 {\n    one + 1")
+DEEP_BASE = {**CALC_BASE, "src/calc.rs": CALC_DECLARED, "src/calc/tests.rs": "mod correct;\n",
+             "src/calc/tests/correct.rs": "mod deep;\n", "src/calc/tests/correct/deep.rs": ""}
+
 BASE_CASES = [
+    ("a changed helper in tests.rs and its caller under tests/, after the first commit", HELPED_BASE,
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": HELPED_TESTS + ADDS},
+      {"src/tests.rs": NEW_HELPER + ADDS, "src/tests/correct.rs": CALLER.replace("two(), 2", "two(1), 2")}],
+     {"PR_BRANCH": "fix/1-add"}, 0, "| lib:demo tests::adds_two_numbers | fail/fail | pass/pass |"),
+    ("a new test in a new file under tests/ fails on the old code", BASE,
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": TESTS + "\nmod fresh;\n", "src/tests/fresh.rs": "use super::*;\n" + ADDS}],
+     {"PR_BRANCH": "fix/1-add"}, 0, "| lib:demo tests::fresh::adds_two_numbers | fail/fail | pass/pass |"),
+    ("a new test under tests/ that passes on the old code is refused for that", HELPED_BASE,
+     [{"src/lib.rs": FIXED_LIB, "src/tests/correct.rs": CALLER + "\n#[test]\nfn adds_nothing_twice() {\n    assert_eq!(add(2, 0), 2);\n}\n"}],
+     {"PR_BRANCH": "fix/1-add"}, 1, "| pass/pass | pass/pass | - | the test passes on the old code"),
+    ("a file in a deeper folder under tests/ is copied", DEEP_BASE,
+     [{"src/calc.rs": CALC_DECLARED.replace("a - b", "a + b"), "src/calc/tests/correct/deep.rs": "use crate::calc::add;\n" + ADDS}],
+     {"PR_BRANCH": "fix/1-add"}, 0, "| lib:demo calc::tests::correct::deep::adds_two_numbers | fail/fail | pass/pass |"),
     ("a link that the merge base tracks in place of a folder of a test file is not written through",
      {**BASE, "src/part": LINK_TO_SRC},
      [{"src/part": None, "src/part/tests.rs": "", "src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
