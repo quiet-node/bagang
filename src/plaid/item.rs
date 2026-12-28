@@ -22,7 +22,7 @@ pub(crate) struct Account {
     pub(crate) mask: Option<String>,
 }
 
-/// What `/item/get` reports for a connection: its state, its bank, and when its consent ends for a bank whose consent expires.
+/// What `/item/get` reports for a connection: its state, its bank, when its consent ends for a bank whose consent expires, and when Plaid last reached the bank.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ItemState {
     /// Plaid's identifier for the bank, when it names one.
@@ -30,6 +30,8 @@ pub(crate) struct ItemState {
     pub(crate) state: ConnectionState,
     /// `None` when Plaid reports no end.
     pub(crate) consent_expires_at: Result<Option<Timestamp>, UnreadableTime>,
+    /// When Plaid last connected with the bank successfully, whether or not that brought new data. `None` when Plaid reports no time.
+    pub(crate) provider_reached_at: Result<Option<Timestamp>, UnreadableTime>,
 }
 
 /// Plaid sent a time that cannot be read. It is not the same as no time.
@@ -73,6 +75,22 @@ struct ItemResponse {
     item: WireItemState,
 }
 
+/// The part of the `/item/get` answer about Plaid's own updates from the bank. It is read apart from [`ItemResponse`], so no form of it can fail the read of the state.
+#[derive(serde::Deserialize)]
+struct StatusResponse {
+    status: Option<WireStatus>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireStatus {
+    transactions: Option<WireUpdates>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireUpdates {
+    last_successful_update: Option<String>,
+}
+
 #[derive(serde::Deserialize)]
 struct WireItemState {
     institution_id: Option<String>,
@@ -83,6 +101,17 @@ struct WireItemState {
 /// Plaid's identifier for a bank, or `None` when Plaid names none or an empty one.
 pub(super) fn named(institution_id: Option<String>) -> Option<String> {
     institution_id.filter(|id| !id.is_empty())
+}
+
+/// When Plaid last reached the bank, from the body of an `/item/get` answer.
+fn reached_at(body: &[u8]) -> Result<Option<Timestamp>, UnreadableTime> {
+    let response: StatusResponse = serde_json::from_slice(body).map_err(|_| UnreadableTime)?;
+    response
+        .status
+        .and_then(|status| status.transactions)
+        .and_then(|updates| updates.last_successful_update)
+        .map(|time| time.parse().map_err(|_| UnreadableTime))
+        .transpose()
 }
 
 impl PlaidClient {
@@ -108,7 +137,7 @@ impl PlaidClient {
         })
     }
 
-    /// Reads the state of a connection, its bank, and when its consent ends. A time that cannot be read does not fail the read, because a field the client does not understand never causes a failure (ADR-0013 decision 2), and it is kept apart from no time, so it never clears a stored one.
+    /// Reads the state of a connection, its bank, when its consent ends, and when Plaid last reached the bank. A time that cannot be read does not fail the read, because a field the client does not understand never causes a failure (ADR-0013 decision 2), and it is kept apart from no time, so it never clears a stored one.
     pub(crate) async fn connection_state(
         &self,
         access_token: &Secret,
@@ -116,7 +145,9 @@ impl PlaidClient {
         let request = ForConnection {
             access_token: access_token.expose(),
         };
-        let response: ItemResponse = self.call("/item/get", &request).await?;
+        let body = self.post("/item/get", &request).await?;
+        let response: ItemResponse =
+            serde_json::from_slice(&body).map_err(|_| PlaidError::Unreadable)?;
         let consent_expires_at = response
             .item
             .consent_expiration_time
@@ -135,6 +166,7 @@ impl PlaidClient {
             institution_id: named(response.item.institution_id),
             state,
             consent_expires_at,
+            provider_reached_at: reached_at(&body),
         })
     }
 
