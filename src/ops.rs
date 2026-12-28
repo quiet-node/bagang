@@ -26,9 +26,10 @@ pub(crate) use accounts::{
 };
 pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use bank::{
-    AnswerSignInRequest, ConnectBankRequest, OpenSignIn, RemoveConnectionRequest,
-    RepairConnectionRequest, Settled, SignInAnswer, SignInRequest, answer_sign_in, cancel_sign_in,
-    connect_bank, remove_connection, repair_connection, settle, sign_in,
+    AnswerSignInRequest, BankAccountsRequest, ConnectBankRequest, CorrectAccountRequest,
+    OpenSignIn, RemoveConnectionRequest, RepairConnectionRequest, Settled, SignInAnswer,
+    SignInRequest, answer_sign_in, bank_accounts, cancel_sign_in, connect_bank, correct_account,
+    remove_connection, repair_connection, settle, sign_in,
 };
 pub(crate) use categories::{Change, EditCategoriesRequest, HeldRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
@@ -235,6 +236,14 @@ async fn backup_state(database: &Database) -> Result<BackupState, OpError> {
     )
 }
 
+/// What the owner reads once the connections of the Plaid Trial plan are used, at a refused start and at the end of a refused sign-in.
+pub(crate) const TRIAL_LIMIT_REACHED: &str =
+    "the connection limit of Plaid's Trial plan is reached, so no bank can be added";
+
+/// Why trying again or removing a bank does not help, and what does.
+pub(crate) const TRIAL_LIMIT_WAY_ON: &str =
+    "a removed bank gives no connection back, and Plaid asks for a paid plan to add more banks";
+
 /// An operation's error. Its code is returned in the response envelope, and a released code is never renamed (ADR-0025 decision 8).
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OpError {
@@ -410,6 +419,9 @@ pub(crate) enum OpError {
     /// Plaid could not be reached, or sent an answer the engine could not read.
     #[error("Plaid could not be reached; nothing was changed")]
     PlaidUnreachable,
+    /// The connections of the Plaid Trial plan are used, so Plaid adds no bank.
+    #[error("{}; nothing was changed", TRIAL_LIMIT_REACHED)]
+    PlaidTrialConnectionLimit,
     /// The keys belong to another Plaid environment than the bank connections this data folder holds, or than a bank sign-in that may still make one (ADR-0013 decision 12).
     #[error(
         "this data folder holds bank connections, or a bank sign-in that may still make one, of Plaid's {} environment, and one data folder holds one environment",
@@ -444,6 +456,19 @@ pub(crate) enum OpError {
     /// The bank connection was removed, or Plaid no longer knows it, so it cannot be repaired (ADR-0013 decision 13).
     #[error("the bank connection was removed")]
     ConnectionRemoved,
+    /// The account chosen for a bank's account is of another bank, or Plaid has not named the bank of one of them (issue #329).
+    #[error(
+        "the chosen account is of another bank, or the bank of one of the two is not known, so nothing was corrected"
+    )]
+    AccountOfAnotherBank,
+    /// The account chosen for a bank's account is one that another account at a bank belongs to (issue #329).
+    #[error(
+        "another account at the bank belongs to the chosen account already, and one account cannot stand for two, so nothing was corrected"
+    )]
+    AccountReportedAlready,
+    /// The bank's account does not belong to the account the owner's list showed (issue #329).
+    #[error("the bank's account changed since it was listed, so nothing was corrected")]
+    BankAccountChanged,
     /// No batch has this identifier.
     #[error("no batch has the identifier {}", batch.0)]
     BatchNotFound { batch: BatchId },
@@ -623,6 +648,7 @@ impl OpError {
             Self::MerchantCategoryConflict { .. } => "merchant_category_conflict",
             Self::PlaidKeysRefused { .. } => "plaid_keys_refused",
             Self::PlaidUnreachable => "plaid_unreachable",
+            Self::PlaidTrialConnectionLimit => "plaid_trial_connection_limit",
             Self::PlaidEnvironmentMismatch { .. } => "plaid_environment_mismatch",
             Self::PlaidKeysMissing => "plaid_keys_missing",
             Self::SignInWaiting { .. } => "sign_in_waiting",
@@ -632,6 +658,9 @@ impl OpError {
             Self::BankAlreadyConnected { .. } => "bank_already_connected",
             Self::ConnectionNotFound => "connection_not_found",
             Self::ConnectionRemoved => "connection_removed",
+            Self::AccountOfAnotherBank => "account_of_another_bank",
+            Self::AccountReportedAlready => "account_reported_already",
+            Self::BankAccountChanged => "bank_account_changed",
             Self::BatchNotFound { .. } => "batch_not_found",
             Self::BatchNotUndoable { .. } => "batch_not_undoable",
             Self::AlreadyUndone { .. } => "already_undone",
@@ -771,6 +800,7 @@ impl OpError {
             Self::PlaidUnreachable => {
                 "check the network connection and try again; Plaid's status page shows an outage"
             }
+            Self::PlaidTrialConnectionLimit => TRIAL_LIMIT_WAY_ON,
             Self::PlaidEnvironmentMismatch { .. } => {
                 "enter keys of that environment, or keep the other environment's data in a data folder of its own, named by BAGANG_DATA_DIR"
             }
@@ -850,6 +880,15 @@ impl OpError {
             }
             Self::ConnectionRemoved => {
                 "a removed connection is not repaired, and its posted purchases stay counted; in this version totals can be wrong after the same bank is connected again"
+            }
+            Self::AccountOfAnotherBank => {
+                "run bagang bank accounts <connection> and choose one of the accounts it offers, or a new account"
+            }
+            Self::AccountReportedAlready => {
+                "run bagang bank accounts <connection> and choose one of the accounts it offers, or a new account; to swap two accounts, answer new for the first, then give the second its place, then give the first the place the second left"
+            }
+            Self::BankAccountChanged => {
+                "run bagang bank accounts <connection> again to see which account it belongs to now"
             }
             Self::BatchNotFound { .. } => "read the history to find the batch's identifier",
             Self::BatchNotUndoable { .. } => {
@@ -998,6 +1037,9 @@ impl From<StorageError> for OpError {
             StorageError::SignInAnswersInvalid => Self::SignInAnswersInvalid,
             StorageError::ConnectionNotFound => Self::ConnectionNotFound,
             StorageError::ConnectionRemoved => Self::ConnectionRemoved,
+            StorageError::AccountOfAnotherBank => Self::AccountOfAnotherBank,
+            StorageError::AccountReportedAlready => Self::AccountReportedAlready,
+            StorageError::BankAccountChanged => Self::BankAccountChanged,
             StorageError::BankAlreadyConnected(connection) => {
                 Self::BankAlreadyConnected { connection }
             }

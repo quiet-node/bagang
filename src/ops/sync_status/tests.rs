@@ -5,9 +5,7 @@ use crate::ops::{
     Agent, BackupFailure, BackupRequest, Caller, CloseAccountRequest, CreateAccountRequest,
     OpError, PAGE, backup, close_account, create_account,
 };
-use crate::plaid::{
-    Changes, History, List, PlaidError, Refusal, Refused, Removed, Skipped, Transaction,
-};
+use crate::plaid::{Changes, History, PlaidError, Refusal, Refused, Removed, Skipped, Transaction};
 use crate::secret::Secret;
 use crate::storage::testing::{CONNECTED_AT, add_account, add_connection, connection};
 use crate::storage::{
@@ -176,8 +174,6 @@ fn refusal(id: &str, reason: Refused) -> Refusal {
         amount_text: Some("12.345".to_owned()),
         date: Some(jiff::civil::date(2026, 12, 1)),
         reason,
-        list: List::Added,
-        place: 0,
     }
 }
 
@@ -383,8 +379,6 @@ async fn status_counts_the_open_refused_transactions_with_a_warning() {
         amount_text: Some("12.345".to_owned()),
         date: Some(jiff::civil::date(2026, 12, 1)),
         reason,
-        list: List::Added,
-        place: 0,
     };
     let from = connection(&s.path, link).cursor;
     let changes = Changes {
