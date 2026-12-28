@@ -394,7 +394,8 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::PlaidKeysMissing
         | OpError::SignInWaiting { .. }
         | OpError::SignInNotWaiting { .. }
-        | OpError::BankAlreadyConnected { .. } => StatusCode::CONFLICT,
+        | OpError::BankAlreadyConnected { .. }
+        | OpError::PlaidTrialConnectionLimit => StatusCode::CONFLICT,
         OpError::SignInNotFound
         | OpError::ConnectionNotFound
         | OpError::CategoryRequestNotFound { .. } => StatusCode::NOT_FOUND,
