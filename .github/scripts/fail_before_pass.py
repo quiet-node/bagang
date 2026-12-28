@@ -453,10 +453,10 @@ def copy_head_tests(repo, head, directory):
     for path in paths:
         # Rust refuses a module that has both x.rs and x/mod.rs, and the old side can still hold the head's other form.
         # Only that form goes: the old parent module can still declare a test file that the head removed.
-        file = Path(path)
-        twin = file.parent.with_suffix(".rs") if file.name == "mod.rs" else file.with_suffix("") / "mod.rs"
-        if path.startswith("src/") and twin.as_posix() not in paths:
-            checkout_path(directory, twin).unlink(missing_ok=True)
+        if path.endswith(".rs"):
+            twin = path[:-len("/mod.rs")] + ".rs" if path.endswith("/mod.rs") else path[:-len(".rs")] + "/mod.rs"
+            if "/" in twin and twin not in paths and (stale := checkout_path(directory, twin)).is_file():
+                stale.unlink()
         target = checkout_path(directory, path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(subprocess.run(["git", "show", f"{head}:{path}"], cwd=repo, capture_output=True, check=True).stdout)
@@ -466,7 +466,8 @@ def copy_head_tests(repo, head, directory):
 
 def first_commit_diff(commit, *options):
     """Return the command that prints the changes commit made to files other than test files."""
-    excluded = [f":(exclude,glob){pattern}" for pattern in TEST_FILES]
+    # `tests/**` does not match a link that has the folder's own name.
+    excluded = [":(exclude)tests", *(f":(exclude,glob){pattern}" for pattern in TEST_FILES)]
     return ["git", "diff", *(options or ["--binary"]), f"{commit}^", commit, "--", ".", *excluded]
 
 

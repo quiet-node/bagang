@@ -152,14 +152,18 @@ def stale_forms_of_a_moved_module():
     It also held a test file that the head removed: the old code can still declare its module, so it stays.
     """
     moved = {"src/a/tests/x/mod.rs": "src/a/tests/x.rs", "src/a/tests/y.rs": "src/a/tests/y/mod.rs",
-             "src/b/tests/mod.rs": "src/b/tests.rs", "src/c/tests.rs": "src/c/tests/mod.rs"}
+             "src/b/tests/mod.rs": "src/b/tests.rs", "src/c/tests.rs": "src/c/tests/mod.rs",
+             "tests/e/common.rs": "tests/e/common/mod.rs", "tests/f/common/mod.rs": "tests/f/common.rs"}
+    # What shares only a part of its name with a test module of the head, and a file that the head removed: all stay.
+    head = {"src/g/tests/v1.2/mod.rs", "src/h/tests/n.rs", "tests/mod.rs"}
+    kept = ["src/d/tests.rs", "src/g/tests/v1.rs", "src/h/tests/n", "tests.rs"]
     with tempfile.TemporaryDirectory() as folder:
         repo, old = Path(folder, "repo"), Path(folder, "old")
 
         def git(*args):
             subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo, capture_output=True, check=True)
 
-        for root, paths in ((repo, moved), (old, [*moved.values(), "src/d/tests.rs"])):
+        for root, paths in ((repo, [*moved, *head]), (old, [*moved.values(), *kept])):
             for path in paths:
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 (root / path).write_text("x\n")
@@ -167,7 +171,23 @@ def stale_forms_of_a_moved_module():
         git("add", "-A")
         git("commit", "-q", "-m", "change")
         fbp.copy_head_tests(repo, "HEAD", old)
-        return sorted(path for path in [*moved.values(), "src/d/tests.rs"] if (old / path).exists())
+        return sorted(path for path in [*moved.values(), *kept] if (old / path).exists()), kept
+
+
+def first_commit_names(paths):
+    """Return the paths that the first commit's diff keeps, of a commit that makes each path a link."""
+    with tempfile.TemporaryDirectory() as repo:
+        def git(*args):
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo, capture_output=True, check=True).stdout
+
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "base")
+        for path in paths:
+            (Path(repo) / path).parent.mkdir(parents=True, exist_ok=True)
+            (Path(repo) / path).symlink_to("elsewhere")
+        git("add", "-A")
+        git("commit", "-q", "-m", "change")
+        return git(*fbp.first_commit_diff("HEAD", "--name-only")[1:]).decode().split()
 
 
 PANIC = "thread 'a' (1) panicked at src/tests.rs:3:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n"
@@ -200,8 +220,10 @@ UNIT_CASES = [
      "not-a-commit" in error_of(fbp.git_fields, CHECK.parent, "ls-tree", "-z", "not-a-commit").partition("failed: ")[2], True),
     ("only tests.rs files, the Rust files under a tests folder of src and the tests folder are test files",
      test_files_of_a_repository(), (TEST_PATHS, OTHER_PATHS)),
-    ("a test module that moved under a tests folder between x.rs and x/mod.rs leaves no other form on the old side",
-     stale_forms_of_a_moved_module(), ["src/d/tests.rs"]),
+    ("a test module that moved between x.rs and x/mod.rs, under a tests folder of src or the root, leaves no other form",
+     *stale_forms_of_a_moved_module()),
+    ("the first commit's changes leave out a link that has the name of the tests folder",
+     first_commit_names(["src/a.rs", "tests"]), ["src/a.rs"]),
     ("the docstring names the Rust files under a tests folder as test files",
      "the Rust files under `src/**/tests/`" in " ".join(fbp.__doc__.split()), True),
     ("a ticket from Closes", fbp.ticket_numbers("Closes #12.\n"), [12]),
