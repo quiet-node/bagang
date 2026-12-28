@@ -46,6 +46,10 @@ pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
         .route("/owner/answer_sign_in", post(answer_sign_in))
         .route("/owner/cancel_sign_in", post(cancel_sign_in))
         .route("/owner/repair_connection", post(repair_connection))
+        .route(
+            "/owner/check_remove_connection",
+            post(check_remove_connection),
+        )
         .route("/owner/remove_connection", post(remove_connection))
         .route("/owner/bank_accounts", post(bank_accounts))
         .route("/owner/correct_account", post(correct_account))
@@ -412,6 +416,14 @@ async fn repair_connection(
                 .await
                 .unwrap_or_else(|error| Err(OpError::Internal(Box::new(error))))
         }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn check_remove_connection(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+    let result = match request(&body) {
+        Ok(request) => ops::check_remove_connection(&database, Caller::Owner, request).await,
         Err(error) => Err(error),
     };
     answer(result)

@@ -9,8 +9,8 @@ use crate::secret::Secret;
 use crate::sign_in::{SignIns, TRIAL_CONNECTION_LIMIT, refused_as};
 use crate::storage::{
     Account, AccountId, Actor, BankAccount, BatchId, Connected, ConnectionId, ConnectionToken,
-    Database, DroppedConnection, Ending, Mode, NewAccount, NewBatch, NewSignIn, Operation, SignIn,
-    SignInId, SignInKind, SignInState, StorageError,
+    Database, DroppedConnection, Ending, Mode, NewAccount, NewBatch, NewSignIn, Operation,
+    RemovableConnection, SignIn, SignInId, SignInKind, SignInState, StorageError,
 };
 use jiff::Timestamp;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,11 +33,19 @@ pub(crate) struct RepairConnectionRequest {
     pub(crate) connection: ConnectionId,
 }
 
-/// The request of `remove_connection`: the connection to remove, by its identifier.
+/// The request of `check_remove_connection`: the connection to remove, by its identifier.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CheckRemovalRequest {
+    pub(crate) connection: ConnectionId,
+}
+
+/// The request of `remove_connection`: the connection to remove, by its identifier, and what `check_remove_connection` answered for it. A restore can give the identifier to another connection, so the identifier alone does not say what the owner confirmed.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemoveConnectionRequest {
     pub(crate) connection: ConnectionId,
+    pub(crate) shown: RemovableConnection,
 }
 
 /// The answer of `remove_connection`: false when the connection was already removed, and nothing changed.
@@ -290,7 +298,21 @@ pub(crate) async fn repair_connection(
     Ok(stored.into())
 }
 
-/// Removes `request.connection`: Plaid's remove call first, then one owner batch that marks the connection removed at `now`, so polling it stops, ends its links to pending transactions, and closes its accounts, whose links to posted transactions stay live (ADR-0013 decision 13). A connection Plaid no longer knows is still marked removed; any other failure at Plaid changes nothing. Removing a removed connection calls nothing and changes nothing. An owner command; it cannot be undone.
+/// Reads what removing `request.connection` would end, which the removal command shows before it asks. It calls nothing at Plaid and changes nothing. An owner command.
+pub(crate) async fn check_remove_connection(
+    database: &Database,
+    caller: Caller,
+    request: CheckRemovalRequest,
+) -> Result<RemovableConnection, OpError> {
+    owner_only(&caller)?;
+    database
+        .read(move |reader| reader.removable_connection(request.connection))
+        .await
+        .map_err(gone)??
+        .ok_or(OpError::ConnectionNotFound)
+}
+
+/// Removes `request.connection`: Plaid's remove call first, then one owner batch that marks the connection removed at `now`, so polling it stops, ends its links to pending transactions, and closes its accounts, whose links to posted transactions stay live (ADR-0013 decision 13). A connection Plaid no longer knows is still marked removed; any other failure at Plaid changes nothing. Removing a removed connection calls nothing and changes nothing. An owner command; it cannot be undone. It refuses a connection that is no longer what `request.shown` says, before it calls Plaid, and marks nothing when a restore put another connection in its place during that call.
 pub(crate) async fn remove_connection(
     database: &Database,
     caller: Caller,
@@ -300,9 +322,24 @@ pub(crate) async fn remove_connection(
 ) -> Result<RemovedConnection, OpError> {
     owner_only(&caller)?;
     let connection = request.connection;
-    let held = token(database, connection).await?;
+    // Both are read in one job, which a restore waits for, so the token is that of the connection compared.
+    let (stored, held) = database
+        .read(move |reader| {
+            Ok::<_, StorageError>((
+                reader.removable_connection(connection)?,
+                reader.connection_token(connection)?,
+            ))
+        })
+        .await
+        .map_err(gone)??;
+    let (Some(stored), Some(held)) = (stored, held) else {
+        return Err(OpError::ConnectionNotFound);
+    };
     if held.removed {
         return Ok(RemovedConnection { removed: false });
+    }
+    if stored != request.shown {
+        return Err(OpError::RemovalNotConfirmed { connection });
     }
     let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
     match client.remove(&held.access_token).await {
@@ -310,7 +347,7 @@ pub(crate) async fn remove_connection(
         Err(error) => return Err(plaid_failure(error, "remove_connection")),
     }
     let removed = database
-        .remove_connection(connection, now)
+        .remove_item(connection, held.provider_item, now)
         .await
         .map_err(gone)??;
     Ok(RemovedConnection { removed })

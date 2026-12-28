@@ -69,6 +69,9 @@ fn every_error() -> Vec<OpError> {
         OpError::RestoreLosesConnections {
             connections: vec![ConnectionId(4), ConnectionId(7)],
         },
+        OpError::RemovalNotConfirmed {
+            connection: ConnectionId(4),
+        },
         OpError::CategoryNameInvalid,
         OpError::CategoryNameTaken,
         OpError::CategoryRequestWaiting {
@@ -153,6 +156,7 @@ fn every_error() -> Vec<OpError> {
             connection: ConnectionId(3),
         },
         OpError::ConnectionNotFound,
+        OpError::ConnectionReplaced,
         OpError::ConnectionRemoved,
         OpError::AccountOfAnotherBank,
         OpError::AccountReportedAlready,
@@ -279,7 +283,8 @@ fn every_error() -> Vec<OpError> {
             | OpError::BackupNewer { .. }
             | OpError::BackupEnvironmentMismatch { .. }
             | OpError::DatabaseNewer { .. }
-            | OpError::RestoreLosesConnections { .. } => {}
+            | OpError::RestoreLosesConnections { .. }
+            | OpError::RemovalNotConfirmed { .. } => {}
             OpError::CategoryNameInvalid
             | OpError::CategoryNameTaken
             | OpError::CategoryRequestWaiting { .. }
@@ -319,6 +324,7 @@ fn every_error() -> Vec<OpError> {
             | OpError::SignInAnswersInvalid => {}
             OpError::BankAlreadyConnected { .. }
             | OpError::ConnectionNotFound
+            | OpError::ConnectionReplaced
             | OpError::ConnectionRemoved
             | OpError::AccountOfAnotherBank
             | OpError::AccountReportedAlready
@@ -403,6 +409,7 @@ fn codes_are_stable() {
             "category_request_waiting",
             "connection_not_found",
             "connection_removed",
+            "connection_replaced",
             "currency_not_usd",
             "database_newer",
             "disk_full",
@@ -434,6 +441,7 @@ fn codes_are_stable() {
             "plaid_only",
             "plaid_trial_connection_limit",
             "plaid_unreachable",
+            "removal_not_confirmed",
             "request_too_large",
             "restore_loses_connections",
             "rule_exists",
@@ -1115,6 +1123,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("import_csv", [false, false, false, true]),
     ("exclude_import", [false, false, false, true]),
     ("repair_connection", [false, false, false, true]),
+    ("check_remove_connection", [false, false, false, true]),
     ("remove_connection", [false, false, false, true]),
     ("bank_accounts", [false, false, false, true]),
     ("correct_account", [false, false, false, true]),
@@ -1546,6 +1555,20 @@ async fn run(
             end_open_sign_in(database).await;
             result
         }
+        "check_remove_connection" => {
+            let connection = storage::testing::add_connection(
+                database.path(),
+                &format!("item-check-{}", caller_name(&caller)),
+                "token",
+            );
+            super::check_remove_connection(
+                database,
+                caller,
+                super::CheckRemovalRequest { connection },
+            )
+            .await
+            .map(drop)
+        }
         "remove_connection" => {
             let path = database.path().to_path_buf();
             let connection = storage::testing::add_connection(
@@ -1558,10 +1581,14 @@ async fn run(
             )])
             .await;
             let bank = crate::plaid::Bank::new(Some(fake.client()));
+            let check = super::CheckRemovalRequest { connection };
+            let shown = super::check_remove_connection(database, Caller::Owner, check)
+                .await
+                .unwrap();
             super::remove_connection(
                 database,
                 caller,
-                super::RemoveConnectionRequest { connection },
+                super::RemoveConnectionRequest { connection, shown },
                 &bank,
                 now,
             )
