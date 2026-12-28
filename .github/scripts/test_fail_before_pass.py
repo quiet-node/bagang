@@ -146,6 +146,30 @@ def test_files_of_a_repository():
     return copied, sorted(kept)
 
 
+def stale_forms_of_a_moved_module():
+    """Return the files left in an old checkout that held, for each test module the head has, its other form.
+
+    It also held a test file that the head removed: the old code can still declare its module, so it stays.
+    """
+    moved = {"src/a/tests/x/mod.rs": "src/a/tests/x.rs", "src/a/tests/y.rs": "src/a/tests/y/mod.rs",
+             "src/b/tests/mod.rs": "src/b/tests.rs", "src/c/tests.rs": "src/c/tests/mod.rs"}
+    with tempfile.TemporaryDirectory() as folder:
+        repo, old = Path(folder, "repo"), Path(folder, "old")
+
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo, capture_output=True, check=True)
+
+        for root, paths in ((repo, moved), (old, [*moved.values(), "src/d/tests.rs"])):
+            for path in paths:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text("x\n")
+        git("init", "-q")
+        git("add", "-A")
+        git("commit", "-q", "-m", "change")
+        fbp.copy_head_tests(repo, "HEAD", old)
+        return sorted(path for path in [*moved.values(), "src/d/tests.rs"] if (old / path).exists())
+
+
 PANIC = "thread 'a' (1) panicked at src/tests.rs:3:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n"
 
 # Each case: name, actual, expected.
@@ -176,6 +200,8 @@ UNIT_CASES = [
      "not-a-commit" in error_of(fbp.git_fields, CHECK.parent, "ls-tree", "-z", "not-a-commit").partition("failed: ")[2], True),
     ("only tests.rs files, the Rust files under a tests folder of src and the tests folder are test files",
      test_files_of_a_repository(), (TEST_PATHS, OTHER_PATHS)),
+    ("a test module that moved under a tests folder between x.rs and x/mod.rs leaves no other form on the old side",
+     stale_forms_of_a_moved_module(), ["src/d/tests.rs"]),
     ("the docstring names the Rust files under a tests folder as test files",
      "the Rust files under `src/**/tests/`" in " ".join(fbp.__doc__.split()), True),
     ("a ticket from Closes", fbp.ticket_numbers("Closes #12.\n"), [12]),
@@ -720,7 +746,6 @@ MERGE_CASES = [
      {"PR_BRANCH": "fix/1-sub"}, 1, NOT_BUILT),
 ]
 
-# Each case: name, base files, commits on the branch, environment, expected exit code, pattern the output must match.
 # A module whose tests are a tests.rs with a helper and a file under its tests folder that calls it.
 ADDS = "\n#[test]\nfn adds_two_numbers() {\n    assert_eq!(add(2, 3), 5);\n}\n"
 HELPED_TESTS = "use super::*;\n\nmod correct;\n\npub fn two() -> i32 {\n    2\n}\n"
@@ -730,7 +755,12 @@ NEW_HELPER = HELPED_TESTS.replace("two() -> i32 {\n    2", "two(one: i32) -> i32
 DEEP_BASE = {**CALC_BASE, "src/calc.rs": CALC_DECLARED, "src/calc/tests.rs": "mod correct;\n",
              "src/calc/tests/correct.rs": "mod deep;\n", "src/calc/tests/correct/deep.rs": ""}
 
+# Each case: name, base files, commits on the branch, environment, expected exit code, pattern the output must match.
 BASE_CASES = [
+    ("a test file under tests/ that moved to mod.rs after the first commit builds on the old side", HELPED_BASE,
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": HELPED_TESTS + ADDS},
+      {"src/tests/correct.rs": None, "src/tests/correct/mod.rs": CALLER}],
+     {"PR_BRANCH": "fix/1-add"}, 0, "| lib:demo tests::adds_two_numbers | fail/fail | pass/pass |"),
     ("a changed helper in tests.rs and its caller under tests/, after the first commit", HELPED_BASE,
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": HELPED_TESTS + ADDS},
       {"src/tests.rs": NEW_HELPER + ADDS, "src/tests/correct.rs": CALLER.replace("two(), 2", "two(1), 2")}],

@@ -449,7 +449,14 @@ def copy_head_tests(repo, head, directory):
     """Copy the head's test files onto the worktree at directory."""
     empty = git(repo, "hash-object", "-t", "tree", os.devnull).strip()
     patterns = [f":(glob){pattern}" for pattern in TEST_FILES]
-    for path in git_fields(repo, "diff", "-z", "--name-only", "--no-renames", empty, head, "--", *patterns):
+    paths = git_fields(repo, "diff", "-z", "--name-only", "--no-renames", empty, head, "--", *patterns)
+    for path in paths:
+        # Rust refuses a module that has both x.rs and x/mod.rs, and the old side can still hold the head's other form.
+        # Only that form goes: the old parent module can still declare a test file that the head removed.
+        file = Path(path)
+        twin = file.parent.with_suffix(".rs") if file.name == "mod.rs" else file.with_suffix("") / "mod.rs"
+        if path.startswith("src/") and twin.as_posix() not in paths:
+            checkout_path(directory, twin).unlink(missing_ok=True)
         target = checkout_path(directory, path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(subprocess.run(["git", "show", f"{head}:{path}"], cwd=repo, capture_output=True, check=True).stdout)
