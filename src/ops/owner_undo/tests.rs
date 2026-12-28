@@ -7,7 +7,7 @@ use crate::ops::{
 };
 use crate::storage::testing::{account_closed, batch_ids, transactions};
 use crate::storage::{
-    self, AccountId, BatchId, DATABASE_FILE, Database, ImportId, KeyKind, Opened, Record,
+    self, AccountId, BatchId, DATABASE_FILE, Database, ImportId, KeyKind, Opened, Record, testing,
 };
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -172,6 +172,34 @@ async fn the_owner_undo_refuses_an_import_and_an_unknown_batch() {
     assert_eq!(error.code(), "batch_not_undoable");
     let error = fixture.undo(Caller::Owner, BatchId(99)).await.unwrap_err();
     assert_eq!(error.code(), "batch_not_found");
+}
+
+#[tokio::test]
+async fn an_owner_undo_of_a_batch_that_does_not_exist_is_not_found_and_changes_nothing() {
+    let fixture = fixture().await;
+    let import = fixture.import().await.unwrap();
+    fixture.exclude(import).await;
+    let last = fixture.last_batch();
+    let entries = testing::entries(&fixture.path).len();
+    let batches = batch_ids(&fixture.path);
+
+    // The next number is the one the undo's own batch takes.
+    for unknown in [last.0 + 1, last.0 + 2, 0, -1, i64::MAX] {
+        let error = fixture
+            .undo(Caller::Owner, BatchId(unknown))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, OpError::BatchNotFound { batch } if batch.0 == unknown),
+            "{unknown}: {error:?}"
+        );
+        assert!(!fixture.counted());
+        assert_eq!(testing::entries(&fixture.path).len(), entries);
+        assert_eq!(batch_ids(&fixture.path), batches);
+    }
+    // The refusals used no number, and the newest batch can still be undone.
+    let undone = fixture.undo(Caller::Owner, last).await.unwrap();
+    assert_eq!(undone.batch, Some(BatchId(last.0 + 1)));
 }
 
 #[tokio::test]
