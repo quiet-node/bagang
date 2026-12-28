@@ -194,3 +194,26 @@ fn the_skill_tells_the_agent_to_pass_on_what_can_make_the_totals_too_low() {
         assert!(SKILL.contains(said), "the Skill does not say: {said}");
     }
 }
+
+/// The setup rule that keeps bank text away from an agent with the owner's power.
+const TERMINAL_RULE: &str = "An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal and no file tools under the owner's account.";
+
+fn states_the_terminal_rule(skill: &str) -> bool {
+    skill.contains(TERMINAL_RULE)
+}
+
+#[test]
+fn the_skill_gives_an_unattended_or_bank_text_agent_no_terminal_and_no_file_tools() {
+    assert!(
+        states_the_terminal_rule(SKILL),
+        "the Skill does not say: {TERMINAL_RULE}"
+    );
+    for removed in [TERMINAL_RULE, "no terminal", "no file tools"] {
+        let weakened = SKILL.replace(TERMINAL_RULE, &TERMINAL_RULE.replace(removed, ""));
+        assert_ne!(weakened, SKILL, "nothing removed: {removed}");
+        assert!(
+            !states_the_terminal_rule(&weakened),
+            "the check passes without: {removed}"
+        );
+    }
+}
