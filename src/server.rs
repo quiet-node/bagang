@@ -376,6 +376,7 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::BackupNewer { .. }
         | OpError::BackupEnvironmentMismatch { .. }
         | OpError::RestoreLosesConnections { .. }
+        | OpError::RemovalNotConfirmed { .. }
         | OpError::AccountConnected => StatusCode::CONFLICT,
         OpError::CategoryNameInvalid
         | OpError::BackupInvalid { .. }

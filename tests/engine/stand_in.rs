@@ -110,6 +110,7 @@ fn plaid(path: &str) -> (String, String) {
         "/item/get" => fixture("item_get_healthy.json"),
         "/accounts/get" => fixture("accounts_get.json"),
         "/transactions/sync" => fixture("transactions_sync_empty.json"),
+        "/item/remove" => fixture("item_remove.json"),
         _ => return ("404 Not Found".to_owned(), "{}".to_owned()),
     };
     ("200 OK".to_owned(), body)
@@ -274,6 +275,47 @@ fn a_bank_connects_through_the_stand_in_alone_and_its_accounts_are_listed() {
         stdout(&again),
         stderr(&again),
         logs(&folders),
+    ]);
+}
+
+#[test]
+fn a_connected_bank_is_removed_at_plaid_only_with_the_yes_flag_when_there_is_no_terminal() {
+    let folders = Folders::new();
+    let stand_in = Listener::start(plaid);
+    name_stand_in(&folders, &stand_in.address);
+    let _server = Server::start(&folders);
+    let keys = store_keys(&folders);
+    assert!(keys.status.success(), "{keys:?}");
+    let connected = folders.run(&["bank", "connect"]);
+    assert!(connected.status.success(), "{connected:?}");
+    let removals = || {
+        let received = stand_in.received();
+        received
+            .iter()
+            .filter(|request| request.path == "/item/remove")
+            .count()
+    };
+    let refused = folders.run(&["bank", "remove", "1"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        stdout(&refused).contains("removal_not_confirmed"),
+        "{refused:?}"
+    );
+    assert_eq!(removals(), 0);
+    let removed = folders.run(&["bank", "remove", "1", "--yes"]);
+    assert!(removed.status.success(), "{removed:?}");
+    let answer: Value = serde_json::from_str(&stdout(&removed)).unwrap();
+    assert_eq!(answer["data"]["removed"], true, "{answer}");
+    assert!(
+        stderr(&removed).starts_with("This ends connection 1: "),
+        "{removed:?}"
+    );
+    assert_eq!(removals(), 1);
+    assert_no_secret(&[
+        stdout(&refused),
+        stderr(&refused),
+        stdout(&removed),
+        stderr(&removed),
     ]);
 }
 

@@ -241,7 +241,7 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Request {
 
 impl Fake {
     /// The stand-in's address, as the settings hold it.
-    fn stand_in(&self) -> StandIn {
+    pub(crate) fn stand_in(&self) -> StandIn {
         StandIn::parse(self.base.strip_prefix("http://").unwrap()).unwrap()
     }
 

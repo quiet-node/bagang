@@ -66,7 +66,9 @@ pub(crate) use sync::{
     Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, RefusalId, SyncFailure,
     TransactionId,
 };
-pub(crate) use sync_status::{AccountStatus, LoadingConnection, Notices, StoppedConnection};
+pub(crate) use sync_status::{
+    AccountStatus, LoadingConnection, Notices, RemovableConnection, StoppedConnection,
+};
 #[cfg(test)]
 pub(crate) use undo::RULE_CHANGED;
 pub(crate) use upgrade::SCHEMA_VERSION;

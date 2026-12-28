@@ -69,6 +69,9 @@ fn every_error() -> Vec<OpError> {
         OpError::RestoreLosesConnections {
             connections: vec![ConnectionId(4), ConnectionId(7)],
         },
+        OpError::RemovalNotConfirmed {
+            connection: ConnectionId(4),
+        },
         OpError::CategoryNameInvalid,
         OpError::CategoryNameTaken,
         OpError::CategoryRequestWaiting {
@@ -269,7 +272,8 @@ fn every_error() -> Vec<OpError> {
             | OpError::BackupNewer { .. }
             | OpError::BackupEnvironmentMismatch { .. }
             | OpError::DatabaseNewer { .. }
-            | OpError::RestoreLosesConnections { .. } => {}
+            | OpError::RestoreLosesConnections { .. }
+            | OpError::RemovalNotConfirmed { .. } => {}
             OpError::CategoryNameInvalid
             | OpError::CategoryNameTaken
             | OpError::CategoryRequestWaiting { .. }
@@ -412,6 +416,7 @@ fn codes_are_stable() {
             "plaid_keys_refused",
             "plaid_only",
             "plaid_unreachable",
+            "removal_not_confirmed",
             "request_too_large",
             "restore_loses_connections",
             "rule_exists",
@@ -1081,6 +1086,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("import_csv", [false, false, false, true]),
     ("exclude_import", [false, false, false, true]),
     ("repair_connection", [false, false, false, true]),
+    ("check_remove_connection", [false, false, false, true]),
     ("remove_connection", [false, false, false, true]),
     ("undo", [false, false, true, false]),
     ("list_category_requests", [false, false, false, true]),
@@ -1509,6 +1515,20 @@ async fn run(
             watcher.stop().await;
             end_open_sign_in(database).await;
             result
+        }
+        "check_remove_connection" => {
+            let connection = storage::testing::add_connection(
+                database.path(),
+                &format!("item-check-{}", caller_name(&caller)),
+                "token",
+            );
+            super::check_remove_connection(
+                database,
+                caller,
+                super::RemoveConnectionRequest { connection },
+            )
+            .await
+            .map(drop)
         }
         "remove_connection" => {
             let path = database.path().to_path_buf();

@@ -265,13 +265,15 @@ bagang bank repair 1
 
 You see an address, as in step 4. Open it and sign in. When it worked, you see `"state":"finished"`. The connection is kept, so no new one is used. If it did not finish, see [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish).
 
-**To stop reading a bank for good.** This acts at once, asks nothing, and cannot be undone. Do not use it to connect a real bank again: see [Status](#status). Check first that `echo "$BAGANG_DATA_DIR"` still shows the practice folder: in any other window, this removes your real bank. Skip it if you only try the steps:
+**To stop reading a bank for good.** This cannot be undone. Do not use it to connect a real bank again: see [Status](#status). Check first that `echo "$BAGANG_DATA_DIR"` still shows the practice folder: in any other window, this names your real bank. Skip it if you only try the steps:
 
 ```bash
 bagang bank remove 1
 ```
 
-You see `"removed":true`. Its accounts close. Posted purchases and their categories stay counted, and pending ones no longer count. On the Trial plan, the connection is not given back.
+It shows the bank that ends and how many of its accounts close, then asks. Read the name of the bank first. Only `yes` removes it: any other answer, or Enter alone, removes nothing. In a script, where nobody can answer, add `--yes`.
+
+After a `yes` you see `"removed":true`. Its accounts close. Posted purchases and their categories stay counted, and pending ones no longer count. On the Trial plan, the connection is not given back.
 
 ### Sleep, restart and logs
 

@@ -292,8 +292,15 @@ const NOT_TERMINALS: [super::Terminals; 3] = [
 /// Asks at a terminal, reading `answer`, and returns whether the restore runs and everything written.
 fn confirmed_on(answer: &str) -> (bool, String) {
     let mut prompts = Vec::new();
-    let confirmed =
-        super::confirmed(LOST, false, TERMINALS, &mut answer.as_bytes(), &mut prompts).unwrap();
+    let confirmed = super::confirmed(
+        &super::RESTORE,
+        LOST,
+        false,
+        TERMINALS,
+        &mut answer.as_bytes(),
+        &mut prompts,
+    )
+    .unwrap();
     (confirmed, String::from_utf8(prompts).unwrap())
 }
 
@@ -339,8 +346,15 @@ fn anything_but_yes_at_the_terminal_and_the_end_of_input_restore_nothing() {
 fn with_no_terminal_nothing_is_asked_or_read_and_the_refusal_names_the_flag() {
     for terminals in NOT_TERMINALS {
         let mut prompts = Vec::new();
-        let confirmed =
-            super::confirmed(LOST, false, terminals, &mut Unread, &mut prompts).unwrap();
+        let confirmed = super::confirmed(
+            &super::RESTORE,
+            LOST,
+            false,
+            terminals,
+            &mut Unread,
+            &mut prompts,
+        )
+        .unwrap();
         assert!(!confirmed, "{terminals:?}");
         let prompts = String::from_utf8(prompts).unwrap();
         assert!(prompts.starts_with(LOST), "{prompts}");
@@ -358,7 +372,15 @@ fn with_no_terminal_nothing_is_asked_or_read_and_the_refusal_names_the_flag() {
 fn the_yes_flag_answers_in_advance_and_reads_nothing() {
     for terminals in NOT_TERMINALS.into_iter().chain([TERMINALS]) {
         let mut prompts = Vec::new();
-        let confirmed = super::confirmed(LOST, true, terminals, &mut Unread, &mut prompts).unwrap();
+        let confirmed = super::confirmed(
+            &super::RESTORE,
+            LOST,
+            true,
+            terminals,
+            &mut Unread,
+            &mut prompts,
+        )
+        .unwrap();
         assert!(confirmed);
         let prompts = String::from_utf8(prompts).unwrap();
         assert_eq!(prompts, format!("{LOST}\n"));
@@ -392,12 +414,17 @@ struct Served {
 impl Served {
     /// Starts the server and backs the database up.
     async fn start() -> Self {
+        Self::start_at(None).await
+    }
+
+    /// [`Served::start`] with `plaid_stand_in` in the place of Plaid.
+    async fn start_at(plaid_stand_in: Option<crate::plaid::StandIn>) -> Self {
         let data = tempfile::tempdir().unwrap();
         let settings = crate::settings::Settings {
             data_dir: data.path().to_path_buf(),
             port: 0,
             backups_dir: data.path().join("backups"),
-            plaid_stand_in: None,
+            plaid_stand_in,
         };
         let server = crate::server::Server::bind(&settings).await.unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -629,6 +656,377 @@ async fn a_restore_whose_only_lost_connection_was_already_removed_asks_nothing_w
         assert_eq!(prompts, "", "{yes}");
         served.stop().await;
     }
+}
+
+/// The bank the removals below end.
+const BANK: &str = "First Platypus Bank";
+
+/// The answers of a Plaid stand-in that takes the keys, reads a bank with no transactions, and removes a connection.
+async fn plaid() -> crate::plaid::tests::Fake {
+    let ok = |name| crate::plaid::tests::Reply::ok(crate::plaid::tests::fixture(name));
+    crate::plaid::tests::serve_by_path(vec![
+        ("/link/token/create", ok("link_token_create.json")),
+        ("/item/get", ok("item_get_healthy.json")),
+        ("/accounts/get", ok("accounts_get.json")),
+        ("/transactions/sync", ok("transactions_sync_empty.json")),
+        ("/item/remove", ok("item_remove.json")),
+    ])
+    .await
+}
+
+/// How many removals `fake` was asked for.
+fn removals(fake: crate::plaid::tests::Fake) -> usize {
+    fake.requests()
+        .iter()
+        .filter(|request| request.path == "/item/remove")
+        .count()
+}
+
+impl Served {
+    /// Adds a live connection of `institution` with two open accounts, made at `connected_at`.
+    fn connect_bank(&self, institution: &str, connected_at: i64) -> crate::storage::ConnectionId {
+        crate::storage::testing::add_bank(
+            &self.database(),
+            "item-bank",
+            Some(institution),
+            2,
+            connected_at,
+        )
+    }
+
+    /// Stores made-up Plaid keys, which the stand-in takes.
+    async fn store_keys(&self) {
+        let request = crate::ops::SetPlaidKeysRequest {
+            environment: Environment::Sandbox,
+            client_id: crate::secret::Secret::new("sentinel-client-id".to_owned()),
+            secret: crate::secret::Secret::new("sentinel-plaid-secret".to_owned()),
+        };
+        let stored = super::ask_owner(&self.settings, "set_plaid_keys", &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.ok, "{}", stored.body);
+    }
+
+    /// Runs the removal of `connection`, with `yes`, with standard input and standard error terminals as `terminals` says, reading `input`; returns its exit code, what it wrote on standard error, and the code of the refusal it wrote on standard output, if any.
+    async fn remove(
+        &self,
+        connection: crate::storage::ConnectionId,
+        yes: bool,
+        terminals: super::Terminals,
+        input: &mut impl std::io::BufRead,
+    ) -> (std::process::ExitCode, String, Option<String>) {
+        let mut prompts = Vec::new();
+        let mut answers = Vec::new();
+        let code = super::removal::remove_asking(
+            &self.settings,
+            connection,
+            yes,
+            terminals,
+            input,
+            &mut prompts,
+            &mut answers,
+        )
+        .await
+        .unwrap();
+        let prompts = String::from_utf8(prompts).unwrap();
+        let answers = String::from_utf8(answers).unwrap();
+        for text in [&prompts, &answers] {
+            assert!(!text.contains("sentinel"), "{text}");
+            assert!(!text.contains("item-"), "{text}");
+        }
+        let refusal = (!answers.is_empty()).then(|| {
+            assert_eq!(answers.lines().count(), 1, "{answers}");
+            let refusal: serde_json::Value = serde_json::from_str(&answers).unwrap();
+            assert_eq!(refusal["ok"], false, "{answers}");
+            assert!(
+                refusal["error"]["hint"].as_str().unwrap().contains("--yes"),
+                "{answers}"
+            );
+            refusal["error"]["code"].as_str().unwrap().to_owned()
+        });
+        (code, prompts, refusal)
+    }
+
+    /// Whether the engine still holds `connection` live.
+    async fn is_live(&self, connection: crate::storage::ConnectionId) -> bool {
+        let request = crate::ops::RemoveConnectionRequest { connection };
+        let checked = super::ask_owner(&self.settings, "check_remove_connection", &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(checked.ok, "{}", checked.body);
+        !checked.body["data"]["removed"].as_bool().unwrap()
+    }
+}
+
+/// An answer at the terminal that comes after `meanwhile` happened: what changes while the question waits.
+struct After<F: FnOnce()> {
+    meanwhile: Option<F>,
+    answer: &'static [u8],
+}
+
+impl<F: FnOnce()> std::io::Read for After<F> {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        panic!("the answer is read as a line")
+    }
+}
+
+impl<F: FnOnce()> std::io::BufRead for After<F> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if let Some(meanwhile) = self.meanwhile.take() {
+            meanwhile();
+        }
+        Ok(self.answer)
+    }
+
+    fn consume(&mut self, read: usize) {
+        self.answer = &self.answer[read..];
+    }
+}
+
+/// The answer yes, after `meanwhile` happened.
+fn yes_after<F: FnOnce()>(meanwhile: F) -> After<F> {
+    After {
+        meanwhile: Some(meanwhile),
+        answer: b"yes\n",
+    }
+}
+
+#[test]
+fn the_removal_notice_names_the_connection_its_bank_and_how_many_open_accounts_close() {
+    let notice = |institution: Option<&str>, open_accounts| {
+        super::removal::removal_notice(
+            crate::storage::ConnectionId(4),
+            &super::removal::Removable {
+                institution: institution.map(str::to_owned),
+                open_accounts,
+                connected_at: "2026-12-01T00:00:00Z".to_owned(),
+                removed: false,
+            },
+        )
+    };
+    for (institution, open_accounts, said) in [
+        (
+            Some(BANK),
+            2,
+            "This ends connection 4: First Platypus Bank, and closes its 2 open accounts.",
+        ),
+        (
+            Some("Tartan\u{1b}[2J Bank"),
+            1,
+            "This ends connection 4: Tartan[2J Bank, and closes its 1 open account.",
+        ),
+        (
+            None,
+            0,
+            "This ends connection 4: a bank with no name, which has no open account.",
+        ),
+    ] {
+        let notice = notice(institution, open_accounts);
+        assert!(notice.starts_with(said), "{notice}");
+        for told in [
+            "cannot be undone",
+            "Posted purchases stay counted",
+            "pending ones no longer count",
+            "On Plaid's Trial plan the connection is not given back",
+        ] {
+            assert!(notice.contains(told), "{told}: {notice}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn yes_at_the_terminal_removes_the_bank_after_the_notice_and_one_question() {
+    for answer in ["yes\n", " YES \n", "Yes"] {
+        let fake = plaid().await;
+        let served = Served::start_at(Some(fake.stand_in())).await;
+        served.store_keys().await;
+        let bank = served.connect_bank(BANK, crate::storage::testing::CONNECTED_AT);
+        let (code, prompts, refusal) = served
+            .remove(bank, false, TERMINALS, &mut answer.as_bytes())
+            .await;
+        assert_eq!(
+            code,
+            std::process::ExitCode::SUCCESS,
+            "{answer:?}: {prompts}"
+        );
+        assert_eq!(refusal, None);
+        assert!(
+            prompts.starts_with("This ends connection 1: First Platypus Bank"),
+            "{prompts}"
+        );
+        assert!(
+            prompts.ends_with("Remove this bank? Answer yes or no [no]: "),
+            "{prompts}"
+        );
+        assert_eq!(prompts.matches("Remove this bank?").count(), 1, "{prompts}");
+        assert!(!served.is_live(bank).await, "{answer:?}");
+        served.stop().await;
+        assert_eq!(removals(fake), 1, "{answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn anything_but_yes_removes_nothing_and_never_asks_plaid() {
+    let fake = plaid().await;
+    let served = Served::start_at(Some(fake.stand_in())).await;
+    served.store_keys().await;
+    let bank = served.connect_bank(BANK, crate::storage::testing::CONNECTED_AT);
+    for answer in ["no\n", "n\n", "y\n", "\n", "", "yes please\n", "1\n"] {
+        let (code, prompts, refusal) = served
+            .remove(bank, false, TERMINALS, &mut answer.as_bytes())
+            .await;
+        assert_eq!(
+            code,
+            std::process::ExitCode::from(1),
+            "{answer:?}: {prompts}"
+        );
+        assert_eq!(refusal.as_deref(), Some("removal_not_confirmed"));
+        assert!(prompts.ends_with("Nothing was removed.\n"), "{prompts}");
+        assert!(served.is_live(bank).await, "{answer:?}");
+    }
+    for terminals in NOT_TERMINALS {
+        let (code, prompts, refusal) = served.remove(bank, false, terminals, &mut Unread).await;
+        assert_eq!(code, std::process::ExitCode::from(1), "{terminals:?}");
+        assert_eq!(refusal.as_deref(), Some("removal_not_confirmed"));
+        assert!(!prompts.contains("Remove this bank?"), "{prompts}");
+        assert!(prompts.contains("nothing was removed"), "{prompts}");
+        assert!(prompts.contains("--yes"), "{prompts}");
+        assert!(served.is_live(bank).await, "{terminals:?}");
+    }
+    served.stop().await;
+    assert_eq!(removals(fake), 0);
+}
+
+#[tokio::test]
+async fn a_removal_that_is_not_confirmed_leaves_the_database_byte_for_byte() {
+    // With no keys stored the server never reads the bank, so nothing but the command could change the database.
+    let served = Served::start().await;
+    let bank = served.connect_bank(BANK, crate::storage::testing::CONNECTED_AT);
+    let before = served.bytes();
+    for answer in ["no\n", "\n", ""] {
+        let (code, prompts, _) = served
+            .remove(bank, false, TERMINALS, &mut answer.as_bytes())
+            .await;
+        assert_eq!(
+            code,
+            std::process::ExitCode::from(1),
+            "{answer:?}: {prompts}"
+        );
+        assert!(served.bytes() == before, "{answer:?}: the database changed");
+    }
+    for terminals in NOT_TERMINALS {
+        let (code, prompts, _) = served.remove(bank, false, terminals, &mut Unread).await;
+        assert_eq!(code, std::process::ExitCode::from(1), "{prompts}");
+        assert!(
+            served.bytes() == before,
+            "{terminals:?}: the database changed"
+        );
+    }
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn the_yes_flag_removes_the_bank_after_the_notice_with_no_question() {
+    let fake = plaid().await;
+    let served = Served::start_at(Some(fake.stand_in())).await;
+    served.store_keys().await;
+    let bank = served.connect_bank(BANK, crate::storage::testing::CONNECTED_AT);
+    let (code, prompts, refusal) = served
+        .remove(bank, true, NOT_TERMINALS[0], &mut Unread)
+        .await;
+    assert_eq!(code, std::process::ExitCode::SUCCESS, "{prompts}");
+    assert_eq!(refusal, None);
+    assert!(
+        prompts.starts_with("This ends connection 1: First Platypus Bank"),
+        "{prompts}"
+    );
+    assert!(!prompts.contains("Remove this bank?"), "{prompts}");
+    assert!(!served.is_live(bank).await);
+    served.stop().await;
+    assert_eq!(removals(fake), 1);
+}
+
+#[tokio::test]
+async fn a_connection_that_does_not_exist_or_was_removed_is_answered_with_no_question() {
+    let served = Served::start().await;
+    let bank = served.connect_bank(BANK, crate::storage::testing::CONNECTED_AT);
+    crate::storage::testing::remove_connection(&served.database(), "item-bank");
+    for yes in [false, true] {
+        let (code, prompts, _) = served.remove(bank, yes, TERMINALS, &mut Unread).await;
+        assert_eq!(code, std::process::ExitCode::SUCCESS, "{yes}: {prompts}");
+        assert_eq!(prompts, "", "{yes}");
+        let missing = crate::storage::ConnectionId(99);
+        let (code, prompts, _) = served.remove(missing, yes, TERMINALS, &mut Unread).await;
+        assert_eq!(code, std::process::ExitCode::from(1), "{yes}: {prompts}");
+        assert_eq!(prompts, "", "{yes}");
+    }
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn a_yes_to_a_bank_that_changed_while_the_question_waited_removes_nothing() {
+    let fake = plaid().await;
+    let served = Served::start_at(Some(fake.stand_in())).await;
+    served.store_keys().await;
+    let bank = served.connect_bank(BANK, crate::storage::testing::CONNECTED_AT);
+    let database = served.database();
+    let mut answer = yes_after(|| {
+        crate::storage::testing::add_account(&database, bank, "account-new");
+    });
+    let (code, prompts, refusal) = served.remove(bank, false, TERMINALS, &mut answer).await;
+    assert_eq!(code, std::process::ExitCode::from(1), "{prompts}");
+    assert_eq!(refusal.as_deref(), Some("removal_not_confirmed"));
+    assert!(
+        prompts.contains("The connection changed while the question waited"),
+        "{prompts}"
+    );
+    assert!(served.is_live(bank).await);
+    served.stop().await;
+    assert_eq!(removals(fake), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_never_removes_the_connection_a_restore_put_in_the_place_of_the_one_shown() {
+    let fake = plaid().await;
+    let served = Served::start_at(Some(fake.stand_in())).await;
+    served.store_keys().await;
+    let connected_at = crate::storage::testing::CONNECTED_AT;
+    let shown = served.connect_bank(BANK, connected_at);
+    // The backup holds no connection, so the next one gets the identifier again. It has the same bank and as many accounts: only when it was made differs.
+    let mut answer = yes_after(|| {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let restored = served.restore(true, NOT_TERMINALS[0], &mut Unread).await;
+                assert_eq!(restored.0, std::process::ExitCode::SUCCESS, "{restored:?}");
+            });
+        });
+        assert_eq!(served.connect_bank(BANK, connected_at + 1), shown);
+    });
+    let (code, prompts, refusal) = served.remove(shown, false, TERMINALS, &mut answer).await;
+    assert_eq!(code, std::process::ExitCode::from(1), "{prompts}");
+    assert_eq!(refusal.as_deref(), Some("removal_not_confirmed"));
+    assert!(served.is_live(shown).await);
+    served.stop().await;
+    assert_eq!(removals(fake), 0);
+}
+
+#[tokio::test]
+async fn a_yes_to_a_bank_removed_while_the_question_waited_is_answered_as_already_removed() {
+    let fake = plaid().await;
+    let served = Served::start_at(Some(fake.stand_in())).await;
+    served.store_keys().await;
+    let bank = served.connect_bank(BANK, crate::storage::testing::CONNECTED_AT);
+    let database = served.database();
+    let mut answer = yes_after(|| {
+        crate::storage::testing::remove_connection(&database, "item-bank");
+    });
+    let (code, prompts, refusal) = served.remove(bank, false, TERMINALS, &mut answer).await;
+    assert_eq!(code, std::process::ExitCode::SUCCESS, "{prompts}");
+    assert_eq!(refusal, None);
+    served.stop().await;
+    assert_eq!(removals(fake), 0);
 }
 
 /// Stores a waiting sign-in of `kind` in the served database; returns the database, the sign-in, and the answer of the command that started it.

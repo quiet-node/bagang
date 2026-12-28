@@ -28,7 +28,7 @@ pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use bank::{
     AnswerSignInRequest, ConnectBankRequest, OpenSignIn, RemoveConnectionRequest,
     RepairConnectionRequest, Settled, SignInAnswer, SignInRequest, answer_sign_in, cancel_sign_in,
-    connect_bank, remove_connection, repair_connection, settle, sign_in,
+    check_remove_connection, connect_bank, remove_connection, repair_connection, settle, sign_in,
 };
 pub(crate) use categories::{Change, EditCategoriesRequest, HeldRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
@@ -312,6 +312,9 @@ pub(crate) enum OpError {
         named_connections(connections)
     )]
     RestoreLosesConnections { connections: Vec<ConnectionId> },
+    /// The owner did not confirm the removal of a bank connection (ADR-0013 decision 13).
+    #[error("the removal of connection {} was not confirmed; nothing was removed", connection.0)]
+    RemovalNotConfirmed { connection: ConnectionId },
     /// The database is newer than this engine knows, so only status and restore run (ADR-0017 decision 10).
     #[error(
         "the database is at schema version {found}, newer than version {known}, the newest this engine knows; only status and restore run"
@@ -595,6 +598,7 @@ impl OpError {
             Self::BackupEnvironmentMismatch { .. } => "backup_environment_mismatch",
             Self::DatabaseNewer { .. } => "database_newer",
             Self::RestoreLosesConnections { .. } => "restore_loses_connections",
+            Self::RemovalNotConfirmed { .. } => "removal_not_confirmed",
             Self::CategoryNameInvalid => "category_name_invalid",
             Self::CategoryNameTaken => "category_name_taken",
             Self::CategoryRequestWaiting { .. } => "category_request_waiting",
@@ -698,6 +702,9 @@ impl OpError {
             Self::BackupNewer { .. } => "install the engine that made the backup to restore it",
             Self::BackupEnvironmentMismatch { .. } => {
                 "one data folder holds one environment: restore this backup into a data folder of its own, named by BAGANG_DATA_DIR, with keys of its environment"
+            }
+            Self::RemovalNotConfirmed { .. } => {
+                "run bagang bank remove <connection> at a terminal and answer yes, or run it with --yes"
             }
             Self::RestoreLosesConnections { .. } => {
                 "run bagang restore <file> at a terminal and answer yes, or run it with --yes; bagang bank remove <id> before the restore ends a connection at Plaid"

@@ -9,7 +9,8 @@ use crate::secret::Secret;
 use crate::sign_in::SignIns;
 use crate::storage::{
     Account, AccountId, Connected, ConnectionId, ConnectionToken, Database, DroppedConnection,
-    Ending, NewAccount, NewSignIn, SignIn, SignInId, SignInKind, SignInState, StorageError,
+    Ending, NewAccount, NewSignIn, RemovableConnection, SignIn, SignInId, SignInKind, SignInState,
+    StorageError,
 };
 use jiff::Timestamp;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,7 +33,7 @@ pub(crate) struct RepairConnectionRequest {
     pub(crate) connection: ConnectionId,
 }
 
-/// The request of `remove_connection`: the connection to remove, by its identifier.
+/// The request of `check_remove_connection` and `remove_connection`: the connection to remove, by its identifier.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemoveConnectionRequest {
@@ -256,6 +257,20 @@ pub(crate) async fn repair_connection(
     }
     sign_ins.watch(stored.clone());
     Ok(stored.into())
+}
+
+/// Reads what removing `request.connection` would end, which the removal command shows before it asks. It calls nothing at Plaid and changes nothing. An owner command.
+pub(crate) async fn check_remove_connection(
+    database: &Database,
+    caller: Caller,
+    request: RemoveConnectionRequest,
+) -> Result<RemovableConnection, OpError> {
+    owner_only(&caller)?;
+    database
+        .read(move |reader| reader.removable_connection(request.connection))
+        .await
+        .map_err(gone)??
+        .ok_or(OpError::ConnectionNotFound)
 }
 
 /// Removes `request.connection`: Plaid's remove call first, then one owner batch that marks the connection removed at `now`, so polling it stops, ends its links to pending transactions, and closes its accounts, whose links to posted transactions stay live (ADR-0013 decision 13). A connection Plaid no longer knows is still marked removed; any other failure at Plaid changes nothing. Removing a removed connection calls nothing and changes nothing. An owner command; it cannot be undone.

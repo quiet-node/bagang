@@ -2388,6 +2388,49 @@ fn a_connection_s_token_is_read_with_whether_it_was_removed() {
 }
 
 #[test]
+fn what_a_removal_would_end_is_read_with_its_bank_its_open_accounts_and_when_it_was_made() {
+    let setup = setup();
+    let path = setup.database.path().to_path_buf();
+    let read = |id: ConnectionId| {
+        setup
+            .database
+            .read(move |reader| reader.removable_connection(id))
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+    };
+    let add = |item: &str, institution, accounts, connected_at| {
+        crate::storage::testing::add_bank(&path, item, institution, accounts, connected_at)
+    };
+    let named = add(
+        "item-named",
+        Some("First Platypus Bank"),
+        2,
+        1_765_000_000_001,
+    );
+    let empty = add("item-empty", None, 0, 1_765_000_000_002);
+    let expected = |institution: Option<&str>, open_accounts, connected_at, removed| {
+        Some(crate::storage::RemovableConnection {
+            institution: institution.map(str::to_owned),
+            open_accounts,
+            connected_at: Timestamp::from_millisecond(connected_at).unwrap(),
+            removed,
+        })
+    };
+    let bank = Some("First Platypus Bank");
+    assert_eq!(read(named), expected(bank, 2, 1_765_000_000_001, false));
+    assert_eq!(read(empty), expected(None, 0, 1_765_000_000_002, false));
+    assert_eq!(read(ConnectionId(99)), None);
+    setup
+        .database
+        .remove_gone_connection(named, now(1))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(read(named), expected(bank, 0, 1_765_000_000_001, true));
+}
+
+#[test]
 fn an_update_fetched_before_the_owner_removed_the_connection_saves_nothing() {
     let setup = setup();
     setup.apply(

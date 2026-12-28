@@ -2,7 +2,7 @@
 
 use super::{Account, AccountId, ConnectionId, Reader, RefusedCount, StorageError};
 use jiff::Timestamp;
-use rusqlite::{Row, params};
+use rusqlite::{OptionalExtension, Row, params};
 
 /// An account and the state of its provider connection, if it has one.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -32,6 +32,19 @@ pub(crate) struct ConnectionStatus {
     pub(crate) consent_warning: Option<String>,
     /// When the connection was removed.
     pub(crate) removed_at: Option<Timestamp>,
+}
+
+/// What removing a provider connection would end. It names no token and no identifier of the provider.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RemovableConnection {
+    /// The bank, by the name its accounts hold.
+    pub(crate) institution: Option<String>,
+    /// How many open accounts the removal closes.
+    pub(crate) open_accounts: u32,
+    /// When the connection was made. A restore can give the identifier of a connection to another one, which was made at another time.
+    pub(crate) connected_at: Timestamp,
+    /// Whether the connection was removed already, so a removal changes nothing.
+    pub(crate) removed: bool,
 }
 
 /// A connection that is not removed and whose provider has not yet sent the whole history, so totals can be too low (ADR-0004 decision 8).
@@ -277,6 +290,36 @@ impl Reader<'_> {
                 .collect(),
             refused: self.refused_counts()?,
         })
+    }
+
+    /// What removing connection `id` would end, or `None` when no connection has this identifier.
+    pub(crate) fn removable_connection(
+        &self,
+        id: ConnectionId,
+    ) -> Result<Option<RemovableConnection>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT max(accounts.institution), count(accounts.id) FILTER (WHERE accounts.closed = 0),
+                        batches.created_at, provider_connections.removed_at IS NOT NULL
+                 FROM provider_connections
+                     JOIN batches ON batches.id = provider_connections.created_batch_id
+                     LEFT JOIN accounts ON accounts.provider_connection_id = provider_connections.id
+                 WHERE provider_connections.id = ?1
+                 GROUP BY provider_connections.id",
+                [id.0],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+            .map(|(institution, open_accounts, connected_at, removed)| {
+                Ok(RemovableConnection {
+                    institution,
+                    open_accounts,
+                    connected_at: Timestamp::from_millisecond(connected_at)
+                        .map_err(|error| StorageError::Internal(Box::new(error)))?,
+                    removed,
+                })
+            })
+            .transpose()
     }
 
     /// At most `limit` accounts (warnings judged at `now` and by whether Plaid keys are stored) with the state of their connections, closed ones included, in the order made, starting at the account `from` when given.
