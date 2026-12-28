@@ -204,7 +204,7 @@ Purchases are shown only to an agent key: a password that says what one agent ma
 bagang key create my-agent --kind read-only
 ```
 
-You see the key once, after `"key":`. It starts with `bagang_readonly_`. Copy it now, without the quotes: Bagang cannot show it again. Do not save it in a note. If you lose it, remove it and create one with a new name. The three kinds are:
+You see the key once, after `"key":`. It starts with `bagang_readonly_`. Bagang cannot show it again, so leave this window open until your agent has it. Do not save it in a note. If you lose it, remove it and create one with a new name. The three kinds are:
 
 | Kind | What it may do |
 |---|---|
@@ -212,7 +212,7 @@ You see the key once, after `"key":`. It starts with `bagang_readonly_`. Copy it
 | `sorter` | See the purchases that wait for a category, the list of categories, and the sorting rules, which hold names of shops from purchases already sorted. Sort the waiting purchases into spending and income categories, and make rules that also sort later purchases of a shop. |
 | `full` | See the same as `read-only`. Sort, correct, undo the changes of agents, and ask you for changes to the categories. |
 
-Pick the smallest kind that does the job. An agent finds its key in the variable `BAGANG_API_KEY`. To look at your purchases yourself, set that variable in this window only. Run this line alone. The window then waits: paste the key and press Enter. The key is not shown:
+Pick the smallest kind that does the job. An agent finds its key in the variable `BAGANG_API_KEY`. To look at your purchases yourself, set that variable in this window only. Run this line alone. The window then waits. Now select the key higher up in the window, without the quotes, copy it, paste it, and press Enter. It is not shown:
 
 ```bash
 read -rs BAGANG_API_KEY
@@ -361,14 +361,35 @@ This keeps your data folder and the practice folder `~/bagang-sandbox`, with the
 {"mcpServers": {"bagang": {"type": "http", "url": "http://127.0.0.1:12507/mcp", "headers": {"Authorization": "Bearer ${BAGANG_API_KEY}"}}}}
 ```
 
-**Give the agent its key** as the variable `BAGANG_API_KEY` in that agent's own settings. Do not write the key itself in the file above, and do not put it in your shell profile, which every program you start from a terminal reads. An agent you start from the window of step 6 has that window's key. In Claude Code, `/mcp` then shows whether `bagang` is connected. Another agent has its own place for the address and the header: see its documentation.
+**Give the agent its key** as the variable `BAGANG_API_KEY` in that agent's own settings. Do not write the key itself in the file above, and do not put it in your shell profile, which every program you start from a terminal reads. An agent you start from the window of step 6 has that window's key. The first time you start Claude Code in that folder it asks whether to use the server in the file: say yes. `/mcp` then shows whether `bagang` is connected. Another agent has its own place for the address and the header: see its documentation.
+
+**Start Claude Code with nothing but Bagang** when it only has to sort. The `read-only` key of step 6 cannot sort, so make one that can:
+
+```bash
+bagang key create my-sorter --kind sorter
+```
+
+Put it into this window as in step 6, with `read -rs BAGANG_API_KEY` and then `export BAGANG_API_KEY`. Then run this in the folder with the file above:
+
+```bash
+CLAUDE_CODE_DISABLE_ARTIFACT=1 claude -p "Sort my 10 oldest purchases that have no category in Bagang. Make no rules. Show me a table, and the batch number." \
+  --setting-sources project,local --strict-mcp-config --mcp-config .mcp.json --tools "" --allowedTools "mcp__bagang"
+```
+
+- `--tools ""` takes away its own tools: the terminal, files and the web.
+- `--strict-mcp-config` leaves out every other server you have set up and the services connected to your Claude account. Without it they come along, and through them the agent could send your purchases somewhere else.
+- `CLAUDE_CODE_DISABLE_ARTIFACT=1` keeps out a server that `--strict-mcp-config` can still load: Claude's own, which publishes pages. You need both.
+
+Tried with Claude Code 2.1.358 on Linux on 2026-12-27: it had the ten Bagang tools and no other. Its options can change ([list](https://code.claude.com/docs/en/cli-reference)), so ask it for the names of its tools before the first sorting. A `sorter` key cannot undo: to take a sorting back, use a `full` key. The purchases the agent reads still go to the company that runs the model, and that is up to 50 at a time, even when it sorts only 10.
+
+**A new category waits for a yes.** An agent with a `full` key can ask for one, or for a change to one. `bagang request list` shows the requests, and `bagang request approve 1` or `bagang request decline 1` answers the waiting one with the `id` 1. Where the agent's program can show a question, Bagang asks there instead, and an accept applies the change at once. **Bagang cannot tell whether you or the program gave that answer** ([ADR-0009](docs/decisions/0009-owner-approval-for-category-changes.md)), so look through the list from time to time: such a request has `client` after `"answered_by":`. The list shows 50 requests at a time, the oldest first. If the answer has a number after `"cursor":`, run the command again with `--cursor` and that number to see the next ones.
 
 **Or use the command-line tool.** The Agent Skill that teaches an agent the `bagang` command is the folder [`skills/bagang`](skills/bagang/SKILL.md). Copy it, or link it, into the skills folder of your agent. This way is for you and for agents you supervise.
 
 **What a key cannot do.** Read this before you let an agent work alone:
 
-- A key limits only an agent that cannot run programs under your account. An agent with a terminal there has your power, whatever its key says.
-- So connect an agent that works alone, or that reads bank text, through MCP, and give it no terminal under your account.
+- A key limits only an agent that cannot run programs under your account. An agent with a terminal there, or with tools that read and write your files, has your power, whatever its key says.
+- So connect an agent that works alone, or that reads bank text, through MCP, and give it no terminal and no file tools under your account.
 - Bagang cannot stop an agent from sending out what it was allowed to read. An agent that reads bank text should have no way to send messages or reach the web ([ADR-0008](docs/decisions/0008-untrusted-bank-text.md)).
 - The Skill tells an agent never to send transaction data anywhere and never to open a link found in bank text. That is an instruction, not a lock.
 
@@ -378,7 +399,7 @@ No client is listed as supported yet. Every client below, as tested, has the own
 
 | Client | MCP at the `settings.json` port with its key | A sandboxed command reaches `127.0.0.1` at that port when |
 |---|---|---|
-| Claude Code | Yes, directly. The sandbox does not affect it. | macOS: `sandbox.network.allowLocalBinding` is `true`, which opens every localhost port to sandboxed commands. Linux: not tested; the documented route is `sandbox.excludedCommands`, which removes the sandbox's limits for that command. |
+| Claude Code | Yes, directly, on macOS and Linux. On macOS, the sandbox does not affect it. | macOS: `sandbox.network.allowLocalBinding` is `true`, which opens every localhost port to sandboxed commands. Linux: not tested; the documented route is `sandbox.excludedCommands`, which removes the sandbox's limits for that command. |
 | OpenAI Codex CLI | Yes, directly. Tool calls need `default_tools_approval_mode = "approve"` in `codex exec`. | macOS: `--sandbox workspace-write` with `sandbox_workspace_write.network_access` set to `true`, which turns on network access for its commands in general. Linux: not tested. |
 | Claude desktop app (Chat) | Yes, through a local helper program, `mcp-remote`. | Not tested: its commands run in a virtual machine, not on your machine. |
 

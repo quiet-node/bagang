@@ -857,13 +857,85 @@ for name in $'x\351' $'x\303' $'x\360\237'; do
   PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "a document named $(printf '%q' "$name") and a changed module: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
 done
-for path in src/lib.rs src/main.rs src/bin/x.rs src/bin/x.txt build.rs tests/x.rs tests/x.txt benches/x.rs examples/x.rs Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo/config.toml; do
+for path in src/lib.rs src/main.rs src/bin/x.rs src/bin/x.txt src/storage/upgrade/1.sql build.rs tests/x.rs tests/x.txt benches/x.rs examples/x.rs Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo/config.toml; do
   make_crate b-passes
   mkdir -p "$(dirname "$path")"
   echo >>"$path"
   PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "only $path changed: every test runs, and the failure blocks the stop" 0 stdout "$all"
 done
+printf '#!/bin/sh\n: >"%s"\nprintf "t\\0"\n' "$work/started" >"$work/program"
+chmod +x "$work/program"
+# inner <folder>: makes a repository with a Rust file and a commit. Its settings name a program, which git starts when it looks for a change in the file.
+inner() {
+  git init --quiet "$1"
+  printf '// new\n' >"$1/c.rs"
+  git -C "$1" add c.rs
+  git -C "$1" -c user.name=t -c user.email=t@t.invalid commit -q -m inner
+  git -C "$1" config filter.x.clean "$work/program"
+  echo '* filter=x' >"$1/.git/info/attributes"
+  touch -t 200001010000 "$1/c.rs"
+}
+# base: origin/main holds everything that is in the index.
+base() {
+  git -c user.name=t -c user.email=t@t.invalid commit -q -m base
+  git update-ref refs/remotes/origin/main HEAD
+}
+# no_program <name>: fails when a program that the settings of a repository name has started.
+no_program() {
+  [ ! -e "$work/started" ] && code=0 || code=1
+  out=
+  err="no program"
+  check "$1: no program that its settings name starts" 0 stderr "no program"
+}
+make_crate b-passes
+inner src/inner
+rm -f "$work/started"
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a new repository with a commit inside src: every test runs, and the failure blocks the stop" 0 stdout "$all"
+no_program "a new repository with a commit inside src"
+git -c advice.addEmbeddedRepo=false add src/inner
+base
+git rm -q --cached src/inner
+rm -f "$work/started"
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a repository inside src that origin/main holds is gone from the index and keeps its folder: every test runs, and the failure blocks the stop" 0 stdout "$all"
+no_program "a repository inside src that origin/main holds is gone from the index and keeps its folder"
+# With ignore = all in .gitmodules, git diff leaves the removal of that submodule out of its list unless the hook asks for it. The folder is excluded here, so git ls-files does not name it either.
+for folder in "keeps its folder" "has no folder"; do
+  make_crate b-passes
+  inner src/inner
+  git -c advice.addEmbeddedRepo=false add src/inner
+  printf '[submodule "inner"]\n\tpath = src/inner\n\turl = ./inner\n\tignore = all\n' >.gitmodules
+  git add .gitmodules
+  base
+  echo '/src/inner/' >>.git/info/exclude
+  [ "$folder" = "keeps its folder" ] || rm -rf src/inner
+  git update-index --force-remove src/inner
+  for removal in "in the index" "in a commit"; do
+    [ "$removal" = "in the index" ] || git -c user.name=t -c user.email=t@t.invalid commit -q -m gone
+    rm -f "$work/started"
+    PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+    name="a submodule in src with ignore = all is removed $removal and $folder"
+    check "$name: every test runs, and the failure blocks the stop" 0 stdout "$all"
+    no_program "$name"
+  done
+done
+make_crate b-passes
+ln -s . src/link
+inner vendor
+git -c advice.addEmbeddedRepo=false add src/link vendor
+base
+rm -f "$work/started"
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "git tracks a link inside src and a repository outside the checked paths, and nothing changed: no check runs, and nothing is printed" 0 stdout ""
+no_program "git tracks a repository outside the checked paths"
+make_crate b-passes
+git config core.fsmonitor "$work/program"
+git status >/dev/null
+bump
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "core.fsmonitor names a program that reports no change, and a module changed: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
 for setting in GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS; do
   make_crate b-passes
   mkdir src/n
@@ -887,6 +959,23 @@ shell_option=errexit
 PATH="$work/option:$fake:$PATH" run stop-checks.sh "$(stop true)"
 check "bash starts with -e and a check fails on the second stop: the user gets a message" 0 stdout '"systemMessage"'
 check "same stop: the message says the checks fail" 0 stdout "Stop checks fail, and the agent was already sent back once"
+# With one of these two bash reads no further than the first command of the script, or runs none, so the command in settings.json has to remove them.
+make_crate b-passes
+bump
+for event in Stop SubagentStop; do
+  command=()
+  while IFS= read -r word; do
+    command+=("$word")
+  done < <(jq -r --arg e "$event" --arg root "$here/../.." '.hooks[$e][].hooks[] | select(.args[-1] | endswith("stop-checks.sh")) | .command, .args[] | split("${CLAUDE_PROJECT_DIR}") | join($root)' "$here/../settings.json")
+  if [ "$event" = Stop ]; then input=$(stop false); else input=$(subagent_stop); fi
+  for shell_option in onecmd noexec; do
+    printf '%s' "$input" | TMPDIR="$hooktmp" PATH="$fake:$PATH" env SHELLOPTS="$shell_option" "${command[@]}" >"$work/out" 2>"$work/err"
+    code=$?
+    out=$(cat "$work/out")
+    err=$(cat "$work/err")
+    check "the $event command of settings.json with SHELLOPTS=$shell_option and a changed module: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
+  done
+done
 make_crate b-passes
 mkdir tests
 chmod 000 tests
@@ -916,7 +1005,7 @@ bump
 real_git=$(command -v git)
 export real_git
 mkdir -p "$work/losesfolder"
-printf '#!/usr/bin/env bash\n"$real_git" "$@" || exit\ncase " $* " in *" ls-files "*) mv "$TMPDIR" "$TMPDIR.moved" ;; esac\n' >"$work/losesfolder/git"
+printf '#!/usr/bin/env bash\n"$real_git" "$@" || exit\ncase " $* " in *" ls-files "*) [ ! -e "$TMPDIR" ] || mv "$TMPDIR" "$TMPDIR.moved" ;; esac\n' >"$work/losesfolder/git"
 chmod +x "$work/losesfolder/git"
 for active in false true; do
   PATH="$work/losesfolder:$fake:$PATH" run stop-checks.sh "$(stop "$active")"
@@ -935,6 +1024,8 @@ cat >"$work/badgit/git" <<'EOF2'
 #!/usr/bin/env bash
 case " $* " in
   *" $refused "*)
+    [ "$partly" != silent ] || exit 128
+    [ "$partly" != warning ] || { echo "warning: of git" >&2 && exec "$real_git" "$@"; }
     [ -z "$partly" ] || "$real_git" "$@"
     echo "fatal: detected dubious ownership in repository" >&2
     exit 128
@@ -960,6 +1051,23 @@ for cause in missing broken "not readable"; do
   PATH="$nogit$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "origin/main is $cause, and a module changed: every test runs, and the failure blocks the stop" 0 stdout "$all"
 done
+make_crate b-passes
+bump
+git -c user.name=t -c user.email=t@t.invalid commit -q -a -m change
+git update-ref refs/heads/origin/main HEAD
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a local branch named origin/main holds the change to a module: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
+make_crate b-passes
+git update-ref -d refs/remotes/origin/main
+git update-ref refs/heads/refs/remotes/origin/main HEAD
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "no origin/main, and a local branch named refs/remotes/origin/main: every test runs, and the failure blocks the stop" 0 stdout "$all"
+make_crate b-passes
+rm -rf .git
+git init --quiet .
+printf '*\n' >.gitignore
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a new repository that ignores every file: every test runs, and the failure blocks the stop" 0 stdout "$all"
 for format in sha1 sha256; do
   make_crate b-passes
   rm -rf .git
@@ -976,11 +1084,11 @@ echo "-- git refuses the repository or cannot list the changes"
 FAKE='touch "$built"'
 built="$work/built"
 export built
-# expect_no_build <name> <text of git>: the stop is blocked once with git's own message, the next one is allowed as unchecked, and no cargo starts.
+# expect_no_build <name> <cause>: the stop is blocked once with the cause, which is git's own message when git fails, the next one is allowed as unchecked, and no cargo starts.
 expect_no_build() {
   PATH="$nogit$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "$1: the stop is blocked" 0 stdout '"decision": "block"'
-  check "$1: the reason holds the message of git" 0 stdout "$2"
+  check "$1: the reason names the cause" 0 stdout "$2"
   PATH="$nogit$fake:$PATH" run stop-checks.sh "$(stop true)"
   check "$1, stop_hook_active true: the stop is allowed, and the message says that the code is unchecked" 0 stdout "The code is unchecked."
   case "$out" in *'"decision"'*) echo "FAIL  $1: stop_hook_active true still blocks" && failures=$((failures + 1)) ;; esac
@@ -996,9 +1104,11 @@ for broken in .git/index .git/HEAD; do
   bump
   printf 'broken' >"$broken"
   expect_no_build "git cannot read $broken" "git cannot list the changes: "
+  rm Cargo.toml
+  expect_no_build "git cannot read $broken, and Cargo.toml is deleted" "git cannot list the changes: "
 done
 nogit="$work/badgit:"
-for refused in diff ls-files; do
+for refused in diff ls-files "ls-files --stage"; do
   for partly in "" 1; do
     make_crate b-passes
     printf 'notes\n' >notes.md
@@ -1007,13 +1117,140 @@ for refused in diff ls-files; do
     expect_no_build "git $refused fails${partly:+ after its list}" "fatal: detected dubious ownership in repository"
   done
 done
+make_crate b-passes
+printf '// new\n' >src/c.rs
+refused=diff
+partly=silent
+expect_no_build "new files, and git diff fails without a word" "git cannot list the changes: it gives no reason."
+nogit=
+make_crate b-passes
+printf '// new\n' >src/c.rs
+tree=$(git rev-parse 'HEAD^{tree}')
+rm -f ".git/objects/${tree:0:2}/${tree:2}"
+expect_no_build "new files, and git diff cannot read the last commit" "git cannot list the changes: $(git diff --name-only "$(git rev-parse HEAD)" 2>&1 | head -n 1)"
+make_crate b-passes
+bump
+rm Cargo.toml
+expect_no_build "Cargo.toml is deleted and a module changed" "Cargo.toml is missing"
+make_crate b-passes
+git rm -q Cargo.toml
+expect_no_build "the deletion of Cargo.toml is staged" "Cargo.toml is missing"
+git -c user.name=t -c user.email=t@t.invalid commit -q -m gone
+expect_no_build "a commit deletes Cargo.toml" "Cargo.toml is missing"
+for main in "no origin/main" "an origin/main from before Cargo.toml"; do
+  make_crate b-passes
+  rm -rf .git
+  git init --quiet .
+  git add src
+  git -c user.name=t -c user.email=t@t.invalid commit -q -m base
+  [ "$main" = "no origin/main" ] || git update-ref refs/remotes/origin/main HEAD
+  git add Cargo.toml
+  rm Cargo.toml
+  expect_no_build "Cargo.toml is staged and deleted, and there is $main" "Cargo.toml is missing"
+  git -c user.name=t -c user.email=t@t.invalid commit -q -m manifest
+  expect_no_build "Cargo.toml is deleted, and there is $main" "Cargo.toml is missing"
+  git rm -q --cached Cargo.toml
+  git -c user.name=t -c user.email=t@t.invalid commit -q -m gone
+  expect_no_build "a commit deletes Cargo.toml, and there is $main" "Cargo.toml is missing"
+done
+make_crate b-passes
+git rm -q --cached Cargo.toml
+git -c user.name=t -c user.email=t@t.invalid commit -q -m gone
+git update-ref refs/remotes/origin/main HEAD
+git checkout -q -b side
+git add Cargo.toml
+git -c user.name=t -c user.email=t@t.invalid commit -q -m manifest
+git checkout -q -
+git -c user.name=t -c user.email=t@t.invalid merge -q -s ours -m merge side
+expect_no_build "only a merged branch had a Cargo.toml since the common commit" "Cargo.toml is missing"
+make_crate b-passes
+rm -rf .git/refs/remotes Cargo.toml
+commit=$(git rev-parse HEAD)
+rm -f ".git/objects/${commit:0:2}/${commit:2}"
+expect_no_build "Cargo.toml is deleted, there is no origin/main, and the last commit is lost" "git cannot list the changes: fatal: "
+make_crate b-passes
+rm -rf .git Cargo.toml Cargo.lock
+git init --quiet .
+mkdir tests
+printf 'new\n' >tests/test_x.py
+# In such a repository git must start no program that its settings name. One names a monitor of changed files, the others name one that fetches what a partial clone left out.
+rm -f "$work/started"
+git config core.fsmonitor "$work/program"
+git config core.repositoryformatversion 1
+git config extensions.partialClone origin
+git config remote.origin.url "$work/none"
+git config remote.origin.promisor true
+git config remote.origin.uploadpack "$work/program"
+nogit="$work/badgit:"
+refused=rev-list
+partly=warning
+for state in "no commit" "no origin/main" "a common commit" "a Cargo.toml only before the common commit" "a lost folder"; do
+  [ "$state" != "no origin/main" ] || { git add src && git -c user.name=t -c user.email=t@t.invalid commit -q -m base; }
+  [ "$state" != "a common commit" ] || { git update-ref refs/remotes/origin/main HEAD && printf '// new\n' >src/c.rs; }
+  if [ "$state" = "a Cargo.toml only before the common commit" ]; then
+    : >Cargo.toml
+    git add Cargo.toml
+    git -c user.name=t -c user.email=t@t.invalid commit -q -m manifest
+    git rm -q Cargo.toml
+    git -c user.name=t -c user.email=t@t.invalid commit -q -m gone
+    git update-ref refs/remotes/origin/main HEAD
+  fi
+  if [ "$state" = "a lost folder" ]; then
+    tree=$(git rev-parse 'HEAD^{tree}')
+    rm -f ".git/objects/${tree:0:2}/${tree:2}" "$work/started"
+    expect_no_build "a repository without a Cargo.toml, with $state" "git cannot list the changes: "
+  else
+    rm -f "$work/started"
+    PATH="$nogit$fake:$PATH" run stop-checks.sh "$(stop false)"
+    check "a repository without a Cargo.toml, with $state, and a warning of git: the stop is allowed" 0 stdout ""
+  fi
+  [ ! -e "$built" ] && [ ! -e "$work/started" ] && code=0 || code=1
+  out=
+  err="no program"
+  check "a repository without a Cargo.toml, with $state: no cargo and no program of its settings starts" 0 stderr "no program"
+done
 nogit=
 make_crate b-passes
 bump
 # Without the git config of the machine: it can trust every folder (`safe.directory = *`), and git then refuses none.
 export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 expect_no_build "git refuses the repository of another account" "dubious ownership"
+rm Cargo.toml
+expect_no_build "git refuses the repository of another account, and Cargo.toml is deleted" "dubious ownership"
 unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL
+# A repository inside src that the index holds blocks the stop in every state, and nothing starts in its folder.
+tracked="git tracks another repository in one of the folders it checks"
+make_crate b-passes
+inner src/inner
+git -c advice.addEmbeddedRepo=false add src/inner
+expect_no_build "a repository inside src is added to the index" "$tracked"
+base
+git config --file "$work/trusted" safe.directory "$(git rev-parse --show-toplevel)"
+for state in "nothing changed" "it belongs to another account" "it has lost its .git" "GIT_DIR is set" "it looks like a bare repository" "it has a .git that git does not accept" "it holds only a folder whose name is a line break" "its folder is empty"; do
+  case "$state" in
+    "it belongs to another account") export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$work/trusted" ;;
+    "it has lost its .git") rm -rf src/inner/.git ;;
+    "GIT_DIR is set") export GIT_DIR="$PWD/.git" ;;
+    "it looks like a bare repository") mkdir src/inner/objects src/inner/refs && echo "ref: refs/heads/x" >src/inner/HEAD ;;
+    "it has a .git that git does not accept") rm -rf src/inner/* && printf '// new\n' >src/inner/c.rs && ln -s /dev/null src/inner/.git ;;
+    "it holds only a folder whose name is a line break") rm src/inner/* src/inner/.git && mkdir src/inner/$'\n' && printf '// new\n' >src/inner/$'\n'/c.rs ;;
+    "its folder is empty") rm -r src/inner/$'\n' ;;
+  esac
+  rm -f "$work/started"
+  expect_no_build "git tracks a repository inside src, and $state" "$tracked"
+  no_program "git tracks a repository inside src, and $state"
+  unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_DIR
+done
+entry=$(git rev-parse HEAD:src/inner)
+# git lists .cargo first.
+for path in .cargo src/-z $'src/x.rs\nsrc/y.rs' $'src/z\t' $'src/z\n'; do
+  make_crate b-passes
+  mkdir -p "$path"
+  printf '// new\n' >"$path/c.rs"
+  git update-index --add --cacheinfo "160000,$entry,$path"
+  base
+  expect_no_build "git tracks a repository named $(printf %q "$path")" "$tracked"
+done
 FAKE='echo "ran: $*"; [ "$1" != test ] || exit 101'
 make_crate b-passes
 bump
@@ -1135,7 +1372,7 @@ out=
 err="the limits are $limits"
 check "the wait is 300 seconds and the build 1200" 0 stderr "the limits are"
 for event in Stop SubagentStop; do
-  t=$(jq -r --arg e "$event" '[.hooks[$e][].hooks[] | select(.args[0] | endswith("stop-checks.sh")) | .timeout // 0] | min // 0' "$here/../settings.json")
+  t=$(jq -r --arg e "$event" '[.hooks[$e][].hooks[] | select(.args[-1] | endswith("stop-checks.sh")) | .timeout // 0] | min // 0' "$here/../settings.json")
   case "$limits" in [0-9]*+[0-9]*) [ "$t" -gt $((limits)) ] ;; *) false ;; esac && code=0 || code=1
   out=
   err="$event timeout is $t seconds, the hook's own limits are $limits"

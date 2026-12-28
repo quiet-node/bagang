@@ -3,15 +3,15 @@
 use super::{Outcome, due, poll, sync, sync_and_note_consent};
 use crate::captured_log::capture;
 use crate::ops::{Agent, Caller, SyncStatusRequest, accounts_and_sync_status};
-use crate::plaid::tests::{Fake, Reply, fixture, serve};
+use crate::plaid::tests::{Fake, Reply, fixture, page_of, serve};
 use crate::plaid::{History, Skipped};
 use crate::secret::Secret;
 use crate::storage::testing::{
     account_closed, add_account, add_connection, add_spending_category, batches, classify,
-    connection, entries, item_and_consent, links, repair_times, transactions,
+    connection, entries, item_and_consent, links, refusals, repair_times, transactions,
 };
 use crate::storage::{
-    AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, NewSignIn, Opened,
+    AccountId, Applied, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, NewSignIn, Opened,
     PolledConnection, RepairEnd, SignInKind, open,
 };
 use jiff::Timestamp;
@@ -251,6 +251,317 @@ async fn a_refusal_stays_listed_with_a_true_warning_after_a_later_copy_that_is_n
             "warning": "Bagang could not take in a copy of these transactions that the bank sent. Each can be missing from the totals or counted with an earlier amount and date, so totals can be lower or higher than the bank reports. One leaves this list only when the bank later sends a copy that Bagang can take in, or removes the transaction."
         }])
     );
+}
+
+/// The identifier and the reason of the one open refusal, when there is one.
+type Refusal<'a> = Option<(&'a str, &'a str)>;
+
+/// The amount of a copy that [`Setup::sync_pages`] sends for an account the engine does not know.
+const UNKNOWN: &str = "8.88";
+
+/// The lists of one page: the added and the modified copies, each as its identifier and the amount as the bank writes it, and the identifiers the page removes.
+type Lists<'a> = (
+    &'a [(&'a str, &'a str)],
+    &'a [(&'a str, &'a str)],
+    &'a [&'a str],
+);
+
+impl Setup {
+    /// Syncs one update that arrives in `pages`, and returns what it applied.
+    async fn sync_pages(&self, pages: &[Lists<'_>], minute: i64) -> Applied {
+        let replies = pages
+            .iter()
+            .enumerate()
+            .map(|(index, (added, modified, removed))| {
+                let next = format!("cursor-{minute}-{index}");
+                let more = index + 1 < pages.len();
+                let page = page_of(added, modified, removed, &next, more);
+                Reply::ok(page.replace(
+                    &format!(r#""account-checking-1", "amount": {UNKNOWN}"#),
+                    &format!(r#""account-new-7", "amount": {UNKNOWN}"#),
+                ))
+            })
+            .collect();
+        let (report, fake) = self.sync(replies, minute).await;
+        assert_eq!(fake.requests().len(), pages.len(), "every page is read");
+        let Outcome::Synced { applied, .. } = report.outcome else {
+            panic!("{report:?}");
+        };
+        applied
+    }
+
+    /// The amount of each counted transaction, in the order stored.
+    fn counted(&self) -> Vec<i64> {
+        transactions(self.path())
+            .into_iter()
+            .filter(|stored| stored.counted)
+            .map(|stored| stored.amount)
+            .collect()
+    }
+
+    /// The identifier and the reason of each refusal still open, in the order stored.
+    fn open_refusals(&self) -> Vec<(String, String)> {
+        refusals(self.path())
+            .into_iter()
+            .filter(|refusal| refusal.resolution.is_none())
+            .map(|refusal| (refusal.identifier.unwrap(), refusal.reason))
+            .collect()
+    }
+}
+
+/// The later page decides, whichever of its lists holds the copy: a modified copy of page 1 is older than an added copy of page 2 (ADR-0006 decision 14).
+#[tokio::test]
+async fn an_update_that_names_a_purchase_on_two_pages_stores_the_amount_of_the_later_page() {
+    let setup = setup();
+    setup.sync_pages(&[(&[("t-1", "5.00")], &[], &[])], 0).await;
+    let pages: [Lists<'_>; 2] = [
+        (&[], &[("t-1", "6.00")], &[]),
+        (&[("t-1", "7.00")], &[], &[]),
+    ];
+    let applied = setup.sync_pages(&pages, 1).await;
+    assert_eq!((applied.added, applied.updated), (0, 1));
+    assert_eq!(setup.counted(), [700]);
+}
+
+/// A removal and a copy of one identifier on two pages: the purchase is counted once when the copy is on the later page, and not at all when the removal is (ADR-0006 decision 6).
+#[tokio::test]
+async fn a_purchase_removed_on_one_page_and_sent_on_another_ends_as_the_later_page_says() {
+    let sent: Lists<'_> = (&[("t-1", "7.00")], &[], &[]);
+    let removed: Lists<'_> = (&[], &[], &["t-1"]);
+    for held in [false, true] {
+        for (pages, counted) in [([removed, sent], vec![700]), ([sent, removed], vec![])] {
+            let setup = setup();
+            if held {
+                setup.sync_pages(&[(&[("t-1", "5.00")], &[], &[])], 0).await;
+            }
+            setup.sync_pages(&pages, 1).await;
+            assert_eq!(setup.counted(), counted, "held {held}, {pages:?}");
+        }
+    }
+}
+
+/// A purchase that one page removes and a later page sends again unchanged keeps its transaction and its category, as it does when a later update sends it again (ADR-0006 decision 6).
+#[tokio::test]
+async fn a_purchase_removed_and_sent_again_on_a_later_page_keeps_its_transaction_and_category() {
+    let sent: Lists<'_> = (&[("t-1", "5.00")], &[], &[]);
+    let removed: Lists<'_> = (&[], &[], &["t-1"]);
+    let updates: [&[&[Lists<'_>]]; 2] = [&[&[removed, sent]], &[&[removed], &[sent]]];
+    for again in updates {
+        let setup = setup();
+        setup.sync_pages(&[sent], 0).await;
+        let first = transactions(setup.path())[0].id;
+        let category = add_spending_category(setup.path(), "Test food");
+        classify(setup.path(), first, category);
+        for (minute, pages) in (1..).zip(again) {
+            setup.sync_pages(pages, minute).await;
+        }
+        let stored: Vec<_> = transactions(setup.path())
+            .into_iter()
+            .map(|stored| (stored.id, stored.category, stored.counted))
+            .collect();
+        assert_eq!(stored, [(first, Some(category), true)], "{again:?}");
+    }
+}
+
+/// A copy the engine refuses on one page and another word on its identifier on the other page: a later readable copy or removal ends the refusal, and a later refused copy is listed beside what the earlier page left stored (ADR-0023 decision 36).
+#[tokio::test]
+async fn a_refused_copy_is_listed_unless_a_later_page_sends_a_readable_one_or_a_removal() {
+    let refused = [("t-1", "12.345")];
+    let readable = [("t-1", "7.00")];
+    let removal: Lists<'_> = (&[], &[], &["t-1"]);
+    let cases: [([Lists<'_>; 2], &[i64], bool); 6] = [
+        ([(&[], &refused, &[]), (&readable, &[], &[])], &[700], false),
+        ([(&refused, &[], &[]), (&[], &readable, &[])], &[700], false),
+        ([(&[], &readable, &[]), (&refused, &[], &[])], &[700], true),
+        ([(&readable, &[], &[]), (&[], &refused, &[])], &[700], true),
+        ([(&refused, &[], &[]), removal], &[], false),
+        ([removal, (&refused, &[], &[])], &[], true),
+    ];
+    for (pages, counted, listed) in cases {
+        let setup = setup();
+        setup.sync_pages(&[(&[("t-1", "5.00")], &[], &[])], 0).await;
+        let applied = setup.sync_pages(&pages, 1).await;
+        assert_eq!(setup.counted(), counted, "{pages:?}");
+        assert_eq!(applied.refused, usize::from(listed), "{pages:?}");
+        let open = listed.then(|| ("t-1".to_owned(), "more_than_two_decimals".to_owned()));
+        assert_eq!(setup.open_refusals(), Vec::from_iter(open), "{pages:?}");
+    }
+}
+
+/// A copy for an account the engine does not know is refused like any other, so it changes nothing an earlier page says about its identifier. It is listed unless a later page removes the purchase or sends it for a known account (ADR-0023 decision 36).
+#[tokio::test]
+async fn a_copy_for_an_unknown_account_leaves_what_an_earlier_page_says() {
+    let unknown = [("t-1", UNKNOWN)];
+    let corrected = [("t-1", "6.00")];
+    let readable = [("t-1", "7.00")];
+    let new = [("t-2", "3.00")];
+    let new_unknown = [("t-2", UNKNOWN)];
+    let removal: Lists<'_> = (&[], &[], &["t-1"]);
+    let added_unknown: Lists<'_> = (&unknown, &[], &[]);
+    let modified: Lists<'_> = (&[], &corrected, &[]);
+    let listed = Some(("t-1", "unknown_account"));
+    let cases: [(&[Lists<'_>], &[i64], Refusal<'_>); 15] = [
+        (&[removal, added_unknown], &[], listed),
+        (&[removal, (&[], &unknown, &[])], &[], listed),
+        (&[modified, added_unknown], &[600], listed),
+        (
+            &[(&corrected, &[], &[]), (&[], &unknown, &[])],
+            &[600],
+            listed,
+        ),
+        (&[modified, (&readable, &unknown, &[])], &[600], listed),
+        (&[added_unknown, added_unknown], &[500], listed),
+        (&[added_unknown, (&[], &unknown, &[])], &[500], listed),
+        (
+            &[(&new, &[], &[]), (&new_unknown, &[], &[])],
+            &[500, 300],
+            Some(("t-2", "unknown_account")),
+        ),
+        (&[added_unknown, modified], &[600], None),
+        (&[added_unknown, removal], &[], None),
+        (&[modified, (&unknown, &readable, &[])], &[700], None),
+        (
+            &[modified, added_unknown, (&readable, &[], &[])],
+            &[700],
+            None,
+        ),
+        (
+            &[removal, added_unknown, (&readable, &[], &[])],
+            &[700],
+            None,
+        ),
+        (&[modified, added_unknown, removal], &[], None),
+        (
+            &[removal, added_unknown, (&[("t-1", "12.345")], &[], &[])],
+            &[],
+            Some(("t-1", "more_than_two_decimals")),
+        ),
+    ];
+    for (pages, counted, refusal) in cases {
+        let setup = setup();
+        setup.sync_pages(&[(&[("t-1", "5.00")], &[], &[])], 0).await;
+        let applied = setup.sync_pages(pages, 1).await;
+        assert_eq!(setup.counted(), counted, "{pages:?}");
+        let refused = usize::from(refusal.is_some());
+        assert_eq!(
+            (applied.refused, applied.unknown_account),
+            (refused, refused),
+            "{pages:?}"
+        );
+        assert_eq!(refusals(setup.path()).len(), refused, "{pages:?}");
+        let open = refusal.map(|(id, reason)| (id.to_owned(), reason.to_owned()));
+        assert_eq!(setup.open_refusals(), Vec::from_iter(open), "{pages:?}");
+    }
+}
+
+/// A page that removes a purchase and also sends it for an unknown account only removes it: the copy is not listed.
+#[tokio::test]
+async fn inside_one_page_a_removal_wins_over_a_copy_for_an_unknown_account() {
+    let setup = setup();
+    setup.sync_pages(&[(&[("t-1", "5.00")], &[], &[])], 0).await;
+    let page: Lists<'_> = (&[("t-1", UNKNOWN)], &[("t-1", UNKNOWN)], &["t-1"]);
+    let applied = setup.sync_pages(&[page], 1).await;
+    assert_eq!((applied.removed, applied.refused), (1, 0));
+    assert_eq!(applied.unknown_account, 0);
+    assert_eq!(setup.counted(), [0; 0]);
+    assert_eq!(setup.open_refusals(), []);
+}
+
+/// A page that sends a purchase for a known and for an unknown account is read from the later of the two copies.
+#[tokio::test]
+async fn inside_one_page_the_later_of_a_known_and_an_unknown_account_decides() {
+    let known = [("t-1", "6.00")];
+    let unknown = [("t-1", UNKNOWN)];
+    let cases: [(Lists<'_>, &[i64], usize); 2] = [
+        ((&known, &unknown, &[]), &[500], 1),
+        ((&unknown, &known, &[]), &[600], 0),
+    ];
+    for (page, counted, refused) in cases {
+        let setup = setup();
+        setup.sync_pages(&[(&[("t-1", "5.00")], &[], &[])], 0).await;
+        let applied = setup.sync_pages(&[page], 1).await;
+        assert_eq!(setup.counted(), counted, "{page:?}");
+        assert_eq!(
+            (applied.refused, applied.unknown_account),
+            (refused, refused),
+            "{page:?}"
+        );
+        assert_eq!(setup.open_refusals().len(), refused, "{page:?}");
+    }
+}
+
+/// Inside one page a removal wins over every copy of its identifier, a modified copy over an added one, and the last of a readable and a refused copy decides whether the refusal is kept.
+#[tokio::test]
+async fn inside_one_page_the_bank_s_latest_word_on_an_identifier_decides() {
+    let setup = setup();
+    let page: Lists<'_> = (
+        &[
+            ("t-removed", "12.345"),
+            ("t-both", "9.00"),
+            ("t-later", "12.345"),
+            ("t-later", "1.00"),
+            ("t-earlier", "2.00"),
+            ("t-modified", "12.345"),
+        ],
+        &[
+            ("t-earlier", "12.345"),
+            ("t-modified", "3.00"),
+            ("t-both", "4.00"),
+            ("t-gone", "5.00"),
+        ],
+        &["t-removed", "t-gone"],
+    );
+    let applied = setup.sync_pages(&[page], 0).await;
+    assert_eq!((applied.added, applied.refused), (4, 1));
+    let mut counted = setup.counted();
+    counted.sort_unstable();
+    assert_eq!(counted, [100, 200, 300, 400]);
+    assert_eq!(
+        setup.open_refusals(),
+        [("t-earlier".to_owned(), "more_than_two_decimals".to_owned())]
+    );
+}
+
+/// A copy for an unknown account and a refused copy of one identifier: whichever the bank sent last is the one refusal kept, inside one page and across two.
+#[tokio::test]
+async fn the_last_of_an_unknown_account_copy_and_a_refused_copy_is_the_one_kept() {
+    let unknown = ("t-x", "1.00");
+    let refused = ("t-x", "12.345");
+    let cases = [
+        (vec![vec![unknown, refused]], "more_than_two_decimals"),
+        (vec![vec![refused, unknown]], "unknown_account"),
+        (vec![vec![unknown], vec![refused]], "more_than_two_decimals"),
+        (vec![vec![refused], vec![unknown]], "unknown_account"),
+    ];
+    for (pages, reason) in cases {
+        let setup = setup();
+        let replies = (1..)
+            .zip(&pages)
+            .map(|(number, added)| {
+                let next = format!("cursor-{number}");
+                let page = page_of(added, &[], &[], &next, number < pages.len());
+                Reply::ok(page.replace(
+                    r#""account-checking-1", "amount": 1.00"#,
+                    r#""account-new-7", "amount": 1.00"#,
+                ))
+            })
+            .collect();
+        let (report, _) = setup.sync(replies, 0).await;
+        let Outcome::Synced { applied, .. } = report.outcome else {
+            panic!("{report:?}");
+        };
+        assert_eq!(
+            (applied.refused, applied.unknown_account),
+            (1, 1),
+            "{pages:?}: the copy for an unknown account is counted, whichever refusal is kept"
+        );
+        assert_eq!(setup.counted(), [0; 0], "{pages:?}");
+        assert_eq!(
+            setup.open_refusals(),
+            [("t-x".to_owned(), reason.to_owned())],
+            "{pages:?}"
+        );
+    }
 }
 
 #[tokio::test]
