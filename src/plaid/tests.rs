@@ -105,6 +105,8 @@ pub(crate) struct Reply {
     location: Option<String>,
     /// How long the stand-in waits before it answers.
     delay: Duration,
+    /// What the stand-in waits for before it answers.
+    gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Reply {
@@ -118,6 +120,7 @@ impl Reply {
             body: body.into(),
             location: None,
             delay: Duration::ZERO,
+            gate: None,
         }
     }
 
@@ -127,12 +130,21 @@ impl Reply {
             body: String::new(),
             location: Some(location),
             delay: Duration::ZERO,
+            gate: None,
         }
     }
 
     /// The same reply, sent `delay` after its request arrived.
     pub(crate) fn after(self, delay: Duration) -> Self {
         Self { delay, ..self }
+    }
+
+    /// The same reply, sent once `gate` is notified.
+    pub(crate) fn once(self, gate: &Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            gate: Some(Arc::clone(gate)),
+            ..self
+        }
     }
 }
 
@@ -205,6 +217,9 @@ async fn answering<F: Future<Output = ()> + Send + 'static>(
 
 async fn answer(stream: &mut tokio::net::TcpStream, reply: &Reply) {
     tokio::time::sleep(reply.delay).await;
+    if let Some(gate) = &reply.gate {
+        gate.notified().await;
+    }
     let mut head = format!(
         "HTTP/1.1 {} Reply\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
         reply.status,

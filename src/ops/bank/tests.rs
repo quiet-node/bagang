@@ -1081,6 +1081,73 @@ async fn remove_of_a_connection_that_is_not_what_the_owner_was_shown_is_refused_
     assert_eq!(batches(&setup.path).len(), 1);
 }
 
+/// What a restore can put under the number of a connection while Plaid is asked to remove it.
+#[tokio::test]
+async fn a_removal_marks_only_the_connection_plaid_removed_when_a_restore_comes_in_between() {
+    for (restored, code) in [
+        ("another bank", Some("connection_replaced")),
+        ("no connection", Some("connection_replaced")),
+        ("the same bank with fewer accounts", None),
+    ] {
+        let setup = setup();
+        let folder = setup.path.with_file_name("saved");
+        let saved = async |minute: i64| {
+            let at = now() + jiff::SignedDuration::from_mins(minute);
+            setup.database.backup(&folder, at).await.unwrap()
+        };
+        let restore = async |backup: &std::path::Path, minute: i64| {
+            let at = now() + jiff::SignedDuration::from_mins(minute);
+            let lost = [ConnectionId(1)];
+            let restoring = setup.database.restore(backup, &folder, None, &lost, at);
+            restoring.await.unwrap();
+        };
+        let empty = saved(1).await;
+        let other = add_connection(&setup.path, "item-other", "sentinel-other-token");
+        add_account(&setup.path, other, "account-other");
+        let with_other = saved(2).await;
+        restore(&empty, 3).await;
+        let connection = add_connection(&setup.path, "item-shown", ACCESS_TOKEN);
+        assert_eq!(connection, other, "the number is used again");
+        add_account(&setup.path, connection, "account-shown");
+        let with_shown = saved(4).await;
+        add_account(&setup.path, connection, "account-added");
+        let backup = match restored {
+            "another bank" => with_other,
+            "no connection" => empty,
+            _ => with_shown,
+        };
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let fake = serve(vec![Reply::ok(fixture("item_remove.json")).once(&gate)]).await;
+        let bank = bank_of(&fake);
+        let meanwhile = async {
+            while fake.received() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            restore(&backup, 5).await;
+            let before = (account_rows(&setup.path), batches(&setup.path).len());
+            gate.notify_one();
+            before
+        };
+        let (removed, before) = tokio::join!(setup.remove(&bank, connection), meanwhile);
+        assert_eq!(fake.requests()[0].body["access_token"], ACCESS_TOKEN);
+        match code {
+            Some(code) => {
+                assert_eq!(removed.unwrap_err().code(), code, "{restored}");
+                let after = (account_rows(&setup.path), batches(&setup.path).len());
+                assert_eq!(after, before, "{restored}: nothing changes");
+            }
+            None => {
+                assert!(removed.unwrap().removed, "{restored}");
+                assert!(account_rows(&setup.path).iter().all(|account| account.3));
+            }
+        }
+        if restored == "another bank" {
+            assert_eq!(stored_connection(&setup.path, other).removed_at, None);
+        }
+    }
+}
+
 #[tokio::test]
 async fn remove_of_a_connection_plaid_no_longer_knows_still_marks_it_removed() {
     let setup = setup();
