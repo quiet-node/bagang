@@ -21,6 +21,7 @@
 - **Amended:** 2026-12-26, the macOS tests return to the required check, as decided on 2026-12-22: it runs the tests on Linux and macOS again, and the nightly run and the release's macOS tests stay (decisions 22, 25 and 28, Consequences) (#351)
 - **Amended:** 2026-12-26, an edit of a pull request's title or description starts no test and no coverage run, and the check `fail before pass`, now the second required check, runs in its own workflow (decisions 22, 25 and 27, [ADR-0021](0021-gates-and-harness-build-order.md) decision 7; ticket #446)
 - **Amended:** 2026-12-26, the open ticket #477 does not stop a release either: the owner's decision of that date on counting bugs that the first bank cannot reach covers it (decision 29) (#474)
+- **Amended:** 2026-12-28, by the owner's decision in chat on that date, pull requests run no macOS tests: they run on the default branch after each merge, each night and before each release (decisions 22 and 25, Consequences, #528)
 
 ## Context
 
@@ -66,7 +67,7 @@ The tests that these decisions require are listed in `.github/required-tests.txt
 
 ### CI machines
 
-22. **The check `required` runs the tests on Linux and on macOS. The macOS tests also run each night and at a release.** macOS runs the full-flush path that Linux does not have ([ADR-0011](0011-database-access.md)). From 2026-12-22 until the pull request of ticket #351 switched the job back on, by the owner's decision in chat, no pull request ran a macOS job, because GitHub's macOS runners were often never assigned and the wait blocked pull requests. Before work with a real bank starts, every pull request runs the tests on macOS again, as that decision said (ticket #351), and `required` fails when the macOS tests fail or are cancelled. `nightly-macos.yml` still runs the tests on the default branch each night and on demand, and the release workflow still runs them on macOS at the tagged commit before it builds the macOS program, so no macOS program is released from a commit without a green macOS test run. A failure the macOS tests show on a pull request is fixed in its own ticket. A macOS job that no runner picks up is re-run by hand; it is never skipped. An edit of a pull request's title or description starts no test and no coverage run: the result of the last push stays, and it still decides whether the pull request can merge ([ADR-0021](0021-gates-and-harness-build-order.md) decision 7).
+22. **The check `required` runs the tests on Linux only for a pull request, and on Linux and on macOS on the default branch. The macOS tests also run each night and at a release.** macOS runs the full-flush path that Linux does not have ([ADR-0011](0011-database-access.md)). By the owner's decision in chat on 2026-12-28, pull requests run no macOS tests, because GitHub often assigns no macOS runner and the wait blocks merges; they run on the default branch after each merge, and `required` fails there when they fail or are cancelled. A run started by hand runs them too. When the macOS test on the default branch fails, the next merge is the pull request that repairs it, and no version tag is made before it is green. A macOS job that no runner picks up has not failed: it is run again, never skipped. `nightly-macos.yml` still runs the tests on the default branch each night and on demand, and the release workflow still runs them on macOS at the tagged commit before it builds the macOS program, so no macOS program is released from a commit without a green macOS test run. An edit of a pull request's title or description starts no test and no coverage run: the result of the last push stays, and it still decides whether the pull request can merge ([ADR-0021](0021-gates-and-harness-build-order.md) decision 7).
 23. **The Linux ARM build runs at release** ([ADR-0022](0022-release-pipeline.md)).
 
 ### Coverage
@@ -79,7 +80,7 @@ The tests that these decisions require are listed in `.github/required-tests.txt
     1. The implementation is complete, and the fast checks and the targeted tests for the new code pass.
     2. For a pull request that closes a milestone ticket ([ADR-0021](0021-gates-and-harness-build-order.md) decision 12), the owner has tried the change in a trial worktree at the head commit and confirmed that it works.
     3. The required tests for the areas it touches, and the coverage, are added to the same pull request.
-    4. Both required checks of [ADR-0021](0021-gates-and-harness-build-order.md) decision 7 pass (`required` runs the tests on Linux and on macOS, decision 22), or, for a pull request that changes no product code, the recorded stand-in of decision 27 exists.
+    4. Both required checks of [ADR-0021](0021-gates-and-harness-build-order.md) decision 7 pass (`required` runs the tests as decision 22 says), or, for a pull request that changes no product code, the recorded stand-in of decision 27 exists.
     5. The owner approves after the last push ([ADR-0021](0021-gates-and-harness-build-order.md), decisions 10 to 12). Deferred until the repository is public; until then, the merge rules of ADR-0021 decision 21 apply.
     6. A review round that ended clean is recorded on the pull request ([ADR-0027](0027-pull-request-review.md)). For product code the review runs after item 3, and also after item 2 for a pull request that closes a milestone ticket; for a pull request with no product code it runs once CI is green, or its recorded stand-in (decision 27) exists (ADR-0027 decision 13).
 26. **A test-first area is the exception.** Its tests are written before its code and are in the pull request before the review runs and, for a milestone ticket, when the owner tries the change.
@@ -113,7 +114,7 @@ The tests that these decisions require are listed in `.github/required-tests.txt
 - The upgrade test grows by one stored database with each release.
 - Recorded Plaid responses can fall behind Plaid's real answers. The Sandbox workflow is how the owner finds out.
 - A pull request can fail the check `required` on coverage until its tests are added. That is expected while the change is built with fast checks.
-- The check `required` waits for the Linux and the macOS machine. When GitHub assigns no macOS runner, a pull request waits until the job is re-run.
+- A pull request waits for no macOS machine. A failure that only macOS shows is found on the default branch after the merge, not before it.
 
 ## Open items
 
