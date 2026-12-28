@@ -2752,31 +2752,47 @@ async fn a_sign_in_is_not_exchanged_while_the_bank_of_a_connection_cannot_be_rea
 
 #[tokio::test]
 async fn a_sign_in_is_not_exchanged_while_the_bank_of_a_connection_cannot_be_recorded() {
-    let (captured, _guard) = capture();
-    let setup = setup();
-    setup.unnamed_connection();
-    rusqlite::Connection::open(&setup.path)
-        .unwrap()
-        .execute_batch(
-            "CREATE TRIGGER refuse_banks BEFORE UPDATE OF provider_institution ON provider_connections
-             BEGIN SELECT RAISE(ABORT, 'refused'); END",
-        )
-        .unwrap();
-    let (_, asked) = setup
-        .second_sign_in(vec![connected(), healthy()], &[("waiting", false)])
-        .await;
-    assert_eq!(asked[..2], ["/link/token/get", "/item/get"]);
-    assert!(!asked.contains(&"/item/public_token/exchange".to_owned()));
-    let logged = captured.text();
-    let line = logged
-        .lines()
-        .find(|line| line.contains("the bank of a connection could not be recorded"));
-    assert!(
-        line.is_some_and(|line| line.contains("connect_bank") && line.contains("waits")),
-        "{logged}"
-    );
-    assert!(!logged.contains("a sync could not be saved"), "{logged}");
-    assert!(!logged.contains("sentinel"), "{logged}");
+    // The write that fails, what Plaid says of the unnamed connection, and the line logged.
+    for (column, state, line) in [
+        (
+            "provider_institution",
+            healthy as fn() -> Reply,
+            "the bank of a connection could not be recorded",
+        ),
+        (
+            "removed_at",
+            || Reply::status(400, fixture("error_item_not_found.json")),
+            "a connection gone at Plaid could not be removed here",
+        ),
+    ] {
+        let (captured, _guard) = capture();
+        let setup = setup();
+        setup.unnamed_connection();
+        rusqlite::Connection::open(&setup.path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse_banks BEFORE UPDATE OF {column} ON provider_connections
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END"
+            ))
+            .unwrap();
+        // The watcher runs past the failed write, so an exchange that follows it would be asked.
+        let (_, asked) = setup
+            .second_sign_in(
+                vec![connected(), state(), connected(), state()],
+                &[("waiting", false)],
+            )
+            .await;
+        assert_eq!(asked[..2], ["/link/token/get", "/item/get"]);
+        assert!(!asked.contains(&"/item/public_token/exchange".to_owned()));
+        let logged = captured.text();
+        let found = logged.lines().find(|logged| logged.contains(line));
+        assert!(
+            found.is_some_and(|found| found.contains("connect_bank") && found.contains("waits")),
+            "{logged}"
+        );
+        assert!(!logged.contains("a sync could not be saved"), "{logged}");
+        assert!(!logged.contains("sentinel"), "{logged}");
+    }
 }
 
 #[tokio::test]
