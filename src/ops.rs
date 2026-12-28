@@ -369,9 +369,15 @@ pub(crate) enum OpError {
     /// No file import has this identifier.
     #[error("no file import has this identifier")]
     ImportNotFound,
-    /// The file named for an import cannot be read: it does not exist, is a folder, or the engine may not read it.
+    /// The file named for an import cannot be read: it does not exist, or the engine may not read it.
     #[error("the file {} cannot be read", file.display())]
     FileUnreadable { file: PathBuf },
+    /// The path named for an import is not a regular file (ADR-0024 decision 19).
+    #[error("{} is not a regular file, so it was not read and nothing was stored", file.display())]
+    FileNotRegular { file: PathBuf },
+    /// The file named for an import holds more than the maximum (ADR-0024 decision 19).
+    #[error("the file {} is larger than 64 MB (64,000,000 bytes), the most an import reads; nothing was stored", file.display())]
+    FileTooLarge { file: PathBuf },
     /// The whole file is refused before any row is read, such as a file that is not OFX (ADR-0024 decisions 11 and 17).
     #[error("the file cannot be imported: {reason}")]
     FileRefused { reason: String },
@@ -637,6 +643,8 @@ impl OpError {
             Self::AccountClosed => "account_closed",
             Self::PlaidOnly => "plaid_only",
             Self::FileUnreadable { .. } => "file_unreadable",
+            Self::FileNotRegular { .. } => "file_not_regular",
+            Self::FileTooLarge { .. } => "file_too_large",
             Self::ImportNotFound => "import_not_found",
             Self::FileRefused { .. } => "file_refused",
             Self::AccountConnected => "account_connected",
@@ -768,6 +776,12 @@ impl OpError {
             Self::ImportNotFound => "use the import identifier that the import's answer gave",
             Self::FileUnreadable { .. } => {
                 "name a file the engine can read, by its path; the engine runs as your user"
+            }
+            Self::FileNotRegular { .. } => {
+                "name the file downloaded from the bank itself, not a folder, a device, or a pipe"
+            }
+            Self::FileTooLarge { .. } => {
+                "check that this is the file downloaded from the bank; if it is, download shorter periods, such as one year each, and import each file"
             }
             Self::FileRefused { .. } => {
                 "nothing was stored; download the statement from the bank again as an OFX or QFX file that holds one account"

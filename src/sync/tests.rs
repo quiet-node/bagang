@@ -1774,3 +1774,190 @@ async fn a_connection_a_restore_brought_back_is_removed_again_when_the_provider_
         "only the pending purchase ends"
     );
 }
+
+/// The `/item/get` answer of the healthy fixture, with `status` as given, or without one.
+fn item_get_with_status(status: Option<serde_json::Value>) -> Reply {
+    let mut body: serde_json::Value =
+        serde_json::from_str(&fixture("item_get_healthy.json")).unwrap();
+    match status {
+        Some(status) => body["status"] = status,
+        None => drop(body.as_object_mut().unwrap().remove("status")),
+    }
+    Reply::ok(body.to_string())
+}
+
+/// The `/item/get` answer when Plaid last reached the bank at `time`.
+fn item_get_reached(time: impl Into<serde_json::Value>) -> Reply {
+    item_get_with_status(Some(
+        serde_json::json!({"transactions": {"last_successful_update": time.into(), "last_failed_update": null}}),
+    ))
+}
+
+/// When Plaid last reached the bank of the setup's account, as the status shows it.
+async fn reached_in_status(setup: &Setup) -> serde_json::Value {
+    let caller = Caller::Agent(Agent {
+        id: KeyId(1),
+        name: "reader".to_owned(),
+        kind: KeyKind::ReadOnly,
+    });
+    let status = accounts_and_sync_status(
+        &setup.database,
+        caller,
+        SyncStatusRequest::default(),
+        true,
+        at(1),
+    )
+    .await
+    .unwrap();
+    let answer = serde_json::to_value(&status).unwrap();
+    answer["accounts"][0]["connection"]["provider_reached_at"].clone()
+}
+
+#[tokio::test]
+async fn a_sync_stores_when_plaid_last_reached_the_bank_from_the_one_state_read_it_makes() {
+    let setup = setup();
+    assert_eq!(reached_in_status(&setup).await, serde_json::Value::Null);
+    for (minute, time) in [(0, "2025-12-06T01:00:00Z"), (1, "2025-12-06T05:00:00Z")] {
+        let (report, fake) = setup
+            .poll_once(
+                vec![page("first_loading.json"), item_get_reached(time)],
+                minute,
+            )
+            .await;
+        assert!(!report.failed(), "{}", report.summary());
+        let paths: Vec<_> = fake
+            .requests()
+            .into_iter()
+            .map(|request| request.path)
+            .collect();
+        assert_eq!(paths, ["/transactions/sync", "/item/get"]);
+        assert_eq!(reached_in_status(&setup).await, time);
+    }
+}
+
+#[tokio::test]
+async fn without_a_readable_time_the_stored_one_stays_and_the_sync_succeeds() {
+    let stored = "2025-12-06T01:00:00Z";
+    let unreadable = "the time Plaid last reached a bank could not be read";
+    for (state, line) in [
+        (item_get_reached(serde_json::Value::Null), None),
+        (item_get_with_status(Some(serde_json::json!({}))), None),
+        (item_get_with_status(Some(serde_json::Value::Null)), None),
+        (item_get_with_status(None), None),
+        (item_get_reached("2025-12-07T01:00:00"), Some(unreadable)),
+        (
+            Reply::status(500, "{\"error_code\":\"INTERNAL_SERVER_ERROR\"}"),
+            Some("a connection's state could not be read"),
+        ),
+    ] {
+        let setup = setup();
+        setup
+            .poll_once(
+                vec![page("first_loading.json"), item_get_reached(stored)],
+                0,
+            )
+            .await;
+        let (captured, _guard) = capture();
+        let (report, _) = setup
+            .poll_once(vec![page("history_complete.json"), state], 1)
+            .await;
+        assert!(!report.failed(), "{}", report.summary());
+        assert_eq!(reached_in_status(&setup).await, stored);
+        let log = captured.text();
+        match line {
+            Some(line) => assert!(log.contains(line), "{line} missing in: {log}"),
+            None => assert!(!log.contains(unreadable), "{log}"),
+        }
+        assert!(!log.contains("2025-12-07"), "the value is logged: {log}");
+    }
+}
+
+#[tokio::test]
+async fn a_consent_end_and_a_reached_time_are_stored_even_when_the_other_cannot_be_read() {
+    let consent = "2025-12-15T00:00:00Z";
+    let reached = "2025-12-06T01:00:00Z";
+    for (sent_consent, sent_reached, expected) in [
+        (
+            consent,
+            "not a time",
+            (consent.into(), serde_json::Value::Null),
+        ),
+        (
+            "not a time",
+            reached,
+            (serde_json::Value::Null, reached.into()),
+        ),
+    ] {
+        let setup = setup();
+        let mut body: serde_json::Value =
+            serde_json::from_str(&fixture("item_get_healthy.json")).unwrap();
+        body["item"]["consent_expiration_time"] = sent_consent.into();
+        body["status"]["transactions"]["last_successful_update"] = sent_reached.into();
+        setup
+            .poll_once(
+                vec![page("first_loading.json"), Reply::ok(body.to_string())],
+                0,
+            )
+            .await;
+        assert_eq!(
+            (
+                consent_in_status(&setup, 0).await.0,
+                reached_in_status(&setup).await
+            ),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reached_time_is_stored_only_on_the_live_connection_it_was_read_for() {
+    let setup = setup();
+    let record = async |item: &str, minute| {
+        setup
+            .database
+            .record_provider_reached(setup.connection, item.to_owned(), at(minute))
+            .await
+            .unwrap()
+            .unwrap();
+        reached_in_status(&setup).await
+    };
+    let first = serde_json::json!(at(1));
+    assert_eq!(record("item-1", 1).await, first);
+    assert_eq!(record("item-2", 2).await, first, "another item");
+    setup
+        .database
+        .remove_connection(setup.connection, at(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record("item-1", 3).await, first, "a removed connection");
+}
+
+#[tokio::test]
+async fn a_reached_time_that_cannot_be_saved_is_logged_and_leaves_the_sync_and_the_consent_end_alone()
+ {
+    let setup = setup();
+    rusqlite::Connection::open(setup.path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_time BEFORE UPDATE OF provider_reached_at ON provider_connections
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    let (captured, _guard) = capture();
+    let (report, _) = setup
+        .poll_once(
+            vec![
+                page("first_loading.json"),
+                item_get_with_consent(Some("2025-12-15T00:00:00Z")),
+            ],
+            0,
+        )
+        .await;
+    assert!(!report.failed(), "{}", report.summary());
+    assert_eq!(reached_in_status(&setup).await, serde_json::Value::Null);
+    assert_eq!(consent_in_status(&setup, 0).await.0, "2025-12-15T00:00:00Z");
+    let log = captured.text();
+    let line = "the time Plaid last reached a bank could not be recorded";
+    assert!(log.contains(line), "{line} missing in: {log}");
+}

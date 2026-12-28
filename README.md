@@ -182,7 +182,7 @@ bagang sync-status --owner
 You see one long line. For each account it holds a part like this one:
 
 ```json
-"connection":{"id":1,"last_ok_at":"2026-12-24T11:05:09.120Z","error":null,"initial_import_running":false,"needs_repair":false,"not_updating_warning":null,"consent_expires_at":null,"consent_warning":null,"removed_at":null}
+"connection":{"id":1,"last_ok_at":"2026-12-24T11:05:09.120Z","error":null,"initial_import_running":false,"needs_repair":false,"provider_reached_at":"2026-12-24T09:41:37Z","not_updating_warning":null,"consent_expires_at":null,"consent_warning":null,"removed_at":null}
 ```
 
 | Field | What it means |
@@ -192,7 +192,8 @@ You see one long line. For each account it holds a part like this one:
 | `initial_import_running` | `true` while older purchases are still coming in. Totals can be too low until it is `false`. |
 | `error` | Why the last read failed, or `null`. The engine tries again by itself after 15 minutes, but not while `needs_repair` is `true`. |
 | `needs_repair` | `true` means the bank wants you to sign in again: see step 8. |
-| `not_updating_warning` | Why the bank is no longer read, or `null`: no Plaid keys are stored, the bank needs a new sign-in, or no read has worked in the last 24 hours. Totals can then be too low. |
+| `provider_reached_at` | When Plaid last reached the bank, whether or not there was anything new. `null` means Plaid has not said, so it is not known. |
+| `not_updating_warning` | Why the data can be old, or `null`: no Plaid keys are stored, the bank needs a new sign-in, no read has worked in the last 24 hours, or Plaid itself has not reached the bank in the last 48 hours. Totals can then be too low. |
 
 After the first import, the engine reads the bank about every 4 hours. The other fields are in [What sync-status shows](docs/owner-guide.md#what-sync-status-shows).
 

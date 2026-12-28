@@ -12,12 +12,13 @@
 - **Amended:** 2026-12-22, by the owner's decision in chat on 2026-12-22 version one takes accounts and transactions only from Plaid: importing a file and creating an account by hand are to be switched off, and their code is kept ("Version one" below; decisions 13 and 16) ([#323](https://github.com/quiet-node/bagang/issues/323))
 - **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 a closed account is reopened when a bank's account continues it, by the engine's rule or the owner's answer ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 5; decision 13) ([#376](https://github.com/quiet-node/bagang/issues/376))
 - **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 the bank, through Plaid, is the one source of truth, so the owner's duplicate mark and its separation are removed, and an exclusion is no longer refused with `exclusion_leaves_uncounted` (decision 14) ([#371](https://github.com/quiet-node/bagang/issues/371))
+- **Amended:** 2026-12-28, an import reads only a regular file of at most 64 MB (decision 19) ([#320](https://github.com/quiet-node/bagang/issues/320))
 
 ## Version one
 
 Version one takes accounts and transactions only from Plaid, by the owner's decision in chat on 2026-12-22 ([#323](https://github.com/quiet-node/bagang/issues/323)).
 
-- **Switched off ([#324](https://github.com/quiet-node/bagang/issues/324)).** Importing a file and creating an account by hand (decisions 1 to 12, 17 and 18). Each of these commands is refused with the code `plaid_only`, and nothing is stored. The code is kept, and those decisions describe it for when it is switched on again.
+- **Switched off ([#324](https://github.com/quiet-node/bagang/issues/324)).** Importing a file and creating an account by hand (decisions 1 to 12 and 17 to 19). Each of these commands is refused with the code `plaid_only`, and nothing is stored. The code is kept, and those decisions describe it for when it is switched on again.
 - **Still in force.** Listing and closing accounts (decision 13), and excluding an earlier import and undoing that (decisions 14 and 16). An import made earlier stays counted until the owner excludes it.
 - **Which account a purchase belongs to** is settled by [ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 5 and [ADR-0023](0023-data-model-and-money-rules.md) decision 1.
 
@@ -75,6 +76,13 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 
     A date that does not exist, such as `2026-02-30`, makes its row unreadable. A two-digit year is not accepted, because its century would be a guess.
 
+### The file an import reads
+
+19. **An import reads only a regular file of at most 64 MB, which is 64,000,000 bytes.** A file that holds more is refused with the code `file_too_large`. Anything else than a regular file, such as a folder, a device, or a named pipe, is refused with `file_not_regular`. Nothing is stored in either case. A symbolic link is followed, and what it names is judged.
+    - **The value.** It is a technical value. The heavy user of [ADR-0002](0002-sqlite-storage.md) has 300 transactions per account each month, so 72,000 in one account over 20 years. A sample row with every field that banks commonly fill takes 145 bytes in CSV, 283 in OFX 1, and 471 in an indented OFX 2 file. Those 72,000 transactions then take about 10, 20, and 34 MB. 64 MB leaves 888 bytes for each of them, nearly twice the largest sample. The whole file is held in memory while it is read, so the value is not set higher than this use needs.
+    - **The read enforces it.** The read stops one byte after the maximum, so a file that grows while it is read is refused too. The size a file states is never trusted, and no memory is set aside for it.
+    - **The open does not wait.** A named pipe that no program writes to would otherwise hold the import forever. The type is checked before the open, because opening a device can act on it, and again on the open file, because the path can name something else by then.
+
 ## Alternatives considered
 
 - **An OFX package from crates.io** (checked on 2026-12-09). `ofxy` is GPL-3.0-or-later, which [ADR-0020](0020-code-layout-and-rust-tools.md) decision 4 does not allow. `ofx-rs` (MIT, first released 2026-03-19) and `ofx-kit` (MIT, first released 2026-11-06) have two releases each and bring `rust_decimal`, `time`, and `quick-xml`: a decimal type beside the engine's one cents type ([ADR-0023](0023-data-model-and-money-rules.md) decision 26), a second date library beside jiff, and an XML reader. The engine needs five fields of one aggregate, so its own reader is smaller to check than any of them.
@@ -95,6 +103,7 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 
 ## Consequences
 
+- The owner downloads a history larger than 64 MB as shorter periods and imports each file.
 - The owner states the CSV layout of each bank once per command. A mistake in the layout shows as a refusal or as amounts with the wrong sign, which exclusion repairs.
 - One bad row blocks the whole file until the file is fixed.
 - A bank file with a line end inside a quoted field is refused, and the owner edits it.
