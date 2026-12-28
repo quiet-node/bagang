@@ -312,7 +312,7 @@ pub(crate) async fn check_remove_connection(
         .ok_or(OpError::ConnectionNotFound)
 }
 
-/// Removes `request.connection`: Plaid's remove call first, then one owner batch that marks the connection removed at `now`, so polling it stops, ends its links to pending transactions, and closes its accounts, whose links to posted transactions stay live (ADR-0013 decision 13). A connection Plaid no longer knows is still marked removed; any other failure at Plaid changes nothing. Removing a removed connection calls nothing and changes nothing. An owner command; it cannot be undone. It refuses a connection that is no longer what `request.shown` says, before it calls Plaid.
+/// Removes `request.connection`: Plaid's remove call first, then one owner batch that marks the connection removed at `now`, so polling it stops, ends its links to pending transactions, and closes its accounts, whose links to posted transactions stay live (ADR-0013 decision 13). A connection Plaid no longer knows is still marked removed; any other failure at Plaid changes nothing. Removing a removed connection calls nothing and changes nothing. An owner command; it cannot be undone. It refuses a connection that is no longer what `request.shown` says, before it calls Plaid, and marks nothing when a restore put another connection in its place during that call.
 pub(crate) async fn remove_connection(
     database: &Database,
     caller: Caller,
@@ -347,7 +347,7 @@ pub(crate) async fn remove_connection(
         Err(error) => return Err(plaid_failure(error, "remove_connection")),
     }
     let removed = database
-        .remove_connection(connection, now)
+        .remove_item(connection, held.provider_item, now)
         .await
         .map_err(gone)??;
     Ok(RemovedConnection { removed })

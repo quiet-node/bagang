@@ -156,6 +156,7 @@ fn every_error() -> Vec<OpError> {
             connection: ConnectionId(3),
         },
         OpError::ConnectionNotFound,
+        OpError::ConnectionReplaced,
         OpError::ConnectionRemoved,
         OpError::AccountOfAnotherBank,
         OpError::AccountReportedAlready,
@@ -323,6 +324,7 @@ fn every_error() -> Vec<OpError> {
             | OpError::SignInAnswersInvalid => {}
             OpError::BankAlreadyConnected { .. }
             | OpError::ConnectionNotFound
+            | OpError::ConnectionReplaced
             | OpError::ConnectionRemoved
             | OpError::AccountOfAnotherBank
             | OpError::AccountReportedAlready
@@ -407,6 +409,7 @@ fn codes_are_stable() {
             "category_request_waiting",
             "connection_not_found",
             "connection_removed",
+            "connection_replaced",
             "currency_not_usd",
             "database_newer",
             "disk_full",

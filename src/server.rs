@@ -403,6 +403,7 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::ConnectionNotFound
         | OpError::CategoryRequestNotFound { .. } => StatusCode::NOT_FOUND,
         OpError::ConnectionRemoved
+        | OpError::ConnectionReplaced
         | OpError::AccountOfAnotherBank
         | OpError::AccountReportedAlready
         | OpError::BankAccountChanged => StatusCode::CONFLICT,

@@ -463,6 +463,11 @@ pub(crate) enum OpError {
     /// No bank connection has this identifier.
     #[error("no bank connection has this identifier")]
     ConnectionNotFound,
+    /// Plaid removed the connection the owner confirmed, but a restore put another connection, or none, under its identifier meanwhile, so nothing was marked removed (ADR-0013 decision 13).
+    #[error(
+        "Plaid ended the bank connection that was shown, but a restore replaced the data meanwhile, so no connection was marked as removed here"
+    )]
+    ConnectionReplaced,
     /// The bank connection was removed, or Plaid no longer knows it, so it cannot be repaired (ADR-0013 decision 13).
     #[error("the bank connection was removed")]
     ConnectionRemoved,
@@ -670,6 +675,7 @@ impl OpError {
             Self::SignInAnswersInvalid => "sign_in_answers_invalid",
             Self::BankAlreadyConnected { .. } => "bank_already_connected",
             Self::ConnectionNotFound => "connection_not_found",
+            Self::ConnectionReplaced => "connection_replaced",
             Self::ConnectionRemoved => "connection_removed",
             Self::AccountOfAnotherBank => "account_of_another_bank",
             Self::AccountReportedAlready => "account_reported_already",
@@ -900,6 +906,9 @@ impl OpError {
             Self::ConnectionNotFound => {
                 "name a bank connection by the identifier bagang sync-status --owner shows for it"
             }
+            Self::ConnectionReplaced => {
+                "bagang sync-status --owner shows the bank connections the restored data holds; none of them was changed"
+            }
             Self::ConnectionRemoved => {
                 "a removed connection is not repaired, and its posted purchases stay counted; in this version totals can be wrong after the same bank is connected again"
             }
@@ -1058,6 +1067,7 @@ impl From<StorageError> for OpError {
             StorageError::AccountConnected => Self::AccountConnected,
             StorageError::SignInAnswersInvalid => Self::SignInAnswersInvalid,
             StorageError::ConnectionNotFound => Self::ConnectionNotFound,
+            StorageError::ConnectionReplaced => Self::ConnectionReplaced,
             StorageError::ConnectionRemoved => Self::ConnectionRemoved,
             StorageError::AccountOfAnotherBank => Self::AccountOfAnotherBank,
             StorageError::AccountReportedAlready => Self::AccountReportedAlready,

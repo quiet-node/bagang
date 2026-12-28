@@ -2221,18 +2221,20 @@ fn removing_a_connection_ends_its_waiting_repair_so_a_connect_can_start() {
 }
 
 #[test]
-fn removing_a_connection_that_does_not_exist_is_refused_and_saves_nothing() {
+fn removing_a_connection_that_does_not_exist_or_is_another_one_is_refused_and_saves_nothing() {
     let setup = setup();
-    let error = setup
-        .database
-        .remove_connection(ConnectionId(99), now(1))
-        .blocking_recv()
-        .unwrap()
-        .unwrap_err();
-    assert!(
-        matches!(error, crate::storage::StorageError::ConnectionNotFound),
-        "{error}"
-    );
+    for connection in [ConnectionId(99), setup.connection] {
+        let error = setup
+            .database
+            .remove_item(connection, "item-another".to_owned(), now(1))
+            .blocking_recv()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::storage::StorageError::ConnectionReplaced),
+            "{error}"
+        );
+    }
     assert_eq!(batches(path(&setup)).len(), 1);
 }
 

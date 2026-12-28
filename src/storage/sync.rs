@@ -102,9 +102,10 @@ pub(crate) struct PolledConnection {
     pub(crate) history_complete: bool,
 }
 
-/// A connection's access token, read for an owner command, and whether the connection was removed. Its `Debug` prints the token as `[redacted]`.
+/// A connection's access token, read for an owner command, the provider's identifier of the connection, and whether it was removed. Its `Debug` prints the token as `[redacted]`.
 #[derive(Debug)]
 pub(crate) struct ConnectionToken {
+    pub(crate) provider_item: String,
     pub(crate) access_token: Secret,
     pub(crate) removed: bool,
 }
@@ -181,12 +182,13 @@ impl Reader<'_> {
         Ok(self
             .conn
             .query_row(
-                "SELECT access_token, removed_at IS NOT NULL FROM provider_connections WHERE id = ?1",
+                "SELECT provider_item, access_token, removed_at IS NOT NULL FROM provider_connections WHERE id = ?1",
                 [id.0],
                 |row| {
                     Ok(ConnectionToken {
-                        access_token: Secret::new(row.get(0)?),
-                        removed: row.get(1)?,
+                        provider_item: row.get(0)?,
+                        access_token: Secret::new(row.get(1)?),
+                        removed: row.get(2)?,
                     })
                 },
             )
@@ -379,11 +381,32 @@ impl Database {
         receiver
     }
 
-    /// Removes a connection at the owner's command, in one owner batch that cannot be undone: marks it removed at `now`, so polling it stops, ends its links to pending transactions, which it can never post, and closes its accounts. Its links to posted transactions stay live, so its transactions stay counted (ADR-0013 decision 13). A waiting repair sign-in of the connection is cancelled, as bookkeeping in the same transaction. Returns false, and writes no batch, when it was already removed.
+    /// Removes a connection at the owner's command, in one owner batch that cannot be undone: marks it removed at `now`, so polling it stops, ends its links to pending transactions, which it can never post, and closes its accounts. Its links to posted transactions stay live, so its transactions stay counted (ADR-0013 decision 13). A waiting repair sign-in of the connection is cancelled, as bookkeeping in the same transaction. Returns false, and writes no batch, when it was already removed. The connection must still be `provider_item`: a restore can put another one, or none, under its identifier while the provider is asked to remove it.
+    pub(crate) fn remove_item(
+        &self,
+        connection: ConnectionId,
+        provider_item: String,
+        now: Timestamp,
+    ) -> Reply<Result<bool, StorageError>> {
+        // Only the identity counts here: the provider has ended the connection, so an account added meanwhile must not keep it live.
+        self.remove_as_owner(connection, now, move |stored| stored == provider_item)
+    }
+
+    /// [`Database::remove_item`] for a test that names the connection by its identifier.
+    #[cfg(test)]
     pub(crate) fn remove_connection(
         &self,
         connection: ConnectionId,
         now: Timestamp,
+    ) -> Reply<Result<bool, StorageError>> {
+        self.remove_as_owner(connection, now, |_| true)
+    }
+
+    fn remove_as_owner(
+        &self,
+        connection: ConnectionId,
+        now: Timestamp,
+        still: impl FnOnce(String) -> bool + Send + 'static,
     ) -> Reply<Result<bool, StorageError>> {
         let batch = NewBatch {
             actor: Actor::Owner,
@@ -393,16 +416,16 @@ impl Database {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
             let written = journal::write_batch(conn, &batch, Mode::Save, |journal| {
-                let exists = journal
+                let stored = journal
                     .tx
                     .query_row(
-                        "SELECT 1 FROM provider_connections WHERE id = ?1",
+                        "SELECT provider_item FROM provider_connections WHERE id = ?1",
                         [connection.0],
-                        |_| Ok(()),
+                        |row| row.get(0),
                     )
                     .optional()?;
-                if exists.is_none() {
-                    return Err(StorageError::ConnectionNotFound);
+                if !stored.is_some_and(still) {
+                    return Err(StorageError::ConnectionReplaced);
                 }
                 journal.remove_connection(connection)
             });
