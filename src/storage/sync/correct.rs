@@ -101,13 +101,15 @@ struct Replaced {
     old: (Setter, Choice),
 }
 
-/// What a feed said of a purchase in one sync: its bank facts, or that it is gone.
+/// What a feed said of a purchase in one sync: its bank facts, that it is gone, or both.
 struct Statement {
     /// The time of the sync, which tells the reports that ended together.
     time: i64,
     batch: i64,
     reported: Reported,
     facts: Option<Facts>,
+    /// Whether the purchase is gone after the sync.
+    gone: bool,
 }
 
 /// What a feed said, with the account it belongs to after the correction.
@@ -473,7 +475,7 @@ impl History {
         if step.operation != Operation::ProviderSync.name() {
             return Ok(());
         }
-        let mut touched: BTreeSet<Reported> = step.before.into_keys().collect();
+        let mut touched: BTreeSet<Reported> = step.before.keys().cloned().collect();
         touched.extend(step.left.keys().cloned());
         for transaction in &step.changed {
             touched.extend(self.reports.get(transaction).into_iter().flatten().cloned());
@@ -493,8 +495,17 @@ impl History {
                 continue;
             }
             let itself = step.itself.get(&reported).copied();
+            // A link that this sync made and that the bank's own withdrawal ended: the sync sent the purchase and withdrew it. An older feed's link under the name only came along.
+            let sent_and_withdrawn = itself == Some(true)
+                && step.before.get(&reported) == Some(&None)
+                && !self.replaced(reported.0);
             // A report whose name the bank withdrew in this batch is live only because it came back along with another name of its purchase.
-            let stored = stored.filter(|_| itself != Some(true));
+            let stored = if sent_and_withdrawn {
+                let transaction = self.last.get(&reported);
+                transaction.and_then(|transaction| self.transactions.get(transaction))
+            } else {
+                stored.filter(|_| itself != Some(true))
+            };
             let facts = stored.map(facts).transpose()?;
             let name = (self.feeds[reported.0].0, reported.1.clone());
             let went_along = if facts.is_some() {
@@ -505,10 +516,11 @@ impl History {
             if went_along {
                 continue;
             }
-            let said = (reported.0, facts.clone());
+            let gone = sent_and_withdrawn || facts.is_none();
+            let said = (reported.0, facts.clone().filter(|_| !gone));
             let known = self.said.get(&name);
-            if known.map_or(facts.is_some(), |known| *known != said) {
-                if facts.is_none() && itself.is_none() {
+            if sent_and_withdrawn || known.map_or(!gone, |known| *known != said) {
+                if gone && itself.is_none() {
                     self.untold.insert(name.clone());
                 } else {
                     self.untold.remove(&name);
@@ -519,6 +531,7 @@ impl History {
                     batch: step.batch,
                     reported,
                     facts,
+                    gone,
                 });
             }
         }
@@ -1063,10 +1076,11 @@ impl Journal<'_> {
         let mut changed = BTreeSet::new();
         let mut held = Vec::new();
         let mut others = Vec::new();
+        let mut sent_and_withdrawn = Vec::new();
         let connection = sync[0].0.connection;
         let withdrawn = sync
             .iter()
-            .filter(|(.., statement)| statement.facts.is_none())
+            .filter(|(.., statement)| statement.gone)
             .map(|(.., statement)| statement.reported.1.as_str());
         for identifier in self.later_names_first(connection, withdrawn)? {
             if let Some(purchase) = self.withdraw(connection, identifier)? {
@@ -1082,6 +1096,10 @@ impl Journal<'_> {
                 account: account.0,
                 ..facts.clone()
             };
+            if statement.gone {
+                sent_and_withdrawn.push((*feed, identifier, facts));
+                continue;
+            }
             let known = self.held(feed.connection, None, identifier)?;
             if known.is_some_and(|known| known.removed_at.is_none()) {
                 held.push((*feed, identifier, facts));
@@ -1113,6 +1131,13 @@ impl Journal<'_> {
                     &mut Applied::default(),
                 )?;
             }
+        }
+        for (feed, identifier, facts) in sent_and_withdrawn {
+            let held = self
+                .held(feed.connection, Some(feed.account), identifier)?
+                .filter(|held| held.removed_at.is_none() || held.link.0 > start);
+            let earlier = self.earlier(feed, identifier, &facts)?;
+            self.keep_withdrawn(feed, identifier, held, earlier, &facts, &mut changed)?;
         }
         for purchase in &changed {
             self.settle_copies(purchase)?;
