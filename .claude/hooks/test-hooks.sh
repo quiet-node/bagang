@@ -1216,7 +1216,7 @@ bump
 export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 expect_no_build "git refuses the repository of another account" "dubious ownership"
 rm Cargo.toml
-expect_no_build "git refuses the repository of another account, and Cargo.toml is deleted" "git cannot list the changes: fatal: "
+expect_no_build "git refuses the repository of another account, and Cargo.toml is deleted" "dubious ownership"
 unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL
 # A repository inside src that the index holds blocks the stop in every state, and nothing starts in its folder.
 tracked="git tracks another repository in one of the folders it checks"

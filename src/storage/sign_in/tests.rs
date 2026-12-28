@@ -724,6 +724,29 @@ fn a_finished_repair_is_one_owner_batch_that_journals_it_and_keeps_the_token() {
 }
 
 #[test]
+fn finishing_a_repair_whose_sign_in_is_not_stored_changes_nothing() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let id = setup.repairing(connection);
+    // Everything but the identifier is that of the stored repair, so the identifier alone tells them apart.
+    let unknown = SignIn {
+        id: SignInId(99),
+        ..setup.read(id).unwrap()
+    };
+    let before = batches(&setup.path).len();
+    let end = setup
+        .database
+        .finish_repair_of(&unknown, at(7))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(end, RepairEnd::NotWaiting);
+    assert_eq!(batches(&setup.path).len(), before);
+    assert_eq!(repair_times(&setup.path, connection), (None, None));
+    assert_eq!(setup.read(id).unwrap().state, SignInState::Waiting);
+}
+
+#[test]
 fn a_repair_of_a_connection_removed_meanwhile_writes_no_batch() {
     let setup = setup();
     let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);

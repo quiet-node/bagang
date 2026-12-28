@@ -5,13 +5,13 @@ use super::refusals::{self, NewRefusal, Resolution};
 use super::rules::Setter;
 use super::undo::Category;
 use super::{AccountId, BatchId, CategoryId, Database, Reader, Reply, StorageError};
-use crate::plaid::{Changes, Environment, History, List};
+use crate::plaid::{Environment, History, Update};
 use crate::secret::Secret;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// Each posted transaction of account `?1`, with amount `?2` on posted date `?3`, that is not marked as a duplicate, with its category and each live link to it, or one row without a link when no source links it live.
 pub(super) const MATCH: &str = "SELECT links.id, links.provider_connection_id, links.provider_account, links.source_identifier,
@@ -212,12 +212,12 @@ impl Database {
     /// Applies one whole update from `connection` in one write transaction: the bank facts of the transactions the connection still links, then the removed transactions, then the added and modified ones matched or stored, then the links from posted to pending transactions, then the new bookmark and the history status (ADR-0013 decision 3). An update that changes nothing writes no batch, but its bookmark is still saved. Any failure saves nothing, the bookmark included.
     ///
     /// `provider_item` is the provider's identifier of the connection the update was fetched for, and `from` the bookmark the fetch began from. When the connection stored under `connection` is no longer that one, or its bookmark is no longer `from`, such as after a restore replaced the database while the update was fetched, nothing is saved, so no change is applied to another connection and no change between the two bookmarks is skipped; the connection's next sync fetches again from the stored one. When the connection was removed while the update was fetched, nothing is saved and the answer is [`StorageError::ConnectionRemoved`].
-    pub(crate) fn apply_changes(
+    pub(crate) fn apply_update(
         &self,
         connection: ConnectionId,
         provider_item: String,
         from: String,
-        changes: Changes,
+        update: Update,
         now: Timestamp,
     ) -> Reply<Result<Applied, StorageError>> {
         let batch = NewBatch {
@@ -225,17 +225,31 @@ impl Database {
             operation: Operation::ProviderSync,
             now,
         };
+        let (cursor, history) = (update.changes.cursor.clone(), update.changes.history);
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
             let written = journal::write_batch_keeping(
                 conn,
                 &batch,
-                |journal| journal.apply(connection, &changes),
-                |tx| keep(tx, connection, &provider_item, &from, &changes, now),
+                |journal| journal.apply(connection, update),
+                |tx| keep(tx, connection, &provider_item, &from, &cursor, history, now),
             );
             let _ = reply.send(written.map(|(batch, applied)| Applied { batch, ..applied }));
         }));
         receiver
+    }
+
+    /// [`Self::apply_update`] for an update of one page.
+    #[cfg(test)]
+    pub(crate) fn apply_changes(
+        &self,
+        connection: ConnectionId,
+        provider_item: String,
+        from: String,
+        changes: crate::plaid::Changes,
+        now: Timestamp,
+    ) -> Reply<Result<Applied, StorageError>> {
+        self.apply_update(connection, provider_item, from, changes.into(), now)
     }
 
     /// Records `failure` on `connection`, unless the owner finished a repair after the sync read `repaired_at`: the failure then says nothing about the repaired connection, which stays due at once. A connection that is no longer `provider_item`, because a restore put another in its place, keeps its state too. It is the engine's own bookkeeping and writes no batch.
@@ -456,7 +470,8 @@ fn keep(
     connection: ConnectionId,
     provider_item: &str,
     from: &str,
-    changes: &Changes,
+    cursor: &str,
+    history: History,
     now: Timestamp,
 ) -> Result<(), StorageError> {
     let changed = tx.execute(
@@ -464,8 +479,8 @@ fn keep(
          SET cursor = ?1, history_complete = max(history_complete, ?2), last_ok_at = ?3, last_error = NULL, last_failed_at = NULL, repair_needed_at = NULL
          WHERE id = ?4 AND provider_item = ?5 AND cursor = ?6 AND removed_at IS NULL",
         params![
-            changes.cursor,
-            changes.history == History::Complete,
+            cursor,
+            history == History::Complete,
             now.as_millisecond(),
             connection.0,
             provider_item,
@@ -690,44 +705,21 @@ fn value(value: serde_json::Value) -> Option<serde_json::Value> {
 }
 
 impl Journal<'_> {
-    /// Applies one update (ADR-0006 decision 6). First its removals, so a purchase the update removes and sends again under a new identifier is matched once its old report has ended, as in two separate updates. Then each transaction it sends, those the connection still links before the others: one it links, or linked before, is applied to the transaction that holds it, as [`Self::report`] does; any other is linked to the copy it matches, which keeps its category, or stored as a new transaction (ADR-0006 decisions 2 to 7 and 10). A removal wins over an addition or a modification of the same identifier in the update: that transaction is not stored or changed, and its removal ends only a link held before the update. An identifier the update sends twice, in its added and its modified transactions or twice in one of them, is applied once, from its later copy, its added transactions taken before its modified ones (ADR-0006 decision 14). Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), and applies the rules to each transaction this update supplied anew that still has no category (ADR-0004 decision 1): no rule runs for a purchase the connection still reported before the update.
+    /// Applies one update (ADR-0006 decision 6). First its removals, so a purchase the update removes and sends again under a new identifier is matched once its old report has ended, as in two separate updates. Then each transaction it sends, those the connection still links before the others: one it links, or linked before, is applied to the transaction that holds it, as [`Self::report`] does; any other is linked to the copy it matches, which keeps its category, or stored as a new transaction (ADR-0006 decisions 2 to 7 and 10). [`Update::join`] has settled which removal or copy of an identifier decides, so at most one of each identifier is applied, and a later copy for an unknown account is refused beside it. Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), and applies the rules to each transaction this update supplied anew that still has no category (ADR-0004 decision 1): no rule runs for a purchase the connection still reported before the update.
     ///
     /// Last, each purchase the update changed, as it was before and as it is after, is settled, so as many copies are counted as the live source that reports the most of them reports, as [`Self::settle_copies`] does. The category of a copy no longer counted is read only then, once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
-    fn apply(
-        &mut self,
-        connection: ConnectionId,
-        changes: &Changes,
-    ) -> Result<Applied, StorageError> {
+    fn apply(&mut self, connection: ConnectionId, update: Update) -> Result<Applied, StorageError> {
+        // Read once, so the pages are joined and the copies are refused by the same answer.
+        let accounts = self.accounts_of(connection)?;
+        let changes = update.join(|account| accounts.contains_key(account));
         let mut applied = Applied::default();
         let mut replacing = Vec::new();
         let mut supplied = Vec::new();
         // Each purchase the update changed, as it was before and as it is after.
         let mut changed = BTreeSet::new();
-        let removed: std::collections::HashSet<&str> = changes
-            .removed
-            .iter()
-            .map(|removed| removed.transaction_id.as_str())
-            .collect();
-        let listed: Vec<&crate::plaid::Transaction> =
-            changes.added.iter().chain(&changes.modified).collect();
-        // The place of each identifier's later copy: one sent twice, in `added` and `modified` or twice in one of them, is applied once (ADR-0006 decision 14).
-        let later: std::collections::HashMap<&str, usize> = listed
-            .iter()
-            .enumerate()
-            .map(|(place, transaction)| (transaction.transaction_id.as_str(), place))
-            .collect();
-        let sent: Vec<&crate::plaid::Transaction> = listed
-            .into_iter()
-            .enumerate()
-            .filter(|(place, transaction)| {
-                let identifier = transaction.transaction_id.as_str();
-                !removed.contains(identifier) && later.get(identifier) == Some(place)
-            })
-            .map(|(_, transaction)| transaction)
-            .collect();
         // The bank's latest word on an identifier resolves its open refusal: a removal here, a readable copy in the matches (ADR-0023 decision 36).
-        for identifier in &removed {
-            self.resolve_refusal(connection, identifier, Resolution::Removed)?;
+        for removed in &changes.removed {
+            self.resolve_refusal(connection, &removed.transaction_id, Resolution::Removed)?;
         }
         for removed in &changes.removed {
             if let Some(purchase) = self.withdraw(connection, &removed.transaction_id)? {
@@ -739,7 +731,7 @@ impl Journal<'_> {
         // A purchase the connection still reports goes first, so no new identifier takes its transaction and category (ADR-0006 decision 14).
         let mut held = Vec::new();
         let mut others = Vec::new();
-        for transaction in sent {
+        for transaction in changes.added.iter().chain(&changes.modified) {
             let known = self.held(connection, None, &transaction.transaction_id)?;
             if known.is_some_and(|known| known.removed_at.is_none()) {
                 held.push(transaction);
@@ -748,7 +740,7 @@ impl Journal<'_> {
             }
         }
         for transaction in held.into_iter().chain(others) {
-            let Some(account) = self.account_of(connection, &transaction.account_id)? else {
+            let Some(&account) = accounts.get(&transaction.account_id) else {
                 applied.unknown_account += 1;
                 unknown.push(transaction);
                 continue;
@@ -781,26 +773,8 @@ impl Journal<'_> {
                 replacing.push((id, pending_id));
             }
         }
-        // A refusal is kept unless the bank removed its identifier or sent a readable copy after it in this update; refusals are stored once every readable copy has resolved what it resolves. A refusal at place `at` came before the readable copy at `at`.
-        let position = |list: List, place: usize| match list {
-            List::Added => place,
-            List::Modified => changes.added.len() + place,
-        };
-        let mut last_refused = std::collections::HashMap::new();
+        // Each refusal is later than every readable copy and every removal of its identifier in the update, so refusals are stored once those have resolved what they resolve.
         for refusal in &changes.refused {
-            let at = position(refusal.list, refusal.place);
-            if let Some(identifier) = refusal.transaction_id.as_deref() {
-                last_refused.insert(identifier, at);
-            }
-        }
-        for refusal in &changes.refused {
-            let at = position(refusal.list, refusal.place);
-            if let Some(identifier) = refusal.transaction_id.as_deref()
-                && (removed.contains(identifier)
-                    || later.get(identifier).is_some_and(|place| *place >= at))
-            {
-                continue;
-            }
             applied.refused += 1;
             self.refuse(
                 connection,
@@ -814,12 +788,11 @@ impl Journal<'_> {
             )?;
         }
         for transaction in unknown {
-            let identifier = transaction.transaction_id.as_str();
-            // A refused copy sent after this one is the bank's latest word.
-            if last_refused
-                .get(identifier)
-                .zip(later.get(identifier))
-                .is_some_and(|(refused, sent)| refused > sent)
+            // A refused copy of the same identifier is later, so it is the bank's latest word.
+            if changes
+                .refused
+                .iter()
+                .any(|refusal| refusal.transaction_id.as_ref() == Some(&transaction.transaction_id))
             {
                 continue;
             }
@@ -847,20 +820,18 @@ impl Journal<'_> {
         Ok(applied)
     }
 
-    /// The engine's account for the provider's account identifier, among this connection's accounts.
-    fn account_of(
+    /// The engine's account for each provider's account identifier of this connection.
+    fn accounts_of(
         &self,
         connection: ConnectionId,
-        provider_account: &str,
-    ) -> Result<Option<AccountId>, StorageError> {
-        Ok(self
-            .tx
-            .query_row(
-                "SELECT id FROM accounts WHERE provider_connection_id = ?1 AND provider_account = ?2",
-                params![connection.0, provider_account],
-                |row| row.get(0).map(AccountId),
-            )
-            .optional()?)
+    ) -> Result<HashMap<String, AccountId>, StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT provider_account, id FROM accounts WHERE provider_connection_id = ?1",
+        )?;
+        let accounts = statement.query_map([connection.0], |row| {
+            Ok((row.get(0)?, AccountId(row.get(1)?)))
+        })?;
+        Ok(accounts.collect::<Result<_, _>>()?)
     }
 
     /// Applies one report: `feed` sends the purchase `reported` under `identifier`. The purchases it touches join `changed`, for [`Self::settle_copies`] once the whole update is applied. Returns the transaction that holds the report, and whether the connection did not report it before.
