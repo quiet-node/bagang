@@ -139,8 +139,7 @@ ci.yml:
           with:
             persist-credentials: false
             fetch-depth: 0
-        - name: Test the choice of systems
-          run: python3 .github/scripts/test_mac_needed.py
+            ref: ${{ github.event.pull_request.base.sha || github.sha }}
         - name: Choose the systems the tests run on
           id: pick
           env:
@@ -149,12 +148,8 @@ ci.yml:
             PR_HEAD: ${{ github.event.pull_request.head.sha }}
           run: |
             systems='["ubuntu-latest", "macos-latest"]'
-            script=.github/scripts/mac_needed.py
-            if [ "$EVENT" = pull_request ] && git cat-file -e "$PR_BASE:$script" 2>/dev/null; then
-              folder="$(mktemp -d)"
-              git show "$PR_BASE:$script" > "$folder/mac_needed.py"
-              git show "$PR_BASE:.github/scripts/harness_paths.py" > "$folder/harness_paths.py"
-              systems="$(python3 -B "$folder/mac_needed.py" "$PR_BASE" "$PR_HEAD")"
+            if [ "$EVENT" = pull_request ] && [ -f .github/scripts/mac_needed.py ]; then
+              systems="$(python3 -B .github/scripts/mac_needed.py "$PR_BASE" "$PR_HEAD")"
             fi
             echo "systems=$systems" | tee -a "$GITHUB_OUTPUT"
     scaling:

@@ -7,8 +7,8 @@ The macOS tests are left out only when every path changed since the merge base o
 BASE and HEAD is one that neither the program nor its Rust tests read or build
 from (ADR-0026 decision 22). Any other path, a symbolic link, an empty list and a
 list that cannot be read all keep macOS. A renamed file counts with both names.
-CI runs this script, and harness_paths.py which it imports, as the base commit
-has them, so a pull request cannot change its own answer.
+CI runs this script, and harness_paths.py which it imports, from a checkout of
+the base commit, so a pull request cannot change its own answer.
 """
 
 import json
@@ -30,7 +30,9 @@ UNREAD_FILES = frozenset(
     }
 )
 # Under an unread directory, but these keep macOS: the workflow that runs the tests,
-# the two scripts that decide, and the record that a Rust test includes.
+# the two scripts that decide, and the record that a Rust test includes. They are
+# written in lower case and matched without regard to case, because the default
+# macOS file system takes another spelling for the same file.
 READ_FILES = frozenset(
     {
         ".github/scripts/harness_paths.py",
@@ -42,8 +44,8 @@ READ_FILES = frozenset(
 
 
 def is_unread(path, symlink):
-    """Say whether a changed path is on the list. Names are matched exactly, so another spelling is not."""
-    if symlink or path in READ_FILES:
+    """Say whether a changed path is on the list. A listed name is matched exactly, so another spelling is not on it."""
+    if symlink or path.casefold() in READ_FILES:
         return False
     return path in UNREAD_FILES or path.startswith(UNREAD_DIRS)
 

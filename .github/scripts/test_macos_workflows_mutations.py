@@ -109,7 +109,7 @@ RELEASE_NEEDS = "needs: [guard, money-loss, macos-tests]"
 NIGHTLY_JOB = "    timeout-minutes: 45\n"
 CI_LIST = "        os: ${{ fromJSON(needs.test-systems.outputs.systems) }}\n"
 CI_BOTH = "          systems='[\"ubuntu-latest\", \"macos-latest\"]'\n"
-CI_BASE_SCRIPT = '            git show "$PR_BASE:$script" > "$folder/mac_needed.py"\n'
+CI_BASE_REF = "          ref: ${{ github.event.pull_request.base.sha || github.sha }}\n"
 CI_PICK = "        id: pick\n"
 CI_RUNNER = "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 30\n"
 CI_TEST = CI_LIST + CI_RUNNER
@@ -209,7 +209,7 @@ CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, 
     ("ci_runner_named_by_fromjson", ci(CI_LIST, "        os: ${{ fromJSON('[\"ubuntu-latest\", \"macos-latest\"]') }}\n")),
     ("ci_runner_with_an_exclude", ci(CI_LIST, CI_LIST + "        exclude:\n          - os: macos-latest\n")),
     ("ci_without_macos_by_default", ci(CI_BOTH, CI_BOTH.replace(', "macos-latest"', ""))),
-    ("ci_systems_chosen_by_the_head_script", ci(CI_BASE_SCRIPT, '            cp "$script" "$folder/mac_needed.py"\n')),
+    ("ci_systems_chosen_by_the_head_script", ci(CI_BASE_REF, "")),
     ("ci_systems_step_skipped", ci(CI_PICK, CI_PICK + "        if: false\n")),
     ("ci_test_job_continues_on_error", ci(CI_TEST, CI_TEST + "    continue-on-error: true\n")),
     ("ci_test_job_skipped", ci(CI_TEST, CI_TEST + "    if: false\n")),

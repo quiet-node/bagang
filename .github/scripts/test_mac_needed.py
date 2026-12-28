@@ -52,6 +52,18 @@ READ = (
     "tests/engine/main.rs",
     "a-new-file",
     "readme.md",
+    ".github-x",
+    "Docs/x.md",
+    "docs-extra/x",
+    "src/LICENSE",
+    "tests/fixtures/plaid/README.md",
+)
+# Other spellings of the files under an unread directory that keep macOS: the default macOS file system ignores case.
+SPELLINGS = (
+    ".github/scripts/Harness_paths.py",
+    ".github/scripts/MAC_NEEDED.py",
+    ".github/workflows/CI.yml",
+    "docs/decisions/0006-Duplicate-removal.md",
 )
 
 
@@ -113,6 +125,21 @@ class ScriptTests(Repository):
                 self.git("reset", "-q", "--hard", self.base)
                 self.check(BOTH, self.changed(path))
 
+    def test_another_spelling_of_a_file_that_keeps_macos_runs_both(self):
+        for path in SPELLINGS:
+            with self.subTest(path=path):
+                self.assertFalse(mac_needed.is_unread(path, False))
+
+    def test_what_the_base_branch_gained_does_not_count(self):
+        head = self.changed("README.md")
+        self.git("reset", "-q", "--hard", self.base)
+        self.check(LINUX, head, base=self.changed("src/lib.rs"))
+
+    def test_a_name_that_is_not_utf_8_runs_both(self):
+        with open(os.fsencode(self.root / "docs") + b"/\xff", "wb") as file:
+            file.write(b"x")
+        self.check(BOTH, self.commit())
+
     def test_a_mix_runs_both(self):
         self.check(BOTH, self.changed("README.md", "src/lib.rs"))
 
@@ -140,9 +167,20 @@ class TestJobTests(unittest.TestCase):
     def test_every_github_file_it_uses_on_macos_keeps_macos(self):
         steps = yaml.safe_load(CI.read_text())["jobs"]["test"]["steps"]
         on_macos = "".join(str(step) for step in steps if step.get("if") != "runner.os == 'Linux'")
-        for path in re.findall(r"\.github/[\w./-]*\w", on_macos):
+        pattern = r"\.github/[\w./-]*\w"
+        self.assertIn(".github/scripts/required_tests.py", re.findall(pattern, "".join(map(str, steps))))
+        for path in re.findall(pattern, on_macos):
             with self.subTest(path=path):
                 self.assertFalse(mac_needed.is_unread(path, False))
+
+
+class DecidingJobTests(unittest.TestCase):
+    """The job of ci.yml that chooses the systems."""
+
+    def test_nothing_of_the_pull_request_is_checked_out_or_run_in_it(self):
+        steps = yaml.safe_load(CI.read_text())["jobs"]["test-systems"]["steps"]
+        self.assertEqual([step.get("id") or step["uses"].partition("@")[0] for step in steps], ["actions/checkout", "pick"])
+        self.assertEqual(steps[0]["with"]["ref"], "${{ github.event.pull_request.base.sha || github.sha }}")
 
 
 class StepTests(Repository):
@@ -157,6 +195,8 @@ class StepTests(Repository):
         output = self.root / ".git" / "output"
         output.write_text("")
         pull = event == "pull_request"
+        if event == "pull_request":
+            self.git("checkout", "-q", self.base)  # the job checks out the base commit
         env = {**os.environ, "EVENT": event, "PR_BASE": self.base if pull else "", "PR_HEAD": head if pull else "", "GITHUB_OUTPUT": str(output)}
         subprocess.run(["bash", "-e", "-c", shell], cwd=self.root, env=env, check=True, capture_output=True)
         name, _, value = output.read_text().strip().partition("=")
