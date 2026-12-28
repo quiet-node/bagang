@@ -311,13 +311,48 @@ impl Database {
         provider_item: String,
         ends: Option<Timestamp>,
     ) -> Reply<Result<(), StorageError>> {
+        self.record_reported_time(
+            "UPDATE provider_connections SET consent_expires_at = ?1 WHERE id = ?2 AND provider_item = ?3 AND removed_at IS NULL",
+            connection,
+            provider_item,
+            ends,
+        )
+    }
+
+    /// Stores when Plaid last reached the bank of a connection, as Plaid reports it (ADR-0013 decision 6). It is bookkeeping, and is refused to the same connections, as in [`Self::record_consent_expiry`].
+    pub(crate) fn record_provider_reached(
+        &self,
+        connection: ConnectionId,
+        provider_item: String,
+        reached: Timestamp,
+    ) -> Reply<Result<(), StorageError>> {
+        self.record_reported_time(
+            "UPDATE provider_connections SET provider_reached_at = ?1 WHERE id = ?2 AND provider_item = ?3 AND removed_at IS NULL",
+            connection,
+            provider_item,
+            Some(reached),
+        )
+    }
+
+    /// Runs `update`, which stores the time ?1 on the connection ?2 that holds the item ?3, in its own transaction.
+    fn record_reported_time(
+        &self,
+        update: &'static str,
+        connection: ConnectionId,
+        provider_item: String,
+        time: Option<Timestamp>,
+    ) -> Reply<Result<(), StorageError>> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
             let recorded = (|| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute(
-                    "UPDATE provider_connections SET consent_expires_at = ?1 WHERE id = ?2 AND provider_item = ?3 AND removed_at IS NULL",
-                    params![ends.map(Timestamp::as_millisecond), connection.0, provider_item],
+                    update,
+                    params![
+                        time.map(Timestamp::as_millisecond),
+                        connection.0,
+                        provider_item
+                    ],
                 )?;
                 tx.commit()?;
                 Ok(())

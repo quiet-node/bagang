@@ -139,3 +139,48 @@ async fn the_time_consent_ends_is_read_and_an_unreadable_time_is_told_apart_from
         assert_eq!(item.consent_expires_at, expected);
     }
 }
+
+#[tokio::test]
+async fn the_last_time_plaid_reached_the_bank_is_read_and_no_time_never_fails_the_read() {
+    let updated = |time: serde_json::Value| serde_json::json!({"transactions": {"last_successful_update": time, "last_failed_update": "2026-12-09T10:06:00Z"}});
+    for (status, expected) in [
+        (
+            Some(updated("2026-12-08T10:06:00Z".into())),
+            Ok(Some("2026-12-08T10:06:00Z".parse().unwrap())),
+        ),
+        (Some(updated(serde_json::Value::Null)), Ok(None)),
+        (Some(serde_json::json!({"transactions": {}})), Ok(None)),
+        (Some(serde_json::json!({"transactions": null})), Ok(None)),
+        (Some(serde_json::json!({})), Ok(None)),
+        (Some(serde_json::json!("another form")), Ok(None)),
+        (Some(serde_json::Value::Null), Ok(None)),
+        (None, Ok(None)),
+        (
+            Some(updated("2026-12-08T10:06:00".into())),
+            Err(UnreadableTime),
+        ),
+        (Some(updated("not a time".into())), Err(UnreadableTime)),
+        (Some(updated(1_765_188_360.into())), Err(UnreadableTime)),
+    ] {
+        let mut body: serde_json::Value =
+            serde_json::from_str(&fixture("item_get_healthy.json")).unwrap();
+        body["item"]["consent_expiration_time"] = "2026-12-30T00:00:00Z".into();
+        match &status {
+            Some(status) => body["status"] = status.clone(),
+            None => drop(body.as_object_mut().unwrap().remove("status")),
+        }
+        let fake = serve(vec![Reply::ok(body.to_string())]).await;
+        let item = fake
+            .client()
+            .connection_state(&access_token())
+            .await
+            .unwrap();
+        assert_eq!(item.provider_reached_at, expected, "{status:?}");
+        assert_eq!(item.state, ConnectionState::Healthy, "{status:?}");
+        assert_eq!(
+            item.consent_expires_at,
+            Ok(Some("2026-12-30T00:00:00Z".parse().unwrap())),
+            "{status:?}"
+        );
+    }
+}

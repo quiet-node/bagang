@@ -248,6 +248,7 @@ async fn a_connected_account_shows_its_last_update_and_whether_its_initial_impor
             "error": null,
             "initial_import_running": true,
             "needs_repair": false,
+            "provider_reached_at": null,
             "not_updating_warning": null,
             "consent_expires_at": null,
             "consent_warning": null,

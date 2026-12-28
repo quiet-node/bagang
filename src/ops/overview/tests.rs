@@ -90,7 +90,8 @@ fn failed(bank: ConnectionId) -> serde_json::Value {
 const NO_KEYS: &str = "No Plaid keys are stored, so this bank is not read and the totals can be too low. Say so when you give them. The owner stores the keys with bagang bank keys.";
 const SIGN_IN: &str = "This bank needs the owner to sign in again, so it is not read and the totals can be too low. Say so when you give them. The owner signs in again with bagang bank repair and the number of the connection.";
 const OLD: &str = "This bank has had no successful sync in the last 24 hours, so the totals can be too low. Say so when you give them. Accounts and sync status shows any error.";
-const STOPPED: [&str; 3] = [NO_KEYS, SIGN_IN, OLD];
+const NOT_REACHED: &str = "Plaid has reported no successful update from this bank in the last 48 hours, so the totals can be too low even when the syncs with Plaid succeed. Say so when you give them.";
+const STOPPED: [&str; 4] = [NO_KEYS, SIGN_IN, OLD, NOT_REACHED];
 
 /// The notice for a bank that has its whole history, last synced at `last_ok_at`, and is no longer read.
 fn stopped(bank: ConnectionId, last_ok_at: jiff::Timestamp, warning: &str) -> serde_json::Value {
@@ -247,6 +248,15 @@ impl Setup {
             .unwrap();
     }
 
+    /// Records that Plaid last reached `bank`, stored for the item `item`, at `time`.
+    async fn reached(&self, bank: ConnectionId, item: &str, time: jiff::Timestamp) {
+        self.database
+            .record_provider_reached(bank, item.to_owned(), time)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     /// Records that `bank` needs a new sign-in.
     async fn need_sign_in(&self, bank: ConnectionId) {
         self.database
@@ -314,6 +324,20 @@ impl Setup {
             );
         }
         notices
+    }
+
+    /// The page of the overview of March 2026 that starts at `cursor`, read at `now`.
+    async fn page_at(&self, cursor: Option<CategoryId>, now: jiff::Timestamp) -> serde_json::Value {
+        let page = overview(
+            &self.database,
+            agent(KeyKind::ReadOnly),
+            march(cursor),
+            true,
+            now,
+        )
+        .await
+        .unwrap();
+        serde_json::to_value(&page).unwrap()
     }
 
     async fn remove(&self, bank: ConnectionId) {
@@ -1157,5 +1181,175 @@ async fn every_page_and_every_period_lists_the_refused_transactions() {
             answer["refused"],
             serde_json::json!([refused_entry(setup.bank, "unreadable", 1)])
         );
+    }
+}
+
+#[tokio::test]
+async fn a_bank_plaid_has_not_reached_for_more_than_48_hours_is_named_until_plaid_reaches_it() {
+    let setup = setup();
+    let none = serde_json::json!([]);
+    setup.reached(setup.bank, "item-1", at(0)).await;
+    // The syncs with Plaid succeed all the time and bring nothing new.
+    for (hours, named) in [
+        (47, none.clone()),
+        (48, none.clone()),
+        (
+            49,
+            serde_json::json!([stopped(setup.bank, at(49), NOT_REACHED)]),
+        ),
+    ] {
+        setup
+            .sync_at(
+                setup.bank,
+                "item-1",
+                Vec::new(),
+                History::Complete,
+                at(hours),
+            )
+            .await;
+        assert_eq!(
+            setup.notices(true, at(hours)).await,
+            [none.clone(), named],
+            "{hours} hours after Plaid reached the bank"
+        );
+    }
+    setup.reached(setup.bank, "item-1", at(49)).await;
+    assert_eq!(
+        setup.notices(true, at(50)).await,
+        [none.clone(), none],
+        "Plaid reached the bank again, and it has no new purchase"
+    );
+}
+
+#[tokio::test]
+async fn a_bank_with_no_known_time_of_plaid_reaching_it_is_not_named() {
+    let setup = setup();
+    setup
+        .sync_at(setup.bank, "item-1", Vec::new(), History::Complete, at(100))
+        .await;
+    let none = serde_json::json!([]);
+    assert_eq!(setup.notices(true, at(101)).await, [none.clone(), none]);
+}
+
+#[tokio::test]
+async fn a_bank_plaid_reached_more_than_48_hours_ahead_of_the_clock_is_named() {
+    let setup = setup();
+    setup
+        .sync_at(setup.bank, "item-1", Vec::new(), History::Complete, at(10))
+        .await;
+    setup.reached(setup.bank, "item-1", at(60)).await;
+    let none = serde_json::json!([]);
+    assert_eq!(
+        setup.notices(true, at(12)).await,
+        [none.clone(), none.clone()]
+    );
+    assert_eq!(
+        setup.notices(true, at(11)).await,
+        [
+            none,
+            serde_json::json!([stopped(setup.bank, at(10), NOT_REACHED)])
+        ]
+    );
+}
+
+#[tokio::test]
+async fn every_other_reason_comes_before_plaid_not_reaching_the_bank() {
+    let setup = setup();
+    setup.reached(setup.bank, "item-1", at(0)).await;
+    setup
+        .sync_at(setup.bank, "item-1", Vec::new(), History::Complete, at(60))
+        .await;
+    let named = |warning| {
+        [
+            serde_json::json!([]),
+            serde_json::json!([stopped(setup.bank, at(60), warning)]),
+        ]
+    };
+    assert_eq!(setup.notices(true, at(61)).await, named(NOT_REACHED));
+    assert_eq!(setup.notices(true, at(85)).await, named(OLD));
+    setup.need_sign_in(setup.bank).await;
+    assert_eq!(setup.notices(true, at(61)).await, named(SIGN_IN));
+    assert_eq!(setup.notices(false, at(61)).await, named(NO_KEYS));
+}
+
+#[tokio::test]
+async fn a_loading_bank_keeps_its_one_notice_and_a_removed_one_has_none_when_plaid_does_not_reach_it()
+ {
+    let setup = setup();
+    let none = serde_json::json!([]);
+    setup.reached(setup.bank, "item-1", at(0)).await;
+    setup
+        .sync_at(setup.bank, "item-1", Vec::new(), History::Loading, at(60))
+        .await;
+    assert_eq!(
+        setup.notices(true, at(61)).await,
+        [serde_json::json!([running(setup.bank)]), none.clone()]
+    );
+    setup
+        .sync_at(setup.bank, "item-1", Vec::new(), History::Complete, at(61))
+        .await;
+    assert_eq!(
+        setup.notices(true, at(62)).await,
+        [
+            none.clone(),
+            serde_json::json!([stopped(setup.bank, at(61), NOT_REACHED)])
+        ]
+    );
+    setup.remove(setup.bank).await;
+    assert_eq!(setup.notices(true, at(62)).await, [none.clone(), none]);
+}
+
+#[tokio::test]
+async fn of_two_banks_only_the_one_plaid_does_not_reach_is_named() {
+    let setup = setup();
+    let current = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    add_account(&setup.path, current, "savings");
+    for (bank, item, reached) in [(setup.bank, "item-1", at(0)), (current, "item-2", at(47))] {
+        setup
+            .sync_at(bank, item, Vec::new(), History::Complete, at(49))
+            .await;
+        setup.reached(bank, item, reached).await;
+    }
+    assert_eq!(
+        setup.notices(true, at(49)).await,
+        [
+            serde_json::json!([]),
+            serde_json::json!([stopped(setup.bank, at(49), NOT_REACHED)])
+        ]
+    );
+}
+
+#[tokio::test]
+async fn every_page_names_the_bank_plaid_does_not_reach_and_no_total_changes() {
+    let setup = setup();
+    for number in 0..=PAGE {
+        let category = add_spending_category(&setup.path, &format!("Category {number}"));
+        setup.spend("2026-03-10", Some(category));
+    }
+    setup
+        .sync_at(
+            setup.bank,
+            "item-1",
+            vec![purchase("t-1", 1100)],
+            History::Complete,
+            at(49),
+        )
+        .await;
+    let pages = async || {
+        let first = setup.page_at(None, at(49)).await;
+        let cursor = first["cursor"].as_i64().map(CategoryId);
+        assert!(cursor.is_some(), "{first}");
+        [first, setup.page_at(cursor, at(49)).await]
+    };
+    let before = pages().await;
+    setup.reached(setup.bank, "item-1", at(0)).await;
+    for (mut before, after) in before.into_iter().zip(pages().await) {
+        assert_eq!(before["not_updating"], serde_json::json!([]));
+        assert_eq!(
+            after["not_updating"],
+            serde_json::json!([stopped(setup.bank, at(49), NOT_REACHED)])
+        );
+        before["not_updating"] = after["not_updating"].clone();
+        assert_eq!(before, after);
     }
 }

@@ -190,7 +190,7 @@ async fn sync_and_note_consent(
     report
 }
 
-/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). Stores Plaid's identifier for its bank too, when the connection has none, so a second sign-in there is refused (ADR-0013 decision 5). The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A connection is not read when Plaid reported it gone, even if its removal could not be saved, nor when it is removed by then, nor when the connection stored under this identifier no longer has the `provider_item` that was synced, as after a restore: each is judged on the stored connection, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
+/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). Stores when Plaid last reached the bank too, so old data at Plaid is noticed even when the syncs succeed; without such a time the stored one stays (ADR-0004 decision 8). Stores Plaid's identifier for its bank too, when the connection has none, so a second sign-in there is refused (ADR-0013 decision 5). The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A connection is not read when Plaid reported it gone, even if its removal could not be saved, nor when it is removed by then, nor when the connection stored under this identifier no longer has the `provider_item` that was synced, as after a restore: each is judged on the stored connection, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
 async fn note_consent(
     database: &Database,
     client: &PlaidClient,
@@ -217,14 +217,14 @@ async fn note_consent(
     else {
         return;
     };
-    let (ends, institution) = match client.connection_state(&token).await {
-        Ok(item) => (item.consent_expires_at, item.institution_id),
+    let item = match client.connection_state(&token).await {
+        Ok(item) => item,
         Err(error) => {
             tracing::warn!(op = "bank_sync", reason = %error, "a connection's state could not be read");
             return;
         }
     };
-    if let Some(institution) = institution {
+    if let Some(institution) = item.institution_id {
         let reply = database
             .name_institution(connection, provider_item.clone(), institution, now)
             .await;
@@ -232,7 +232,24 @@ async fn note_consent(
             tracing::warn!(op = "bank_sync", reason = %reason, "the bank of a connection could not be recorded");
         }
     }
-    let Ok(ends) = ends else {
+    match item.provider_reached_at {
+        Ok(None) => {}
+        Ok(Some(reached)) => {
+            let reply = database
+                .record_provider_reached(connection, provider_item.clone(), reached)
+                .await;
+            if let Err(reason) = stored(reply) {
+                tracing::warn!(op = "bank_sync", reason = %reason, "the time Plaid last reached a bank could not be recorded");
+            }
+        }
+        Err(_) => {
+            tracing::warn!(
+                op = "bank_sync",
+                "the time Plaid last reached a bank could not be read"
+            );
+        }
+    }
+    let Ok(ends) = item.consent_expires_at else {
         tracing::warn!(op = "bank_sync", "a consent time could not be read");
         return;
     };
