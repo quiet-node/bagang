@@ -492,9 +492,11 @@ impl History {
             if !self.is_word(&removed, reported.0, account) {
                 continue;
             }
+            let itself = step.itself.get(&reported).copied();
+            // A report whose name the bank withdrew in this batch is live only because it came back along with another name of its purchase.
+            let stored = stored.filter(|_| itself != Some(true));
             let facts = stored.map(facts).transpose()?;
             let name = (self.feeds[reported.0].0, reported.1.clone());
-            let itself = step.itself.get(&reported).copied();
             let went_along = if facts.is_some() {
                 self.replaced(reported.0) && !untold.contains(&name)
             } else {
@@ -1446,9 +1448,11 @@ fn history(conn: &Connection) -> Result<History, StorageError> {
                 let (reported, transaction) = ((*place, row.get(8)?), row.get(3)?);
                 let ended = field.is_some() && !new.is_null();
                 match field.as_deref() {
-                    Some("ended_by") => {
+                    Some("ended_by") if ended => {
                         step.itself.insert(reported, row.get(12)?);
                     }
+                    // A report that comes back takes nothing from what the bank said in the same batch.
+                    Some("ended_by") => {}
                     Some("withdrawn") => history.withdrawn(&mut step, reported, transaction),
                     _ => history.link(&mut step, reported, transaction, ended),
                 }
