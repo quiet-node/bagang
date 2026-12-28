@@ -8984,6 +8984,47 @@ fn a_correction_leaves_the_category_of_a_purchase_that_took_the_place_of_another
     }
 }
 
+/// `y`, sent under a new identifier, took the place of the withdrawn `x` and moved to another account with it, so a correction there does not concern `x`. The owner gives `c` Food in a third account. A correction makes `c` one with `y`, which then shows the Food, and a later one parts them again: `c` takes the Food along, and `y` has none.
+#[test]
+fn a_correction_gives_a_category_where_a_withdrawn_purchase_was() {
+    let (setup, feeds) = beside_another_purchase(&[
+        Word::Say(vec![("x", Some(600))]),
+        Word::Say(vec![("x", None)]),
+        Word::NewFeed,
+        Word::Say(vec![("y", Some(600))]),
+    ]);
+    let (connection, next) = &feeds[2];
+    let moved = setup.correct(*connection, next, setup.account, None);
+    let (_, shared) = moved.unwrap();
+    setup.remove(*connection, 10);
+    let third = add_connection(&setup.path, "item-3", "item-3");
+    setup.continue_account(shared, third, "account-third");
+    let send = |amount, minute: i64| {
+        let sent = vec![sent_by("account-third", "c", amount)];
+        let changes = update(sent, vec![], &[], &format!("later-{minute}"));
+        setup.send(third, "item-3", changes, minute);
+    };
+    send(500, 11);
+    let (_, own) = setup.correct(third, "account-third", shared, None).unwrap();
+    send(600, 12);
+    let food = add_spending_category(&setup.path, "Food");
+    setup.categorize(setup.counted(own, 600)[0], food);
+
+    setup
+        .correct(third, "account-third", own, Some(shared))
+        .unwrap();
+
+    assert_eq!(setup.counted(shared, 600).len(), 1);
+    assert_eq!(setup.category(shared, 600), Some(food));
+
+    let parted = setup.correct(third, "account-third", shared, None);
+    let (_, apart) = parted.unwrap();
+
+    assert_eq!(setup.counted(shared, 600).len(), 1);
+    assert_eq!(setup.category(shared, 600), None);
+    assert_eq!(setup.category(apart, 600), Some(food));
+}
+
 /// The limit of ADR-0006 decision 14: which of several equal purchases a new identifier stands for is a choice, and a correction that concerns them makes it again. `d` is a new purchase first and the new name of `c` afterwards. The bank can mean either.
 #[test]
 fn a_correction_can_pair_equal_purchases_of_a_replaced_identifier_differently() {
