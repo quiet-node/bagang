@@ -1070,6 +1070,7 @@ async fn a_repair_is_stored_with_the_time_plaid_answered_not_the_time_it_was_ask
 
 #[tokio::test]
 async fn a_repair_of_a_connection_removed_meanwhile_ends_with_no_batch() {
+    let (captured, _guard) = capture();
     let setup = setup();
     let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
     let session = setup.repairing(connection, LATER).await;
@@ -1089,6 +1090,8 @@ async fn a_repair_of_a_connection_removed_meanwhile_ends_with_no_batch() {
     watcher.stop().await;
     assert_eq!(batches(&setup.path).len(), before);
     assert_eq!(repair_times(&setup.path, connection), (None, None));
+    let logged = captured.text();
+    assert!(logged.contains("removed while it was repaired"), "{logged}");
 }
 
 #[tokio::test]
@@ -1131,9 +1134,12 @@ async fn a_repair_of_a_removed_connection_never_ends_another_sign_in_of_the_same
     setup.replace_sign_in();
     ending.await;
     assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
-    // The line is written only when the repair was ended for its removed connection.
+    // The sign-in under the identifier was not ended, so no line says that the repair ended.
     let logged = captured.text();
-    assert!(logged.contains("removed while it was repaired"), "{logged}");
+    assert!(
+        !logged.contains("removed while it was repaired"),
+        "{logged}"
+    );
 }
 
 #[tokio::test]
@@ -1386,23 +1392,45 @@ async fn an_exchanged_connection_is_never_stored_in_another_sign_in_of_the_same_
 }
 
 #[tokio::test]
-async fn a_connect_that_ends_never_ends_another_sign_in_of_the_same_identifier() {
+async fn a_connect_ends_only_its_own_sign_in_and_logs_an_end_only_then() {
     let slow = Duration::from_millis(500);
-    let refused = Reply::status(400, fixture("error_invalid_public_token.json"));
-    for (expires_at, replies) in [
-        (EXPIRED, vec![waiting().after(slow)]),
-        (LATER, vec![connected(), refused.after(slow)]),
-    ] {
-        let setup = setup();
-        let asked = replies.len();
-        let fake = serve(replies).await;
-        let watcher = setup.watcher(&fake);
-        setup.stored(expires_at).await;
-        watcher.resume().await;
-        calls(&fake, asked).await;
-        setup.replace_sign_in();
-        watcher.stop().await;
-        assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
+    for replaced in [true, false] {
+        let refused = Reply::status(400, fixture("error_invalid_public_token.json"));
+        for (expires_at, replies, line) in [
+            (
+                EXPIRED,
+                vec![waiting().after(slow)],
+                "a bank sign-in expired",
+            ),
+            (
+                EXPIRED,
+                vec![Reply::status(500, "{}").after(slow)],
+                "so the sign-in ended",
+            ),
+            (
+                LATER,
+                vec![connected(), refused.after(slow)],
+                "refused the public token of a finished bank sign-in",
+            ),
+        ] {
+            let (captured, _guard) = capture();
+            let setup = setup();
+            let asked = replies.len();
+            let fake = serve(replies).await;
+            let watcher = setup.watcher(&fake);
+            setup.stored(expires_at).await;
+            watcher.resume().await;
+            calls(&fake, asked).await;
+            if replaced {
+                setup.replace_sign_in();
+            }
+            watcher.stop().await;
+            let state = if replaced { "waiting" } else { "expired" };
+            assert_eq!(sign_ins(&setup.path), [(state.to_owned(), false)]);
+            let logged = captured.text();
+            assert_eq!(logged.contains(line), !replaced, "{line}: {logged}");
+            assert!(!logged.contains("sentinel"), "{logged}");
+        }
     }
 }
 
