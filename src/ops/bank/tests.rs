@@ -845,6 +845,36 @@ async fn repair_while_another_sign_in_is_open_is_refused() {
 }
 
 #[tokio::test]
+async fn a_repair_that_waited_past_the_expiry_of_the_open_address_returns_no_address() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let open = NewSignIn {
+        kind: SignInKind::Repair(connection),
+        link_token: Secret::new(LINK_TOKEN.to_owned()),
+        url: Secret::new(URL.to_owned()),
+        expires_at: now() + jiff::SignedDuration::from_secs(1),
+        now: now(),
+    };
+    let (open, _) = setup.database.start_sign_in(open).await.unwrap().unwrap();
+    // The stand-in gives the client its address, and no request is expected.
+    let fake = serve(vec![]).await;
+    let bank = bank_of(&fake);
+    // Another command has the turn, as a check of new keys does, and lets go after the address expired.
+    let turn = setup.database.environment_turn().await;
+    let letting_go = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(turn);
+    };
+    let (repaired, ()) = tokio::join!(setup.repair(&bank, connection), letting_go);
+    let refused = repaired.unwrap_err();
+    assert!(
+        matches!(refused, OpError::SignInWaiting { id, .. } if id == open.id),
+        "{refused}"
+    );
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
 async fn repair_needs_a_connection_that_exists_and_is_not_removed_and_the_plaid_keys() {
     let setup = setup();
     let fake = serve(vec![]).await;
