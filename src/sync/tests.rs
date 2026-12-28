@@ -1621,3 +1621,32 @@ async fn a_reached_time_is_stored_only_on_the_live_connection_it_was_read_for() 
         .unwrap();
     assert_eq!(record("item-1", 3).await, first, "a removed connection");
 }
+
+#[tokio::test]
+async fn a_reached_time_that_cannot_be_saved_is_logged_and_leaves_the_sync_and_the_consent_end_alone()
+ {
+    let setup = setup();
+    rusqlite::Connection::open(setup.path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_time BEFORE UPDATE OF provider_reached_at ON provider_connections
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    let (captured, _guard) = capture();
+    let (report, _) = setup
+        .poll_once(
+            vec![
+                page("first_loading.json"),
+                item_get_with_consent(Some("2025-12-15T00:00:00Z")),
+            ],
+            0,
+        )
+        .await;
+    assert!(!report.failed(), "{}", report.summary());
+    assert_eq!(reached_in_status(&setup).await, serde_json::Value::Null);
+    assert_eq!(consent_in_status(&setup, 0).await.0, "2025-12-15T00:00:00Z");
+    let log = captured.text();
+    let line = "the time Plaid last reached a bank could not be recorded";
+    assert!(log.contains(line), "{line} missing in: {log}");
+}
