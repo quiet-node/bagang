@@ -331,6 +331,11 @@ fn include_later(size: usize, budget: u64) -> Outcome {
     undo_exclusion(100, size, budget)
 }
 
+/// `owner_undo` of the exclusion of an import of `size` rows, with `size` journal entries written since, as [`include_later`] writes them: work that reads those entries once for each row grows with both.
+fn include_old(size: usize, budget: u64) -> Outcome {
+    undo_exclusion(size, size, budget)
+}
+
 /// `owner_undo` of the exclusion of an import of `rows` rows, with `entries` journal entries written since.
 fn undo_exclusion(rows: usize, entries: usize, budget: u64) -> Outcome {
     let mut bench = Bench::new();
@@ -395,6 +400,16 @@ fn undoing_an_old_exclusion_scales_linearly_with_the_journal_written_since() {
 
 #[test]
 #[ignore = "advisory until stable"]
+fn undoing_an_old_exclusion_scales_linearly_when_rows_and_journal_grow_together() {
+    assert_scales(
+        "undo of an old and large exclude_import",
+        1_000,
+        include_old,
+    );
+}
+
+#[test]
+#[ignore = "advisory until stable"]
 fn an_undo_scales_linearly_with_the_changes_of_its_batch() {
     assert_scales("undo", 1_000, undo);
 }
@@ -438,6 +453,7 @@ fn every_scenario_counts_steps_at_a_small_size_and_stops_over_budget() {
         ("exclude", exclude),
         ("include", include),
         ("include_later", include_later),
+        ("include_old", include_old),
     ] {
         let Outcome::Steps(steps) = run(20, u64::MAX) else {
             panic!("{what}: stopped without a budget");
