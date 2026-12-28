@@ -1197,6 +1197,7 @@ impl Journal<'_> {
     /// - Otherwise it gets the first category that a purchase here has: that of a live report before that of an ended one, that of an older feed before that of a newer one, that of a file last. When none has one, it gets none.
     /// - When a purchase here was given that category, and another one later, the later one counts.
     /// - A transaction with only withdrawn purchases keeps a category that was set on it directly too, so that an undo finds it, until the purchase that left with it shows it where it is now. One that no purchase is on any more keeps it in any case.
+    /// - A transaction with a live purchase that the correction does not concern is the exception to all of these: it keeps what it shows.
     ///
     /// Everything is read before anything is written, so the order of the transactions changes nothing.
     fn move_categories(
@@ -1230,7 +1231,7 @@ impl Journal<'_> {
             let held = self.held_category(history, transaction)?;
             let shows = |own: &SetCategory| held.2 == Some(own.choice);
             let mut reports = here.remove(&transaction).unwrap_or_default();
-            reports.sort_by(|one, next| next.0.cmp(&one.0).then_with(|| one.1.cmp(&next.1)));
+            reports.sort_by_key(|(lives, _)| !lives);
             let mut owned = Vec::new();
             for (_, reporter) in &reports {
                 owned.extend(self.own_category(history, reporter)?);
