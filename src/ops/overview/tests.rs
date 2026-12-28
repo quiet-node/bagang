@@ -2,9 +2,7 @@ use super::{OverviewRequest, overview};
 use crate::bank_text::BankText;
 use crate::money::Cents;
 use crate::ops::{Agent, Caller, OpError, PAGE, SyncStatusRequest, accounts_and_sync_status};
-use crate::plaid::{
-    Changes, History, List, PlaidError, Refusal, Refused, Removed, Skipped, Transaction,
-};
+use crate::plaid::{Changes, History, PlaidError, Refusal, Refused, Removed, Skipped, Transaction};
 use crate::secret::Secret;
 use crate::storage::testing::{
     CONNECTED_AT, add_account, add_connection, add_spending_category, add_transaction, classify,
@@ -128,8 +126,6 @@ fn refusal(id: &str, reason: Refused) -> Refusal {
         amount_text: Some("12.345".to_owned()),
         date: Some("2026-03-02".parse().unwrap()),
         reason,
-        list: List::Added,
-        place: 0,
     }
 }
 
@@ -999,10 +995,7 @@ async fn a_refused_newer_copy_is_listed_beside_its_purchase_that_stays_counted_a
             History::Complete,
         )
         .await;
-    let newer = Refusal {
-        list: List::Modified,
-        ..refusal("t-1", Refused::MoreThanTwoDecimals)
-    };
+    let newer = refusal("t-1", Refused::MoreThanTwoDecimals);
     setup
         .sync_refusing(setup.bank, "item-1", Vec::new(), &[], vec![newer])
         .await;

@@ -629,6 +629,35 @@ async fn an_agent_undoes_only_a_batch_an_agent_made_by_classify_or_undo() {
 }
 
 #[tokio::test]
+async fn an_undo_of_a_batch_that_does_not_exist_is_not_found_and_changes_nothing() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let (grocer, _) = (e.add("GROCER"), e.add("DINER"));
+    let last = e.classify(&full, vec![direct(grocer, GROCERIES)]).await;
+    let categories = e.categories();
+    let entries = testing::entries(&e.path).len();
+    let batches = testing::batch_ids(&e.path);
+    assert_eq!(batches.last(), Some(&last.0));
+
+    // The next number is the one the undo's own batch takes.
+    for unknown in [last.0 + 1, last.0 + 2, 0, -1, i64::MAX] {
+        for preview in [false, true] {
+            let error = e.undo(&full, BatchId(unknown), preview).await.unwrap_err();
+            assert!(
+                matches!(error, OpError::BatchNotFound { batch } if batch.0 == unknown),
+                "{unknown}, preview {preview}: {error:?}"
+            );
+            assert_eq!(e.categories(), categories);
+            assert_eq!(testing::entries(&e.path).len(), entries);
+            assert_eq!(testing::batch_ids(&e.path), batches);
+        }
+    }
+    // The refusals used no number, and the newest batch can still be undone.
+    let undone = e.undo(&full, last, false).await.unwrap();
+    assert_eq!(undone.batch, Some(BatchId(last.0 + 1)));
+}
+
+#[tokio::test]
 async fn only_a_full_key_undoes() {
     let e = engine();
     let full = e.agent("claude", KeyKind::Full).await;

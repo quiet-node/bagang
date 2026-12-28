@@ -19,6 +19,33 @@ pub(crate) fn fixture(name: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
 }
 
+/// A page of an update. Its added and modified lists hold the given transactions, each written as `(identifier, amount)`, and its removed list the given identifiers.
+pub(crate) fn page_of(
+    added: &[(&str, &str)],
+    modified: &[(&str, &str)],
+    removed: &[&str],
+    next: &str,
+    more: bool,
+) -> String {
+    let list = |items: &[(&str, &str)]| {
+        items
+            .iter()
+            .map(|(id, amount)| format!(r#"{{"transaction_id": "{id}", "account_id": "account-checking-1", "amount": {amount}, "iso_currency_code": "USD", "date": "2026-12-01", "authorized_date": null, "name": "SHOP", "pending": false, "pending_transaction_id": null}}"#))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let removed: Vec<_> = removed
+        .iter()
+        .map(|id| serde_json::json!({"transaction_id": id}))
+        .collect();
+    format!(
+        r#"{{"added": [{}], "modified": [{}], "removed": {}, "next_cursor": "{next}", "has_more": {more}, "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE"}}"#,
+        list(added),
+        list(modified),
+        serde_json::Value::from(removed)
+    )
+}
+
 /// An answer of `/link/token/get` with one finished session that holds the fields of `ended` and no other sign of how it ended.
 pub(crate) fn finished_session(ended: serde_json::Value) -> String {
     let mut answer: serde_json::Value =

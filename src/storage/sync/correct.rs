@@ -859,7 +859,7 @@ impl Journal<'_> {
             return Err(StorageError::BankAccountChanged);
         }
         let accounts = stored_accounts(self.tx)?;
-        let named = self.account_of(connection, provider_account)? == Some(from);
+        let named = self.accounts_of(connection)?.get(provider_account) == Some(&from);
         let (name, last_four) = described(&history, &key, &accounts)?;
         let joined = if let Some(to) = to {
             let (chosen, reported) = find(&accounts, to)?;

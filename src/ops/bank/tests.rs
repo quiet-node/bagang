@@ -299,6 +299,40 @@ async fn connect_while_a_repair_is_open_is_refused() {
 }
 
 #[tokio::test]
+async fn connect_at_the_trial_plan_s_connection_limit_says_so_and_stores_nothing() {
+    let setup = setup();
+    let refusal = Reply::status(429, fixture("error_trial_connection_limit.json"));
+    let fake = serve(vec![refusal]).await;
+    let error = setup.connect(&bank_of(&fake)).await.unwrap_err();
+    assert_eq!(error.code(), "plaid_trial_connection_limit");
+    let said = format!("{error}. {}", error.hint());
+    for part in [
+        "connection limit of Plaid's Trial plan is reached",
+        "removed bank gives no connection back",
+        "paid plan",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+    assert!(!said.contains("again"), "{said}");
+    assert!(sign_ins(&setup.path).is_empty());
+}
+
+#[tokio::test]
+async fn connect_that_plaid_rate_limits_otherwise_is_answered_as_unreachable() {
+    let setup = setup();
+    for body in [
+        fixture("error_rate_limit.json"),
+        "{}".to_owned(),
+        "not json".to_owned(),
+    ] {
+        let fake = serve(vec![Reply::status(429, body)]).await;
+        let error = setup.connect(&bank_of(&fake)).await.unwrap_err();
+        assert!(matches!(error, OpError::PlaidUnreachable), "{error}");
+    }
+    assert!(sign_ins(&setup.path).is_empty());
+}
+
+#[tokio::test]
 async fn connect_when_plaid_cannot_be_reached_stores_nothing() {
     let setup = setup();
     for reply in [
@@ -842,6 +876,36 @@ async fn repair_while_another_sign_in_is_open_is_refused() {
     );
     assert!(fake.requests().is_empty());
     setup.sign_ins.stop().await;
+}
+
+#[tokio::test]
+async fn a_repair_that_waited_past_the_expiry_of_the_open_address_returns_no_address() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let open = NewSignIn {
+        kind: SignInKind::Repair(connection),
+        link_token: Secret::new(LINK_TOKEN.to_owned()),
+        url: Secret::new(URL.to_owned()),
+        expires_at: now() + jiff::SignedDuration::from_secs(1),
+        now: now(),
+    };
+    let (open, _) = setup.database.start_sign_in(open).await.unwrap().unwrap();
+    // The stand-in gives the client its address, and no request is expected.
+    let fake = serve(vec![]).await;
+    let bank = bank_of(&fake);
+    // Another command has the turn, as a check of new keys does, and lets go after the address expired.
+    let turn = setup.database.environment_turn().await;
+    let letting_go = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(turn);
+    };
+    let (repaired, ()) = tokio::join!(setup.repair(&bank, connection), letting_go);
+    let refused = repaired.unwrap_err();
+    assert!(
+        matches!(refused, OpError::SignInWaiting { id, .. } if id == open.id),
+        "{refused}"
+    );
+    assert!(fake.requests().is_empty());
 }
 
 #[tokio::test]
