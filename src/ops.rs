@@ -235,6 +235,14 @@ async fn backup_state(database: &Database) -> Result<BackupState, OpError> {
     )
 }
 
+/// What the owner reads once the connections of the Plaid Trial plan are used, at a refused start and at the end of a refused sign-in.
+pub(crate) const TRIAL_LIMIT_REACHED: &str =
+    "the connection limit of Plaid's Trial plan is reached, so no bank can be added";
+
+/// Why trying again or removing a bank does not help, and what does.
+pub(crate) const TRIAL_LIMIT_WAY_ON: &str =
+    "a removed bank gives no connection back, and Plaid asks for a paid plan to add more banks";
+
 /// An operation's error. Its code is returned in the response envelope, and a released code is never renamed (ADR-0025 decision 8).
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OpError {
@@ -410,6 +418,9 @@ pub(crate) enum OpError {
     /// Plaid could not be reached, or sent an answer the engine could not read.
     #[error("Plaid could not be reached; nothing was changed")]
     PlaidUnreachable,
+    /// The connections of the Plaid Trial plan are used, so Plaid adds no bank.
+    #[error("{}; nothing was changed", TRIAL_LIMIT_REACHED)]
+    PlaidTrialConnectionLimit,
     /// The keys belong to another Plaid environment than the bank connections this data folder holds, or than a bank sign-in that may still make one (ADR-0013 decision 12).
     #[error(
         "this data folder holds bank connections, or a bank sign-in that may still make one, of Plaid's {} environment, and one data folder holds one environment",
@@ -623,6 +634,7 @@ impl OpError {
             Self::MerchantCategoryConflict { .. } => "merchant_category_conflict",
             Self::PlaidKeysRefused { .. } => "plaid_keys_refused",
             Self::PlaidUnreachable => "plaid_unreachable",
+            Self::PlaidTrialConnectionLimit => "plaid_trial_connection_limit",
             Self::PlaidEnvironmentMismatch { .. } => "plaid_environment_mismatch",
             Self::PlaidKeysMissing => "plaid_keys_missing",
             Self::SignInWaiting { .. } => "sign_in_waiting",
@@ -771,6 +783,7 @@ impl OpError {
             Self::PlaidUnreachable => {
                 "check the network connection and try again; Plaid's status page shows an outage"
             }
+            Self::PlaidTrialConnectionLimit => TRIAL_LIMIT_WAY_ON,
             Self::PlaidEnvironmentMismatch { .. } => {
                 "enter keys of that environment, or keep the other environment's data in a data folder of its own, named by BAGANG_DATA_DIR"
             }
