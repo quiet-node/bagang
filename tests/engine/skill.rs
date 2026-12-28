@@ -182,8 +182,11 @@ fn tool_schemas() -> Vec<Value> {
         .unwrap_or_else(|| panic!("no list of tools: {}", answer.body))
 }
 
-/// Whether `value` fits `schema`, a part of the input schema `root`. An object with properties takes no other field, as the server refuses one. It reads the keywords the schemas of the tools use.
+/// Whether `value` fits `schema`, a part of the input schema `root`. An object with properties takes no other field, as the server refuses one. It reads `$ref`, `oneOf`, `anyOf`, `type`, `const`, `enum`, `properties`, `required`, and `items`. A schema that is not there fits nothing.
 fn fits(value: &Value, schema: &Value, root: &Value) -> bool {
+    if !schema.is_object() {
+        return false;
+    }
     let target = schema["$ref"].as_str().map(|path| {
         root.pointer(path.trim_start_matches('#'))
             .expect("a reference names a definition")
@@ -252,7 +255,17 @@ fn argument_problem(skill: &str, tools: &[Value]) -> Option<String> {
     let section = section.split("\n## ").next().unwrap_or_default();
 
     // The JSON examples, in the lines that start with the name of their tool.
-    for tool in ["classify", "correct", "undo"] {
+    let with_examples = ["classify", "correct", "undo"];
+    let unchecked = section.lines().find(|line| {
+        line.contains('{')
+            && !with_examples
+                .iter()
+                .any(|tool| line.starts_with(&format!("- `{tool}`: ")))
+    });
+    if let Some(line) = unchecked {
+        return Some(format!("an example that no tool is named for: {line}"));
+    }
+    for tool in with_examples {
         let schema = input(tool);
         let start = format!("- `{tool}`: ");
         let line = section.lines().find_map(|line| line.strip_prefix(&start));
@@ -311,12 +324,16 @@ fn argument_problem(skill: &str, tools: &[Value]) -> Option<String> {
         return Some("edit_categories: no values of change".into());
     };
     let schema = input("edit_categories");
-    for (_, value) in spans(values) {
+    let (values, names) = (spans(values), spans(names));
+    if values.is_empty() || names.is_empty() {
+        return Some("edit_categories: no value of change, or no name".into());
+    }
+    for (_, value) in values {
         if !fits(&json!(value), &schema["properties"]["change"], schema) {
             return Some(format!("edit_categories: change has no value {value}"));
         }
     }
-    for (_, name) in spans(names) {
+    for (_, name) in names {
         if schema["properties"].get(name).is_none() {
             return Some(format!("edit_categories: no argument {name}"));
         }
@@ -339,10 +356,13 @@ fn argument_problem(skill: &str, tools: &[Value]) -> Option<String> {
             }
         }
     }
+    let told = "The `cursor` of `history` is an object, not a quoted text.";
     let history = input("history");
     let quoted = json!(r#"{"entry":12}"#);
-    if line.is_none() || fits(&quoted, &history["properties"]["cursor"], history) {
-        return Some("history: the cursor is not told, or is a quoted text".into());
+    if !line.is_some_and(|line| line.contains(told))
+        || fits(&quoted, &history["properties"]["cursor"], history)
+    {
+        return Some("history: the cursor is not told, or takes a quoted text".into());
     }
     None
 }
