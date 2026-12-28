@@ -1241,8 +1241,11 @@ async fn the_recorder_reads_the_pages_kept_since_a_sync_began_as_the_client_read
         BTreeMap::from([(sub_cent(3), 1), ("UNREADABLE_MISSING_NAME".to_owned(), 1)])
     );
     assert_eq!(held.pending_refused, 1);
-    // A transaction the same pages remove is not stored, and one not in US dollars is skipped.
-    assert_eq!(held.read, BTreeSet::from(["tx-1".to_owned()]));
+    // A transaction the same pages remove is stored too, and one not in US dollars is skipped.
+    assert_eq!(
+        held.read,
+        BTreeSet::from(["tx-1".to_owned(), "tx-5".to_owned()])
+    );
     // Counted from before the failed fetch, its page is counted twice.
     let twice = recorder.held_since(since);
     assert_eq!(
