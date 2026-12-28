@@ -4,6 +4,7 @@
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,8 @@ import tempfile
 import unittest
 
 import yaml
+
+import mac_needed
 
 SCRIPTS = pathlib.Path(__file__).resolve().parent
 CI = SCRIPTS.parent / "workflows" / "ci.yml"
@@ -20,7 +23,10 @@ UNREAD = (
     ".claude/settings.json",
     ".claude/hooks/stop-checks.sh",
     ".claude/skills/rust-standards/SKILL.md",
+    ".github/required-tests.txt",
+    ".github/scripts/money_loss.py",
     ".github/workflows/keel-pr-check.yml",
+    ".github/workflows/release.yml",
     "CLAUDE.md",
     "CONTRIBUTING.md",
     "LICENSE",
@@ -126,6 +132,17 @@ class ScriptTests(Repository):
 
     def test_an_unreadable_change_runs_both(self):
         self.check(BOTH, self.changed("README.md"), base="0" * 40)
+
+
+class TestJobTests(unittest.TestCase):
+    """The tests job of ci.yml, whose macOS run the list leaves out."""
+
+    def test_every_github_file_it_uses_on_macos_keeps_macos(self):
+        steps = yaml.safe_load(CI.read_text())["jobs"]["test"]["steps"]
+        on_macos = "".join(str(step) for step in steps if step.get("if") != "runner.os == 'Linux'")
+        for path in re.findall(r"\.github/[\w./-]*\w", on_macos):
+            with self.subTest(path=path):
+                self.assertFalse(mac_needed.is_unread(path, False))
 
 
 class StepTests(Repository):

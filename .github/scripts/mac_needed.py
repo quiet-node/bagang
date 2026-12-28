@@ -19,10 +19,9 @@ import harness_paths
 
 LINUX = "ubuntu-latest"
 MACOS = "macos-latest"
-UNREAD_DIRS = (".claude/", "docs/")
+UNREAD_DIRS = (".claude/", ".github/", "docs/")
 UNREAD_FILES = frozenset(
     {
-        ".github/workflows/keel-pr-check.yml",
         "CLAUDE.md",
         "CONTRIBUTING.md",
         "LICENSE",
@@ -30,8 +29,16 @@ UNREAD_FILES = frozenset(
         "SECURITY.md",
     }
 )
-# Under an unread directory, but a Rust test includes it.
-READ_FILES = frozenset({"docs/decisions/0006-duplicate-removal.md"})
+# Under an unread directory, but these keep macOS: the workflow that runs the tests,
+# the two scripts that decide, and the record that a Rust test includes.
+READ_FILES = frozenset(
+    {
+        ".github/scripts/harness_paths.py",
+        ".github/scripts/mac_needed.py",
+        ".github/workflows/ci.yml",
+        "docs/decisions/0006-duplicate-removal.md",
+    }
+)
 
 
 def is_unread(path, symlink):
