@@ -325,10 +325,13 @@ pub enum BankCommand {
         /// The connection's identifier, as sync-status --owner shows it.
         connection: i64,
     },
-    /// Remove a bank connection: Plaid stops serving it and polling stops. The connection is kept, marked removed, and its accounts are closed; their transactions stay counted. A removal cannot be undone. In this version totals can be wrong after the same bank is connected again.
+    /// Remove a bank connection: Plaid stops serving it and polling stops. The connection is kept, marked removed, and its accounts are closed; their transactions stay counted. A removal cannot be undone. In this version totals can be wrong after the same bank is connected again. The command shows what ends and asks first, and with no terminal it removes nothing unless given --yes.
     Remove {
         /// The connection's identifier, as sync-status --owner shows it.
         connection: i64,
+        /// Confirm the removal in advance, which the command otherwise asks about on the terminal.
+        #[arg(long)]
+        yes: bool,
     },
     /// List the accounts of a bank, those of its removed connections too, with the stored account each belongs to, then ask which one to correct: it can belong to another stored account of the same bank, or to a new one. An empty answer changes nothing. The bank is asked nothing. To take a correction back, run the command again and choose the earlier account.
     Accounts {

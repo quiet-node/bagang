@@ -86,6 +86,7 @@ fn the_http_port_does_not_offer_the_connect_commands() {
         "answer_sign_in",
         "cancel_sign_in",
         "repair_connection",
+        "check_remove_connection",
         "remove_connection",
         "bank_accounts",
         "correct_account",
@@ -131,6 +132,10 @@ fn connect_first_lists_the_connected_banks_and_what_a_second_sign_in_can_break()
         ),
         (
             seed::bank(&folders, None, false),
+            "a bank with no name".to_owned(),
+        ),
+        (
+            seed::bank(&folders, Some("\u{200b}"), false),
             "a bank with no name".to_owned(),
         ),
     ];
@@ -227,11 +232,12 @@ fn a_command_on_a_connection_that_does_not_exist_is_refused_with_its_code() {
     }
 }
 
-/// Answers the next owner commands on the socket of `folders` in place of the engine, each with the next body of `answers`.
-fn answer_with(folders: &Folders, answers: &[String]) -> std::thread::JoinHandle<()> {
+/// Answers the next owner commands on the socket of `folders` in place of the engine, each with the next body of `answers`. Returns the requests.
+fn answer_with(folders: &Folders, answers: &[String]) -> std::thread::JoinHandle<Vec<String>> {
     let listener = std::os::unix::net::UnixListener::bind(folders.socket()).unwrap();
     let answers = answers.to_vec();
     std::thread::spawn(move || {
+        let mut requests = Vec::new();
         for body in answers {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = Vec::new();
@@ -247,8 +253,29 @@ fn answer_with(folders: &Folders, answers: &[String]) -> std::thread::JoinHandle
                 "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
             )
             .unwrap();
+            requests.push(String::from_utf8(request).unwrap());
         }
+        requests
     })
+}
+
+/// The number of a connection can stand for another bank after a restore, so the server can judge a removal only by what the command read before it.
+#[test]
+fn a_removal_carries_what_the_command_read_of_the_connection() {
+    for removed in [true, false] {
+        let read = serde_json::json!({"institution": "First Platypus Bank", "open_accounts": 2, "connected_at": "2026-12-01T00:00:00Z", "removed": removed});
+        let checked = serde_json::json!({"ok": true, "data": read});
+        let answered = serde_json::json!({"ok": true, "data": {"removed": !removed}});
+        let folders = Folders::new();
+        let engine = answer_with(&folders, &[checked.to_string(), answered.to_string()]);
+        let output = folders.run(&["bank", "remove", "1", "--yes"]);
+        assert!(output.status.success(), "{output:?}");
+        let requests = engine.join().unwrap();
+        assert!(requests[1].starts_with("POST /owner/remove_connection "));
+        let (_, body) = requests[1].split_once("\r\n\r\n").unwrap();
+        let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(sent, serde_json::json!({"connection": 1, "shown": read}));
+    }
 }
 
 #[test]
@@ -295,24 +322,75 @@ fn text_from_a_bank_cannot_control_the_terminal_through_a_printed_answer() {
     }
 }
 
-/// The help is the last place that warns the owner before a removal, which asks nothing and cannot be undone.
+/// What the help of a removal and the text before its question both warn of.
+const COUNTED_WRONG: &str =
+    "In this version totals can be wrong after the same bank is connected again";
+
+#[test]
+fn a_removal_with_no_terminal_shows_what_ends_removes_nothing_and_names_the_flag() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    let bank = seed::bank(&folders, Some("Tartan\u{1b}[2J Bank"), false);
+    let output = folders
+        .command(&["bank", "remove", &bank])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["error"]["code"], "removal_not_confirmed", "{answer}");
+    let error = stderr(&output);
+    let ends =
+        format!("This ends connection {bank}: Tartan[2J Bank, and closes its 2 open accounts.");
+    for said in [&ends, COUNTED_WRONG, "--yes"] {
+        assert!(error.contains(said), "{said}: {error}");
+    }
+    assert!(!error.contains("Remove this bank?"), "{error}");
+    assert!(!error.contains("sentinel"), "{error}");
+    let status = folders.run(&["sync-status", "--owner"]);
+    let status: serde_json::Value = serde_json::from_str(&stdout(&status)).unwrap();
+    for account in status["data"]["accounts"].as_array().unwrap() {
+        assert_eq!(account["closed"], false, "{status}");
+        assert!(account["connection"]["removed_at"].is_null(), "{status}");
+    }
+}
+
+#[test]
+fn removing_a_bank_that_was_removed_answers_that_nothing_was_removed_with_no_question() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    let bank = seed::bank(&folders, Some("Removed Bank"), true);
+    for args in [
+        &["bank", "remove", &bank][..],
+        &["bank", "remove", &bank, "--yes"],
+    ] {
+        let output = folders.run(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(answer["data"]["removed"], false, "{args:?}: {answer}");
+        assert_eq!(stderr(&output), "", "{args:?}");
+    }
+}
+
+/// The help warns the owner before a removal, which cannot be undone.
 #[test]
 fn the_help_of_a_removal_and_of_closing_an_account_says_that_a_removal_cannot_be_undone() {
     let folders = Folders::new();
     for (command, said) in [
         (
             ["bank", "remove"],
-            "A removal cannot be undone. In this version totals can be wrong after the same bank is connected again",
+            format!("A removal cannot be undone. {COUNTED_WRONG}"),
         ),
         (
             ["account", "close"],
-            "An account of a connected bank cannot be closed on its own: removing the bank closes all its accounts and cannot be undone",
+            "An account of a connected bank cannot be closed on its own: removing the bank closes all its accounts and cannot be undone".to_owned(),
         ),
     ] {
         let output = folders.command(&command).arg("--help").output().unwrap();
         assert!(output.status.success(), "{output:?}");
         let help = stdout(&output);
-        assert!(help.contains(said), "{said}: {help}");
+        assert!(help.contains(&said), "{said}: {help}");
     }
 }
 
@@ -349,11 +427,21 @@ fn the_owner_socket_answers_each_connect_command_with_its_code() {
         ),
         ("repair_connection", "{}", "invalid_request"),
         (
-            "remove_connection",
+            "check_remove_connection",
             r#"{"connection": 1}"#,
             "connection_not_found",
         ),
-        ("remove_connection", "{}", "invalid_request"),
+        ("check_remove_connection", "{}", "invalid_request"),
+        (
+            "remove_connection",
+            r#"{"connection": 1, "shown": {"institution": null, "open_accounts": 0, "connected_at": "2026-12-01T00:00:00Z", "removed": false}}"#,
+            "connection_not_found",
+        ),
+        (
+            "remove_connection",
+            r#"{"connection": 1}"#,
+            "invalid_request",
+        ),
         (
             "bank_accounts",
             r#"{"connection": 1}"#,

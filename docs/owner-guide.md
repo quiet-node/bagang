@@ -196,7 +196,7 @@ A repair cannot add an account yet ([#328](https://github.com/quiet-node/bagang/
 
 **Read this first.** The removal cannot be undone. Purchases can count twice in the cases named below.
 
-1. `bagang bank remove <connection>`
+1. `bagang bank remove <connection>`. It shows the bank that ends and asks `Remove this bank?`. Check the name, then answer `yes`. Any other answer removes nothing.
 2. `bagang bank connect`, and on the bank's page tick **every** account to share, the earlier ones too.
 3. For each account, the command can ask whether it is one that you closed. Answer `y` when it is the same account, or the number of the right one when it lists several.
 
