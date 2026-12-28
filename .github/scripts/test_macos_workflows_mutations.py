@@ -107,10 +107,7 @@ RELEASE_BUILD = "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 30\n"
 RELEASE_BUILD_COMMAND = '        run: cargo build --release --locked --target "$TARGET"\n'
 RELEASE_NEEDS = "needs: [guard, money-loss, macos-tests]"
 NIGHTLY_JOB = "    timeout-minutes: 45\n"
-CI_LIST = "        os: ${{ fromJSON(needs.test-systems.outputs.systems) }}\n"
-CI_BOTH = "          systems='[\"ubuntu-latest\", \"macos-latest\"]'\n"
-CI_BASE_REF = "          ref: ${{ github.event.pull_request.base.sha || github.sha }}\n"
-CI_PICK = "        id: pick\n"
+CI_LIST = "        os: [ubuntu-latest, macos-latest]\n"
 CI_RUNNER = "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 30\n"
 CI_TEST = CI_LIST + CI_RUNNER
 CI_NEEDS = "needs: [fmt, clippy, test, "
@@ -208,9 +205,6 @@ CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, 
     ("ci_macos_in_a_key_the_runner_does_not_use", ci(CI_LIST, "        os: [ubuntu-latest]\n        runner: [macos-latest]\n")),
     ("ci_runner_named_by_fromjson", ci(CI_LIST, "        os: ${{ fromJSON('[\"ubuntu-latest\", \"macos-latest\"]') }}\n")),
     ("ci_runner_with_an_exclude", ci(CI_LIST, CI_LIST + "        exclude:\n          - os: macos-latest\n")),
-    ("ci_without_macos_by_default", ci(CI_BOTH, CI_BOTH.replace(', "macos-latest"', ""))),
-    ("ci_systems_chosen_by_the_head_script", ci(CI_BASE_REF, "")),
-    ("ci_systems_step_skipped", ci(CI_PICK, CI_PICK + "        if: false\n")),
     ("ci_test_job_continues_on_error", ci(CI_TEST, CI_TEST + "    continue-on-error: true\n")),
     ("ci_test_job_skipped", ci(CI_TEST, CI_TEST + "    if: false\n")),
     ("ci_required_without_the_test_job", ci(CI_NEEDS, "needs: [fmt, clippy, ")),
