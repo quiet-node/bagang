@@ -326,7 +326,7 @@ impl Update {
     /// Joins the pages into the changes to apply. `known` tells whether the connection holds an account.
     ///
     /// A page says one thing about an identifier: its removal, or else its last copy, a modified copy being later than an added one (ADR-0006 decision 14). The last page that removes the identifier or sends it for a known account decides, and what other pages remove or send for a known account is dropped (ADR-0006 decision 6). A copy the engine refuses, for its amount, for a field it cannot read, or for its unknown account, changes nothing that is stored, so between pages, not inside one page, it decides nothing: it is kept beside the decision when it is later, and dropped when it is earlier (ADR-0023 decision 36).
-    pub(crate) fn join(self, known: impl Fn(&str) -> bool) -> Changes {
+    pub(crate) fn join(self, known: impl Fn(&str) -> bool) -> (Changes, Vec<Transaction>) {
         let mut joined = self.changes;
         for mut page in self.pages {
             // Each identifier the page removes or sends in a readable copy, and whether that decides it.
@@ -361,7 +361,7 @@ impl Update {
             joined.removed.extend(page.removed);
             joined.refused.extend(page.refused);
         }
-        joined
+        (joined, Vec::new())
     }
 }
 
@@ -445,7 +445,7 @@ impl PlaidClient {
         cursor: &str,
     ) -> Result<Changes, PlaidError> {
         let update = self.fetch_update(access_token, cursor).await?;
-        Ok(update.join(|_| true))
+        Ok(update.join(|_| true).0)
     }
 }
 

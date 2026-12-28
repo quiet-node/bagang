@@ -773,7 +773,7 @@ impl Journal<'_> {
     fn apply(&mut self, connection: ConnectionId, update: Update) -> Result<Applied, StorageError> {
         // Read once, so the pages are joined and the copies are refused by the same answer.
         let accounts = self.accounts_of(connection)?;
-        let changes = update.join(|account| accounts.contains_key(account));
+        let (changes, _) = update.join(|account| accounts.contains_key(account));
         let mut applied = Applied::default();
         let mut replacing = Vec::new();
         let mut supplied = Vec::new();

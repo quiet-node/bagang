@@ -452,6 +452,51 @@ async fn a_later_page_replaces_what_earlier_pages_said_about_the_identifiers_it_
     assert_eq!(changes.skipped.unreadable, 3);
 }
 
+/// Beside the changes, the last copy of each identifier that the update leaves removed is kept: `b` was changed on the page that removed it, `c` was removed on a later page, and `f` was removed once more. `d` was sent again, and `x` was never sent. A copy for an unknown account is not kept.
+#[tokio::test]
+async fn joining_the_pages_keeps_the_last_copy_of_what_the_update_sent_and_withdrew() {
+    let pages = || {
+        let first = page_of(
+            &[("b", "1.00"), ("c", "3.00"), ("d", "4.00"), ("f", "6.00")],
+            &[("b", "2.00")],
+            &["b", "d", "f"],
+            "cursor-2",
+            true,
+        );
+        let second = page_of(
+            &[("d", "5.00"), ("e", "7.00")],
+            &[],
+            &["c", "f", "x"],
+            "cursor-3",
+            false,
+        );
+        vec![Reply::ok(first), Reply::ok(second)]
+    };
+    for (known, kept) in [
+        (true, &[("f", 600), ("b", 200), ("c", 300)][..]),
+        (false, &[]),
+    ] {
+        let fake = serve(pages()).await;
+        let update = fake
+            .client()
+            .fetch_update(&access_token(), "cursor-1")
+            .await
+            .unwrap();
+        let (changes, withdrawn) = update.join(|_| known);
+        let withdrawn: Vec<_> = withdrawn
+            .iter()
+            .map(|sent| (sent.transaction_id.as_str(), sent.amount.count()))
+            .collect();
+        assert_eq!(withdrawn, kept);
+        let added: Vec<_> = changes
+            .added
+            .iter()
+            .map(|sent| sent.transaction_id.as_str())
+            .collect();
+        assert_eq!(added, ["d", "e"]);
+    }
+}
+
 #[tokio::test]
 async fn the_first_fetch_sends_no_cursor() {
     let fake = serve(vec![Reply::ok(fixture("transactions_sync_empty.json"))]).await;
