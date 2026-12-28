@@ -5232,6 +5232,17 @@ fn a_correction_repeats_only_what_the_bank_said() {
         // The bank withdrew `a` itself, and it only came back along with `c`.
         ("a | NEW | c | x c, x a | c", 0, 1, 1),
         ("a | NEW | c | x a, x c | c", 0, 1, 1),
+        // The update that sent `c` again withdrew `a`, which only came back along with it.
+        ("a | NEW | c | x c | x a, c", 0, 1, 1),
+        ("a | NEW | c | x c | x a, c", 1, 1, 1),
+        ("a | NEW | c | x c | x a & c", 0, 1, 1),
+        ("a | NEW | c | x c | x a & c", 1, 1, 1),
+        ("a | NEW | c | x c | c & x a", 0, 1, 1),
+        // Two replaced feeds reported `a`, and the bank withdrew it in the update that sent `c` again.
+        ("a | NEW | a | NEW | c | x c | x a, c", 0, 1, 1),
+        ("a | NEW | a | NEW | c | x c | x a, c", 1, 1, 1),
+        // The withdrawal of `a` ended `c` too, and `c` brought the report of the replaced feed under `a` back.
+        ("c | NEW | a | NEW | a | x a, c", 1, 1, 1),
         // The correction withdraws the later name `c` first again, so `a` ends along with it and comes back with it.
         ("a, b | NEW | c | x c, x a | c | NEW | c", 2, 2, 2),
         // The bank withdrew `d` itself after `d` had ended along with `c`.
