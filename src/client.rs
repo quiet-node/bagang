@@ -583,9 +583,12 @@ fn expired_notice(resume: &str, connects: bool) -> String {
     notice
 }
 
-/// What the command says when the sign-in it follows was cancelled: because it failed at Plaid, with Plaid's error `code` when the engine kept one, or by the owner, a restore, or, for a repair, the removal of its connection. A repair of a removed connection is refused, so the notice then says what happens to its purchases. Plaid offers no way to close its page, so the notice warns against the old address.
+/// What the command says when the sign-in it follows was cancelled: because it failed at Plaid, with Plaid's error `code` when the engine kept one, because Plaid reported a connect finished with no public token, or by the owner, a restore, or, for a repair, the removal of its connection. A repair of a removed connection is refused, so the notice then says what happens to its purchases. Plaid offers no way to close its page, so the notice warns against the old address.
 fn cancelled_notice(code: Option<&str>, resume: &str, connects: bool) -> String {
     let ended = match code {
+        Some(crate::sign_in::NO_PUBLIC_TOKEN) => format!(
+            "The sign-in ended: Plaid reported it finished, but sent no result the engine can use. No connection was stored, and Plaid may still count one. To try again, run {resume} again"
+        ),
         Some(code) => {
             let code = shown(code);
             format!(
