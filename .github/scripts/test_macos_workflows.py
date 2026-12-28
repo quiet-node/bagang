@@ -74,7 +74,7 @@ ci.yml:
       strategy:
         fail-fast: false
         matrix:
-          os: [ubuntu-latest, macos-latest]
+          os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
       runs-on: ${{ matrix.os }}
       timeout-minutes: 30
       steps:
