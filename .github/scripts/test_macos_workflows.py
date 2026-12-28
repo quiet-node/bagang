@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that the macOS tests run where ADR-0026 decision 22 puts them, and that the two required checks of the project's own CI are posted as ADR-0021 decision 7 says, by comparing the workflows with one expected value.
 
-EXPECTED holds the settings of ci.yml, fail-before-pass.yml, nightly-macos.yml and release.yml, and every job of them: whole for a job that runs the macOS tests, acts on their result or posts a check that every merge needs, the name and the runner for a job on plain `ubuntu-latest`, and everything but the steps for any other job. Anything that differs from it is a problem: a key, a value, a step or a job, known or not. YAML comments do not count; every line of a `run` block does, a shell comment included. A wanted change of these parts also changes EXPECTED in the same pull request, where the reviewer sees it: a new Linux job takes one line there. The check does not protect against a change of both.
+EXPECTED holds the settings of ci.yml, fail-before-pass.yml, nightly-macos.yml and release.yml, and every job of them: whole for a job that runs the macOS tests or chooses whether they run, acts on their result or posts a check that every merge needs, the name and the runner for a job on plain `ubuntu-latest`, and everything but the steps for any other job. Anything that differs from it is a problem: a key, a value, a step or a job, known or not. YAML comments do not count; every line of a `run` block does, a shell comment included. A wanted change of these parts also changes EXPECTED in the same pull request, where the reviewer sees it: a new Linux job takes one line there. The check does not protect against a change of both.
 
 In every workflow file a key that is written twice is a problem, and so is a file that the check cannot read as a workflow. A file that takes longer than SECONDS to judge is reported too. In a workflow that EXPECTED does not hold, so is a job whose id or name can read as a check of REQUIRED. The check reads the job ids and names in the workflow files only: it does not see a check that a workflow creates through GitHub's API.
 """
@@ -71,10 +71,11 @@ ci.yml:
     money-loss-exemptions: {name: money-loss exemptions, runs-on: ubuntu-latest}
     test:
       name: tests (${{ matrix.os }})
+      needs: test-systems
       strategy:
         fail-fast: false
         matrix:
-          os: [ubuntu-latest, macos-latest]
+          os: ${{ fromJSON(needs.test-systems.outputs.systems) }}
       runs-on: ${{ matrix.os }}
       timeout-minutes: 30
       steps:
@@ -127,6 +128,35 @@ ci.yml:
             RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d ' ' -f 1)"
             export RUSTUP_TOOLCHAIN
             bash .claude/hooks/test-hooks.sh
+    test-systems:
+      name: systems to test
+      runs-on: ubuntu-latest
+      timeout-minutes: 10
+      outputs:
+        systems: ${{ steps.pick.outputs.systems }}
+      steps:
+        - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+          with:
+            persist-credentials: false
+            fetch-depth: 0
+        - name: Test the choice of systems
+          run: python3 .github/scripts/test_mac_needed.py
+        - name: Choose the systems the tests run on
+          id: pick
+          env:
+            EVENT: ${{ github.event_name }}
+            PR_BASE: ${{ github.event.pull_request.base.sha }}
+            PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          run: |
+            systems='["ubuntu-latest", "macos-latest"]'
+            script=.github/scripts/mac_needed.py
+            if [ "$EVENT" = pull_request ] && git cat-file -e "$PR_BASE:$script" 2>/dev/null; then
+              folder="$(mktemp -d)"
+              git show "$PR_BASE:$script" > "$folder/mac_needed.py"
+              git show "$PR_BASE:.github/scripts/harness_paths.py" > "$folder/harness_paths.py"
+              systems="$(python3 -B "$folder/mac_needed.py" "$PR_BASE" "$PR_HEAD")"
+            fi
+            echo "systems=$systems" | tee -a "$GITHUB_OUTPUT"
     scaling:
       name: scaling tests (advisory, ${{ matrix.os }})
       strategy:

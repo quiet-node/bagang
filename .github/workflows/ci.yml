@@ -51,13 +51,45 @@ jobs:
           key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: cargo clippy --all-targets --locked -- -D warnings
 
-  # The tests run on Linux and on macOS, which has the full-flush path that Linux does not (ADR-0011). The macOS tests also run each night on the default branch (nightly-macos.yml) and again in the release workflow (ADR-0026 decision 22).
+  # Chooses the systems of the tests job (ADR-0026 decision 22). A pull request is judged by mac_needed.py, and the harness_paths.py it imports, as the base commit has them; a base without the script, and every other event, keeps both systems. When this job fails, the tests job is skipped, which fails the required job.
+  test-systems:
+    name: systems to test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      systems: ${{ steps.pick.outputs.systems }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test the choice of systems
+        run: python3 .github/scripts/test_mac_needed.py
+      - name: Choose the systems the tests run on
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          systems='["ubuntu-latest", "macos-latest"]'
+          script=.github/scripts/mac_needed.py
+          if [ "$EVENT" = pull_request ] && git cat-file -e "$PR_BASE:$script" 2>/dev/null; then
+            folder="$(mktemp -d)"
+            git show "$PR_BASE:$script" > "$folder/mac_needed.py"
+            git show "$PR_BASE:.github/scripts/harness_paths.py" > "$folder/harness_paths.py"
+            systems="$(python3 -B "$folder/mac_needed.py" "$PR_BASE" "$PR_HEAD")"
+          fi
+          echo "systems=$systems" | tee -a "$GITHUB_OUTPUT"
+
+  # The tests run on Linux and on macOS, which has the full-flush path that Linux does not (ADR-0011). A pull request that changes only paths neither the program nor its Rust tests read runs them on Linux only. The macOS tests also run each night on the default branch (nightly-macos.yml) and again in the release workflow (ADR-0026 decision 22).
   test:
     name: tests (${{ matrix.os }})
+    needs: test-systems
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(needs.test-systems.outputs.systems) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
