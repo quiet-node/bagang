@@ -1262,9 +1262,9 @@ impl Journal<'_> {
                 reports.push((true, Reporter::File(transaction)));
                 owned.extend(self.own_category(history, &Reporter::File(transaction))?);
             }
-            // Only a withdrawn purchase here has the shown category, and a live one has its own.
+            // A live purchase here has its own category, and none has the shown one.
             let mut others = owned[..living].iter().chain(&owned[reported..]);
-            let overtaken = owns && living > 0 && !others.any(shows);
+            let overtaken = living > 0 && !others.any(shows);
             let unreported = !reports.iter().any(|(lives, _)| *lives);
             // An undo finds a category that is not shown meanwhile on the transaction it was set on.
             let kept = if unreported {

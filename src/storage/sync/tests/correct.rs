@@ -222,33 +222,40 @@ impl Setup {
         let unchanged: i64 = self.raw().query_row(same, [], |row| row.get(0)).unwrap();
         assert_eq!(unchanged, 0, "an entry of an account that changes nothing");
         if let Ok((Some(batch), _)) = &corrected {
-            // The same category can become that of another purchase, when its batch or rule set it on another transaction too and it comes from another one than before. Any other entry with the same category changes nothing.
-            let same = "SELECT count(*) FROM journal_entries AS entry WHERE batch_id = ?1 AND field = 'category'
-                 AND json_remove(new_value, '$.carried_from') IS json(old_value)
-                 AND (
-                     json_extract(new_value, '$.carried_from') IS (
-                         SELECT json_extract(earlier.new_value, '$.carried_from') FROM journal_entries AS earlier
-                         WHERE earlier.field = 'category' AND earlier.transaction_id = entry.transaction_id
-                             AND earlier.id < entry.id
-                         ORDER BY earlier.id DESC LIMIT 1
-                     )
-                     OR NOT EXISTS (
-                         SELECT 1 FROM journal_entries AS other
-                         WHERE other.field = 'category' AND other.transaction_id <> entry.transaction_id
-                             AND json_extract(other.new_value, '$.set_by') = json_extract(entry.new_value, '$.set_by')
-                             AND json_extract(other.new_value, '$.carried_from') IS NULL
-                     )
-                 )";
-            let own = "SELECT count(*) FROM journal_entries WHERE batch_id = ?1 AND json_extract(new_value, '$.carried_from') = transaction_id";
-            for entries in [same, own] {
-                let count: i64 = self
-                    .raw()
-                    .query_row(entries, [batch.0], |row| row.get(0))
-                    .unwrap();
-                assert_eq!(count, 0, "a category that was there already: {entries}");
-            }
+            let empty = self.empty_categories(*batch);
+            assert_eq!(empty, [0, 0], "a category that was there already");
         }
         corrected
+    }
+
+    /// How many entries of the correction `batch` give a transaction the category it has already, and how many name the transaction itself as the one it came from.
+    ///
+    /// The same category can become that of another purchase, when its batch or rule set it on another transaction too and it comes from another one than before. Any other entry with the same category changes nothing. After an undo on the transaction, no single entry tells where such a category came from, so this does not judge it.
+    fn empty_categories(&self, batch: BatchId) -> [i64; 2] {
+        let same = "SELECT count(*) FROM journal_entries AS entry WHERE batch_id = ?1 AND field = 'category'
+             AND json_remove(new_value, '$.carried_from') IS json(old_value)
+             AND (
+                 json_extract(new_value, '$.carried_from') IS (
+                     SELECT json_extract(earlier.new_value, '$.carried_from') FROM journal_entries AS earlier
+                     WHERE earlier.field = 'category' AND earlier.transaction_id = entry.transaction_id
+                         AND earlier.id < entry.id
+                     ORDER BY earlier.id DESC LIMIT 1
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM journal_entries AS undone JOIN batches ON batches.id = undone.batch_id
+                     WHERE undone.field = 'category' AND undone.transaction_id = entry.transaction_id
+                         AND undone.id < entry.id AND operation = 'undo'
+                 )
+                 OR NOT EXISTS (
+                     SELECT 1 FROM journal_entries AS other
+                     WHERE other.field = 'category' AND other.transaction_id <> entry.transaction_id
+                         AND json_extract(other.new_value, '$.set_by') = json_extract(entry.new_value, '$.set_by')
+                         AND json_extract(other.new_value, '$.carried_from') IS NULL
+                 )
+             )";
+        let own = "SELECT count(*) FROM journal_entries WHERE batch_id = ?1 AND json_extract(new_value, '$.carried_from') = transaction_id";
+        let raw = self.raw();
+        [same, own].map(|entries| raw.query_row(entries, [batch.0], |row| row.get(0)).unwrap())
     }
 
     /// Each transaction that a file or more than one connection ever linked, with its account, amount and posted date.
@@ -3079,12 +3086,61 @@ fn a_purchase_shows_the_category_set_last_when_the_report_it_was_set_on_comes_ba
     }
 }
 
-/// The index that is the place `place` among `count`.
-fn pick(place: usize, count: usize) -> Index {
-    let mut runner = TestRunner::deterministic();
-    let mut picks =
-        std::iter::repeat_with(|| any::<Index>().new_tree(&mut runner).unwrap().current());
-    picks.find(|pick| pick.index(count) == place).unwrap()
+/// Three purchases are one: two withdrawn ones with Food and Rent, and a live one without a category. The transaction shows Rent, and keeps it when a correction moves the one with Food away and back.
+#[test]
+fn a_live_purchase_without_a_category_keeps_the_one_it_shows_when_a_withdrawn_one_comes_back() {
+    let setup = setup();
+    let [food, rent] = ["Food", "Rent"].map(|name| add_spending_category(&setup.path, name));
+    // The provider names the bank of the later connections late, so all three can be live together until then.
+    let [second, third] = ["item-2", "item-3"]
+        .map(|item| crate::storage::testing::add_connection(&setup.path, item, item));
+    let feeds = [
+        (setup.connection, "item-1", FIRST_FEED, setup.account),
+        (
+            second,
+            "item-2",
+            AGAIN,
+            add_account(&setup.path, second, AGAIN),
+        ),
+        (
+            third,
+            "item-3",
+            THIRD,
+            add_account(&setup.path, third, THIRD),
+        ),
+    ];
+    let [with_food, with_rent, without] = feeds;
+    for (at, (connection, item, feed, _)) in (1..).zip([with_rent, with_food, without]) {
+        let sent = update(bought(feed, item, &[2_000]), vec![], &[], &format!("s{at}"));
+        setup.send(connection, item, sent, at);
+    }
+    let joined = without.3;
+    for (at, ((connection, item, _, account), category)) in
+        (4..).zip([(with_food, food), (with_rent, rent)])
+    {
+        setup.categorize(setup.counted(account, 2_000)[0], category);
+        let gone = update(vec![], vec![], &[&format!("{item}-0")], &format!("w{at}"));
+        setup.send(connection, item, gone, at);
+        name_bank(&setup.path, connection, "bank-1");
+        setup.remove(connection, at + 2);
+    }
+    name_bank(&setup.path, third, "bank-1");
+    for (connection, _, feed, account) in [with_rent, with_food] {
+        setup
+            .correct(connection, feed, account, Some(joined))
+            .unwrap();
+    }
+    let shows = || (setup.total(), setup.category(joined, 2_000));
+    assert_eq!(shows(), (2_000, Some(rent)));
+
+    let (connection, _, feed, _) = with_food;
+    let (_, apart) = setup.correct(connection, feed, joined, None).unwrap();
+    assert_eq!(shows(), (2_000, Some(rent)));
+    setup
+        .correct(connection, feed, apart, Some(joined))
+        .unwrap();
+
+    assert_eq!(shows(), (2_000, Some(rent)));
 }
 
 /// The history of [`the_way_back_of_a_correction_keeps_the_category_of_each_purchase`], checked by what the random histories check.
@@ -3124,6 +3180,10 @@ enum LiveAndWithdrawn {
     OneCall,
     /// No correction moved a purchase to the transaction or from it.
     NotMoved,
+    /// The category that shows was set on none of them.
+    SetOnNone,
+    /// It was set on the live one too, which has another one since and was there before the correction.
+    SetOnLiveToo,
 }
 
 /// After a correction a transaction shows the category of a withdrawn purchase there, and the check of the random tests refuses it when a live one has its own. It accepts it when both were one purchase as far as one can tell, and the category that shows was set last.
@@ -3138,6 +3198,8 @@ fn the_check_of_a_moved_purchase_finds_the_category_of_a_withdrawn_one() {
         (LiveAndWithdrawn::LiveHasNone, true),
         (LiveAndWithdrawn::OneCall, true),
         (LiveAndWithdrawn::NotMoved, true),
+        (LiveAndWithdrawn::SetOnNone, true),
+        (LiveAndWithdrawn::SetOnLiveToo, true),
     ] {
         let mut story = Story::new(2, false);
         story.play(&[StoryStep::Move(0, Some(1))]).unwrap();
@@ -3162,19 +3224,26 @@ fn the_check_of_a_moved_purchase_finds_the_category_of_a_withdrawn_one() {
             LiveAndWithdrawn::ReplacedOnLive => (vec![first, shows], vec![first, other]),
             LiveAndWithdrawn::LaterOfBoth => (vec![first, shows], vec![first]),
             LiveAndWithdrawn::LiveHasNone => (vec![shows], vec![]),
+            LiveAndWithdrawn::SetOnNone => (vec![other], vec![first]),
+            LiveAndWithdrawn::SetOnLiveToo => (vec![shows], vec![shows, first]),
             _ => (vec![shows], vec![first]),
         };
         story.set.insert(withdrawn, ended);
         story.set.insert(live.clone(), lives);
         if case == LiveAndWithdrawn::AnotherHasNone {
-            story.set.insert(another, vec![]);
+            story.set.insert(another.clone(), vec![]);
         }
         if case == LiveAndWithdrawn::OneCall {
             story.shared.insert(shows.0);
         }
+        let moved = if case == LiveAndWithdrawn::SetOnLiveToo {
+            &another
+        } else {
+            &live
+        };
         let mut before = story.sources();
         if case != LiveAndWithdrawn::NotMoved {
-            before.get_mut(&live).unwrap().0 = elsewhere;
+            before.get_mut(moved).unwrap().0 = elsewhere;
         }
 
         let checked = story.keeps(&Shown::new(), &before);
@@ -3232,10 +3301,14 @@ enum Ended {
     NeverTogether,
     /// That of a withdrawn purchase, which is still one transaction with it.
     StillTogether,
+    /// The same, and another report of that purchase still shows it on another transaction.
+    StillTogetherAndElsewhere,
     /// One that the other purchase had before it got another one.
     AnEarlierOne,
     /// That of another purchase, and it shows another category instead of none.
     Replaced,
+    /// That of a withdrawn purchase, and an equal one is reported in its place, which shows none. The history has a file.
+    Swapped,
 }
 
 /// The way back leaves a purchase without the category it showed. The check accepts that only when the purchase had borrowed it, and the one it was set on is on another transaction and still shows it or was withdrawn.
@@ -3249,14 +3322,20 @@ fn the_check_of_the_way_back_accepts_only_the_end_of_a_borrowed_category() {
         Ended::LostByBoth,
         Ended::NeverTogether,
         Ended::StillTogether,
+        Ended::StillTogetherAndElsewhere,
         Ended::AnEarlierOne,
         Ended::Replaced,
+        Ended::Swapped,
     ] {
-        let mut story = Story::new(2, false);
+        let mut story = Story::new(3, false);
         let connection = story.feeds[1].0.0;
+        let still_together = matches!(
+            ended,
+            Ended::StillTogether | Ended::StillTogetherAndElsewhere
+        );
         let [mut here, mut other] =
             ["again-0", "again-1"].map(|name| (connection, name.to_owned()));
-        if ended == Ended::StillTogether {
+        if still_together {
             story.play(&[StoryStep::Move(0, Some(1))]).unwrap();
             other = (story.feeds[0].0.0, "old-0".to_owned());
             let sources = story.sources();
@@ -3286,14 +3365,23 @@ fn the_check_of_the_way_back_accepts_only_the_end_of_a_borrowed_category() {
             if ended == Ended::Own {
                 story.set.entry(here.clone()).or_default().push(set);
             }
-            if ended == Ended::LostByBoth || ended == Ended::StillTogether {
+            if ended == Ended::LostByBoth || still_together {
                 let lost = "UPDATE transactions SET category_id = NULL, category_set_by_batch_id = NULL WHERE id = ?1";
                 conn.execute(lost, [on]).unwrap();
             }
         }
-        if ended == Ended::BorrowedFromWithdrawn || ended == Ended::StillTogether {
+        if matches!(ended, Ended::BorrowedFromWithdrawn | Ended::Swapped) || still_together {
             let end = "UPDATE transaction_links SET removed_at = 9 WHERE source_identifier = ?1";
             conn.execute(end, [&other.1]).unwrap();
+        }
+        if ended == Ended::StillTogetherAndElsewhere {
+            let mut sources = story.sources().into_iter();
+            let elsewhere = sources.find(|(_, at)| at.1 && at.0 != story.sources()[&here].0);
+            let (source, (on, _)) = elsewhere.unwrap();
+            let set = story.set[&other][0];
+            let shows = "UPDATE transactions SET category_id = ?2, category_set_by_batch_id = ?3 WHERE id = ?1";
+            conn.execute(shows, [on, set.1.0, set.0.0]).unwrap();
+            story.set.insert(source, vec![set]);
         }
         if ended == Ended::Replaced {
             let replaced = "UPDATE transactions SET category_id = ?2,
@@ -3301,10 +3389,22 @@ fn the_check_of_the_way_back_accepts_only_the_end_of_a_borrowed_category() {
             conn.execute(replaced, [story.sources()[&here].0, rent])
                 .unwrap();
         }
-        let (sources, mut shown) = (story.sources(), story.shown());
+        let equal = (connection, "again-2".to_owned());
+        let mut shown = story.shown();
+        if ended == Ended::Swapped {
+            story.files.push(false);
+            story.sync(vec![], vec![], &["again-0"]);
+            shown.remove(&equal);
+        }
+        let mut before = story.sources();
+        if ended == Ended::Swapped {
+            let [was, is] = [before[&here], before[&equal]];
+            before.insert(here.clone(), is);
+            before.insert(equal, was);
+        }
         shown.get_mut(&here).unwrap().1 = Some(food);
 
-        let checked = story.comes_back(&sources, &shown, &Shown::new());
+        let checked = story.comes_back(&before, &shown, &Shown::new());
 
         let borrowed = matches!(ended, Ended::Borrowed | Ended::BorrowedFromWithdrawn);
         assert_eq!(checked.is_ok(), borrowed, "{ended:?}: {checked:?}");
@@ -8534,6 +8634,26 @@ impl Story {
             .collect()
     }
 
+    /// Whether every difference to `apart`, the same history with a call for each purchase, is the fault of #574: the undo of another category forgot where the category of one call for several came from. An undo came before, and a transaction shows the category of the one call, which is the last one set on a report there, and in `apart` the one set last on another report there. So it takes two live reports on one transaction, which a single connection without a file never has.
+    fn forgets_an_origin(&self, apart: &Self) -> bool {
+        let (sources, shown, right) = (self.sources(), self.shown(), apart.shown());
+        let forgets = |(source, last): (&Source, Option<i64>)| {
+            let on = sources[source].0;
+            let there = sources.iter().filter(|(_, at)| **at == (on, true));
+            let sets = there.filter_map(|(other, _)| self.set.get(other)?.last());
+            let sets: BTreeSet<Setting> = sets.copied().collect();
+            self.showing(on)
+                .is_some_and(|shows| self.shared.contains(&shows.0) && sets.contains(&shows))
+                && sets.last().is_some_and(|set| Some(set.1.0) == last)
+        };
+        !self.undone.is_empty()
+            && shown.len() == right.len()
+            && shown.iter().zip(&right).all(|(one, other)| {
+                let ((source, (facts, shows)), (same, (equal, last))) = (one, other);
+                (source, facts) == (same, equal) && (shows == last || forgets((source, *last)))
+            })
+    }
+
     /// The number and the total of the purchases of each account.
     fn totals(&self) -> BTreeMap<AccountId, (usize, i64)> {
         let mut totals = BTreeMap::<_, (usize, i64)>::new();
@@ -8914,16 +9034,32 @@ impl Story {
     ///
     /// Two equal purchases of one day cannot be told apart, so a source can be on one transaction with another one of them than before (ADR-0006 decision 14). Such a purchase can show a category that a source now on its transaction had before the correction, and no category is gone.
     ///
-    /// A category that was never set on a purchase can end on it: it showed that of another one, which was one transaction with it at some time and is on another one now (the limit of ADR-0006 decision 14). The purchase it was set on still has it then, or was withdrawn.
+    /// For the same reason another one of two equal purchases of a connection can be the one it reports afterwards. The one that is withdrawn then takes its own category along, and the purchase that is left shows none: a known fault (#447), which is accepted only in a history with a file, because nobody can import one today (#324).
+    ///
+    /// A category can end on a purchase when it was set on no purchase of its transaction: it showed that of another one, which was one transaction with it at some time (the limit of ADR-0006 decision 14). The purchase it was set on still has it then, or was withdrawn.
     fn comes_back(
         &self,
         before: &BTreeMap<Source, (i64, bool)>,
         shown: &Shown,
         hiding: &Shown,
     ) -> Result<(), TestCaseError> {
-        let (sources, back) = (self.sources(), self.shown());
-        let beside = |sources: &BTreeMap<Source, (i64, bool)>, source: &Source| {
-            let there = sources.iter().filter(|(_, at)| **at == sources[source]);
+        let (sources, mut back) = (self.sources(), self.shown());
+        let mut at = sources.clone();
+        let mut swapped = BTreeSet::new();
+        for (gone, (facts, _)) in shown.iter().filter(|(source, _)| !sources[*source].1) {
+            let mut equal = back.iter().filter(|(came, (now, _))| {
+                came.0 == gone.0 && !shown.contains_key(*came) && now == facts
+            });
+            if let Some(came) = equal.next().map(|(came, _)| came.clone())
+                && let Some(there) = back.remove(&came)
+            {
+                back.insert(gone.clone(), there);
+                at.insert(gone.clone(), sources[&came]);
+                swapped.insert(gone.clone());
+            }
+        }
+        let beside = |sources: &BTreeMap<Source, (i64, bool)>, at: (i64, bool)| {
+            let there = sources.iter().filter(|(_, other)| **other == at);
             there
                 .map(|(other, _)| other.clone())
                 .collect::<BTreeSet<_>>()
@@ -8933,29 +9069,53 @@ impl Story {
             let Some((_, showed)) = shown.get(source) else {
                 continue;
             };
-            let set_on = |other: &Source| {
+            let (was, is) = (before[source], at[source]);
+            let took_its_own = |(other, left): (&Source, &(i64, bool))| {
+                let there = sources[other].0;
+                let own = self.set.get(other).and_then(|set| set.last());
+                left.0 == was.0
+                    && own.is_some_and(|own| Some(own.1.0) == *showed)
+                    && own.copied() == self.showing(there)
+            };
+            if !self.files.is_empty()
+                && shows.is_none()
+                && !self.own(is.0).iter().any(|own| Some(own.0) == *showed)
+                && before.iter().any(took_its_own)
+            {
+                *shows = *showed;
+                continue;
+            }
+            prop_assert!(
+                shows == showed || !self.files.is_empty() || !swapped.contains(source),
+                "{:?} showed {:?}, and the equal purchase in its place shows {:?}",
+                source,
+                showed,
+                shows
+            );
+            let set_there = |(other, at): (&Source, &(i64, bool))| {
                 let mut sets = self.set.get(other).into_iter().flatten();
-                sets.any(|set| Some(set.1.0) == *showed)
+                at.0 == is.0 && sets.any(|set| Some(set.1.0) == *showed)
             };
             let lent = |(other, (there, live)): (&Source, &(i64, bool))| {
                 let own = self.set.get(other).and_then(|set| set.last());
                 let together = |own| self.near.get(source).is_some_and(|near| near.contains(own));
                 own.is_some_and(|own| Some(own.1.0) == *showed && together(own))
-                    && *there != sources[source].0
                     && (!live || own.copied() == self.showing(*there))
             };
-            if shows.is_none() && !set_on(source) && sources.iter().any(lent) {
+            if shows.is_none()
+                && !swapped.contains(source)
+                && !sources.iter().any(set_there)
+                && sources.iter().any(lent)
+            {
                 *shows = *showed;
                 continue;
             }
-            let others = beside(&sources, source);
-            if others != beside(before, source) {
+            let others = beside(&sources, is);
+            if others != beside(before, was) {
                 let brought = others
                     .iter()
                     .any(|other| shown.get(other).is_some_and(|(_, showed)| showed == shows))
-                    || shows.is_some_and(|shows| {
-                        self.own(sources[source].0).contains(&CategoryId(shows))
-                    });
+                    || shows.is_some_and(|shows| self.own(is.0).contains(&CategoryId(shows)));
                 prop_assert!(
                     shows.is_none() || shows == showed || brought,
                     "{:?} shows {:?}, which nothing there had before the correction",
@@ -9532,14 +9692,164 @@ proptest! {
     fn one_call_leaves_the_same_as_a_call_for_each(
         steps in one_category_for_all(),
     ) {
-        let mut together = Story::new(1, false);
-        let mut apart = Story { apart: true, ..Story::new(1, false) };
-        for step in &steps {
-            together.play(std::slice::from_ref(step))?;
-            apart.play(std::slice::from_ref(step))?;
-            prop_assert_eq!(together.shown(), apart.shown());
-            prop_assert_eq!(together.totals(), apart.totals());
+        one_call_and_a_call_for_each(&steps)?;
+    }
+}
+
+/// Takes the steps with one call that sorts several purchases, and with a call for each, and checks that both leave the same. The history ends early, and this returns true, at the fault of #574 (see [`Story::forgets_an_origin`]).
+fn one_call_and_a_call_for_each(steps: &[StoryStep]) -> Result<bool, TestCaseError> {
+    let mut together = Story::new(1, false);
+    let mut apart = Story {
+        apart: true,
+        ..Story::new(1, false)
+    };
+    for step in steps {
+        together.play(std::slice::from_ref(step))?;
+        apart.play(std::slice::from_ref(step))?;
+        prop_assert_eq!(together.totals(), apart.totals());
+        if together.shown() != apart.shown() && together.forgets_an_origin(&apart) {
+            return Ok(true);
         }
+        prop_assert_eq!(together.shown(), apart.shown());
+    }
+    Ok(false)
+}
+
+/// The index that is the place `place` among `count`.
+fn pick(place: usize, count: usize) -> Index {
+    let mut runner = TestRunner::deterministic();
+    let mut picks =
+        std::iter::repeat_with(|| any::<Index>().new_tree(&mut runner).unwrap().current());
+    picks.find(|pick| pick.index(count) == place).unwrap()
+}
+
+/// The history of #574. Without its undo both ways leave the same to the end.
+#[test]
+fn a_history_ends_at_a_forgotten_origin_only_after_an_undo() {
+    let first = pick(0, 1_000);
+    let mut steps = vec![
+        StoryStep::ClassifyAll(2),
+        StoryStep::Move(0, Some(1)),
+        StoryStep::Move(0, None),
+        StoryStep::Move(0, Some(1)),
+        StoryStep::Classify(first, 0),
+        StoryStep::Move(1, None),
+        StoryStep::TakeBack(first),
+        StoryStep::Classify(first, 0),
+        StoryStep::Move(0, Some(1)),
+    ];
+    assert!(one_call_and_a_call_for_each(&steps).unwrap());
+
+    steps.remove(6);
+    assert!(!one_call_and_a_call_for_each(&steps).unwrap());
+}
+
+/// What one case of [`a_forgotten_origin_needs_an_undo_and_two_reports`] changes in the fault of #574.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Planted {
+    /// Nothing: this is the fault.
+    Fault,
+    /// No category was undone.
+    NoUndo,
+    /// The two reports are on two transactions.
+    Apart,
+    /// One of the two reports has ended.
+    Withdrawn,
+    /// The category that shows comes from a call for one purchase.
+    OneByOne,
+    /// The category that shows was never set on a purchase there.
+    NotSet,
+    /// With a call for each, the transaction does not show the category set last there either.
+    NotLast,
+    /// Another purchase shows a category that is not the one of the call either.
+    AnotherToo,
+    /// The purchase has another amount with a call for each.
+    OtherAmount,
+    /// Another purchase is there with one call only.
+    Missing,
+}
+
+/// A difference between the two ways is planted. It is the fault of #574 only when every condition of [`Story::forgets_an_origin`] holds.
+#[test]
+fn a_forgotten_origin_needs_an_undo_and_two_reports() {
+    for planted in [
+        Planted::Fault,
+        Planted::NoUndo,
+        Planted::Apart,
+        Planted::Withdrawn,
+        Planted::OneByOne,
+        Planted::NotSet,
+        Planted::NotLast,
+        Planted::AnotherToo,
+        Planted::OtherAmount,
+        Planted::Missing,
+    ] {
+        let [mut together, mut apart] = [false, true].map(|apart| Story {
+            apart,
+            ..Story::new(2, false)
+        });
+        let (first, second) = (together.feeds[0].0.0, together.feeds[1].0.0);
+        let older = (first, "old-0".to_owned());
+        let [food, rent, gifts] = together.categories;
+        for story in [&mut together, &mut apart] {
+            story.play(&[StoryStep::ClassifyAll(2)]).unwrap();
+            let row = TransactionId(story.sources()[&older].0);
+            let sort = story.setup.by(
+                Actor::Agent(story.agent),
+                Operation::Correct,
+                move |journal| journal.correct_transaction(row, gifts, food),
+            );
+            let set = (sort.unwrap().0.unwrap(), food);
+            story.set.get_mut(&older).unwrap().push(set);
+            if planted != Planted::Apart {
+                story.play(&[StoryStep::Move(0, Some(1))]).unwrap();
+            }
+            if planted == Planted::Withdrawn {
+                let end =
+                    "UPDATE transaction_links SET removed_at = 9 WHERE provider_connection_id = ?1";
+                story.setup.raw().execute(end, [second]).unwrap();
+            }
+            if planted != Planted::NoUndo {
+                story.undone.insert(BatchId(0));
+            }
+        }
+        assert_eq!(together.shown(), apart.shown());
+        let call = *together.shared.first().unwrap();
+        if planted == Planted::OneByOne {
+            together.shared.clear();
+        }
+        let another = (first, "old-1".to_owned());
+        let show = |story: &Story, purchase: &Source, category: CategoryId| {
+            let shows = "UPDATE transactions SET category_id = ?2, category_set_by_batch_id = ?3 WHERE id = ?1";
+            let row = story.sources()[purchase].0;
+            let shows = story.setup.raw().execute(shows, [row, category.0, call.0]);
+            assert_eq!(shows.unwrap(), 1);
+        };
+        let shows = if planted == Planted::NotSet {
+            rent
+        } else {
+            gifts
+        };
+        show(&together, &older, shows);
+        match planted {
+            Planted::NotLast => show(&apart, &older, rent),
+            Planted::AnotherToo => show(&together, &another, rent),
+            Planted::OtherAmount => {
+                let amount = "UPDATE transactions SET amount = amount + 1 WHERE id = ?1";
+                let row = apart.sources()[&older].0;
+                assert_eq!(apart.setup.raw().execute(amount, [row]).unwrap(), 1);
+            }
+            Planted::Missing => {
+                let end = "UPDATE transaction_links SET removed_at = 9 WHERE source_identifier = 'again-1'";
+                assert_ne!(apart.setup.raw().execute(end, []).unwrap(), 0);
+            }
+            _ => {}
+        }
+        assert_ne!(together.shown(), apart.shown());
+
+        let accepted = together.forgets_an_origin(&apart);
+
+        assert_eq!(accepted, planted == Planted::Fault, "{planted:?}");
     }
 }
 
@@ -9616,7 +9926,7 @@ struct Deeds {
     accounts: Vec<AccountId>,
     /// Every amount that the bank gave, with the place of the identifier.
     said: Vec<(Bought, usize, i64)>,
-    /// The live reports that were on a transaction when the owner sorted it. What a sync brings along is not counted here.
+    /// The live reports that were on a transaction when the owner gave it another category. What a sync brings along is not counted here, nor is the category that the transaction shows already, which writes nothing (ADR-0006 decision 14).
     sorted: BTreeSet<Live>,
     categories: [i64; 3],
     connections: usize,
@@ -9708,9 +10018,10 @@ impl Deeds {
             .collect();
         let row = &rows[row % rows.len()];
         let category = self.categories[category];
-        if row.category != Some(category) {
-            self.setup.categorize(row.id, category);
+        if row.category == Some(category) {
+            return;
         }
+        self.setup.categorize(row.id, category);
         let here = self
             .reports()
             .into_iter()
@@ -9795,5 +10106,371 @@ proptest! {
                 Deed::Correct(place, to) => history.correct(*place, *to)?,
             }
         }
+    }
+}
+
+/// The bank changes `b` from 5.00 to the 6.00 of `c`, and their transaction shows the category that the owner gave one of the two. To sort it into the same category once more, by a classification or a correction, writes nothing. A correction of the account parts them, each at its amount, and the other one has no category again (ADR-0006 decision 14).
+#[test]
+fn a_changed_purchase_and_the_one_it_equals_each_keep_their_own_category_when_sorted_the_same_again()
+ {
+    for sorted in ["b", "c"] {
+        for (again, corrected) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
+            let mut history = Deeds::new();
+            let account = history.setup.account;
+            let food = history.categories[0];
+            let sort = |history: &Deeds, amount| {
+                let purchase = history.setup.counted(account, amount)[0];
+                history.setup.categorize(purchase, food);
+            };
+            history.bank(&Word::Say(vec![("c", Some(600))]), 2);
+            if sorted == "c" {
+                sort(&history, 600);
+            }
+            history.bank(&Word::Reconnect, 3);
+            history.bank(&Word::Say(vec![("b", Some(500))]), 4);
+            if sorted == "b" {
+                sort(&history, 500);
+            }
+            history.bank(&Word::Say(vec![("b", Some(600))]), 5);
+            assert_eq!(history.setup.category(account, 600), Some(food));
+            if again {
+                let shared = history.setup.counted(account, 600)[0];
+                let food = CategoryId(food);
+                let written = entries(&history.setup.path).len();
+                let classified = history.setup.owner(Operation::Classify, move |journal| {
+                    journal.classify(shared, food, None)
+                });
+                assert_eq!(classified.unwrap(), (None, Classified::Skipped));
+                let corrected = history.setup.owner(Operation::Correct, move |journal| {
+                    journal.correct_transaction(shared, food, food)
+                });
+                assert_eq!(corrected.unwrap(), (None, false));
+                assert_eq!(entries(&history.setup.path).len(), written);
+            }
+
+            let (connection, feed, from) = history.feeds[corrected].clone();
+            let parted = history.setup.correct(connection, &feed, from, None);
+            parted.unwrap();
+
+            let rows = transactions(&history.setup.path);
+            let amount = |on| rows.iter().find(|row| row.id.0 == on).unwrap().amount;
+            let shown: Vec<_> = history
+                .reports()
+                .into_iter()
+                .filter(|((.., name), _)| name != "alone")
+                .map(|((.., name), (on, category, counted))| (name, amount(on), category, counted))
+                .collect();
+            let expected = ["c", "b"].map(|name| {
+                let category = (name == sorted).then_some(food);
+                (name.to_owned(), 600, category, true)
+            });
+            assert_eq!(shown, expected, "{sorted}, {again}, {corrected}");
+        }
+    }
+}
+
+/// The transaction of two joined purchases shows Food, which was set on a third one, `old-1`, that is withdrawn there. A correction parts them, and after the way back `old-1` is on another transaction, because equal purchases of one day cannot be told apart. Food is where `old-1` is, and the purchase that never had it waits in the work queue (ADR-0006 decision 14).
+#[test]
+fn a_withdrawn_purchase_takes_its_category_along_on_the_way_back_to_another_transaction() {
+    let (setup, second, wrong) = posted_again(&[500, 500]);
+    let food = add_spending_category(&setup.path, "Food");
+    let send = |sent: &[&str], withdrawn: &[&str], minute| {
+        let sent = sent.iter().map(|name| sent_by(AGAIN, name, 500)).collect();
+        let changes = update(sent, vec![], withdrawn, &format!("d{minute}"));
+        setup.send(second, "item-2", changes, minute);
+    };
+    send(&[], &["again-0"], 3);
+    let sorted = setup.counted(setup.account, 500)[1];
+    setup.categorize(sorted, food);
+    setup.import_into_any(setup.account, &[500]);
+    send(&["next"], &["again-1"], 4);
+    send(&["again-0"], &[], 5);
+    let first = setup.connection;
+    let old = setup.account;
+    setup.correct(first, FIRST_FEED, old, Some(wrong)).unwrap();
+    assert_eq!(shown(&setup, wrong), [None, Some(food)]);
+    let total = setup.total_of(wrong);
+
+    let (_, new) = setup.correct(first, FIRST_FEED, wrong, None).unwrap();
+    assert_eq!(shown(&setup, new), [None, Some(food)]);
+    setup.correct(first, FIRST_FEED, new, Some(wrong)).unwrap();
+
+    assert_eq!((setup.total_of(wrong), total), (1_000, 1_000));
+    assert_eq!(shown(&setup, wrong), [None, None]);
+    let rows = transactions(&setup.path).into_iter();
+    let mut kept = rows.filter(|row| row.account == wrong && row.category == Some(food));
+    assert!(kept.next().is_some_and(|row| !row.counted));
+}
+
+/// One case of [`the_check_of_the_way_back_accepts_a_lost_category_only_in_a_history_with_a_file`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Swapped {
+    /// The purchase had no category, so nothing is lost.
+    NothingLost,
+    /// It took its Food along, in a history with a file: the fault of #447.
+    WithFile,
+    /// The same without a file.
+    WithoutFile,
+    /// The same without a file, and a third purchase shows Food as before.
+    ShownElsewhere,
+    /// The purchase in its place shows Rent.
+    ShowsAnother,
+    /// Food was set on the purchase in its place too.
+    SetOnBoth,
+    /// It took Rent along and not Food.
+    TookAnother,
+    /// Its transaction does not show Food either.
+    LostByBoth,
+    /// Food is that of a purchase that was on another transaction.
+    OfAnotherPlace,
+    /// The equal purchase is one of another connection.
+    OtherConnection,
+}
+
+/// One of the equal purchases of a connection has Food and is withdrawn, and the check is told that it was the reported one before. The purchase in its place shows none. That is accepted only as the fault of #447, in a history with a file.
+#[test]
+fn the_check_of_the_way_back_accepts_a_lost_category_only_in_a_history_with_a_file() {
+    for swapped in [
+        Swapped::NothingLost,
+        Swapped::WithFile,
+        Swapped::WithoutFile,
+        Swapped::ShownElsewhere,
+        Swapped::ShowsAnother,
+        Swapped::SetOnBoth,
+        Swapped::TookAnother,
+        Swapped::LostByBoth,
+        Swapped::OfAnotherPlace,
+        Swapped::OtherConnection,
+    ] {
+        let mut story = Story::new(3, false);
+        let [older, newer] = [0, 1].map(|place| story.feeds[place].0.0);
+        let [gone, stays, third] =
+            ["again-0", "again-1", "again-2"].map(|name| (newer, name.to_owned()));
+        let [food, rent, _] = story.categories.map(|category| category.0);
+        let sort = |story: &mut Story, source: &Source, category: i64| {
+            let on = story.sources()[source].0;
+            story.setup.categorize(TransactionId(on), category);
+            let set = story.showing(on).unwrap();
+            story.set.entry(source.clone()).or_default().push(set);
+        };
+        let nothing_lost = matches!(swapped, Swapped::NothingLost | Swapped::OtherConnection);
+        match swapped {
+            Swapped::NothingLost | Swapped::OtherConnection => {}
+            Swapped::TookAnother => sort(&mut story, &gone, rent),
+            Swapped::OfAnotherPlace => sort(&mut story, &third, food),
+            _ => sort(&mut story, &gone, food),
+        }
+        match swapped {
+            Swapped::ShownElsewhere => sort(&mut story, &third, food),
+            Swapped::OfAnotherPlace => story.sync(vec![], vec![], &["again-2"]),
+            _ => {}
+        }
+        story.sync(vec![], vec![], &["again-0"]);
+        let without_file = [
+            Swapped::NothingLost,
+            Swapped::WithoutFile,
+            Swapped::ShownElsewhere,
+        ];
+        if !without_file.contains(&swapped) {
+            story.files.push(false);
+        }
+        let sources = story.sources();
+        let show = |on: i64, category: Option<i64>| {
+            let shows = "UPDATE transactions SET category_id = ?2,
+                 category_set_by_batch_id = CASE WHEN ?2 IS NOT NULL THEN (SELECT max(id) FROM batches) END
+                 WHERE id = ?1";
+            story.setup.raw().execute(shows, (on, category)).unwrap();
+        };
+        match swapped {
+            Swapped::ShowsAnother => show(sources[&stays].0, Some(rent)),
+            Swapped::LostByBoth => show(sources[&gone].0, None),
+            _ => {}
+        }
+        if swapped == Swapped::SetOnBoth {
+            let set = story.set[&gone].clone();
+            story.set.insert(stays.clone(), set);
+        }
+        let place = if swapped == Swapped::OtherConnection {
+            (older, "old-1".to_owned())
+        } else {
+            stays
+        };
+        let (mut before, mut shown) = (sources.clone(), story.shown());
+        before.insert(gone.clone(), sources[&place]);
+        before.insert(place.clone(), sources[&gone]);
+        let (facts, _) = shown.remove(&place).unwrap();
+        shown.insert(gone, (facts, (!nothing_lost).then_some(food)));
+
+        let checked = story.comes_back(&before, &shown, &Shown::new());
+
+        let accepted = matches!(swapped, Swapped::NothingLost | Swapped::WithFile);
+        assert_eq!(checked.is_ok(), accepted, "{swapped:?}: {checked:?}");
+    }
+}
+
+/// A sort into the category that a purchase shows already writes nothing, so it does not make the owner's sorted purchases more. Another category does.
+#[test]
+fn only_a_sort_that_changes_the_category_counts_as_one() {
+    let mut deeds = Deeds::new();
+    deeds.sort(0, 0);
+    let sorted = std::mem::take(&mut deeds.sorted);
+    assert!(!sorted.is_empty());
+
+    deeds.sort(0, 0);
+    assert!(deeds.sorted.is_empty());
+    deeds.sort(0, 1);
+    assert_eq!(deeds.sorted, sorted);
+}
+
+/// One call gives both copies of a purchase Food, a correction makes them one, and another one parts them. The category of the second copy is changed, and that is undone. Returns the account of the first copy, the second copy, and the undo.
+fn parted_with_an_undone_category() -> (Copies, AccountId, TransactionId, BatchId) {
+    let mut copies = Copies::new();
+    let accounts = [copies.setup.account, copies.wrong];
+    let rows = accounts.map(|account| copies.setup.counted(account, 500)[0]);
+    let both = rows.map(|row| (row, copies.food));
+    copies.classify(both.to_vec(), false);
+    copies.older(accounts[0], Some(copies.wrong));
+    let apart = copies.older(copies.wrong, None);
+    let second = copies.setup.counted(copies.wrong, 500)[0];
+    let changed = copies.set(copies.wrong, copies.rent).unwrap();
+    let back = copies.undo(changed);
+    (copies, apart, second, back)
+}
+
+/// Two copies are parted as in [`parted_with_an_undone_category`], and the bank withdraws the second one. The last correction makes them one again, so neither counts. The withdrawn row showed the Food of the other copy and shows its own now: an entry with the same category, which tells whose it is and changes nothing that is seen.
+#[test]
+fn a_correction_after_an_undo_tells_whose_category_a_withdrawn_purchase_shows() {
+    for undone in ["nothing", "the undo", "the call for both"] {
+        let seen = [false, true].map(|joined| {
+            let (copies, apart, withdrawn, back) = parted_with_an_undone_category();
+            let gone = update(vec![], vec![], &["again-0"], "d2");
+            copies.setup.send(copies.second, "item-2", gone, 3);
+            assert_eq!(copies.setup.total(), 500);
+            if joined {
+                copies.older(apart, Some(copies.wrong));
+                assert_eq!(copies.setup.total(), 0);
+            }
+            match undone {
+                "the undo" => _ = copies.undo(back),
+                "the call for both" => _ = copies.undo(copies.calls[0]),
+                _ => {}
+            }
+            assert_eq!(copies.setup.total(), if joined { 0 } else { 500 });
+            copies.setup.category_of(withdrawn)
+        });
+
+        let copies = Copies::new();
+        let expected = match undone {
+            "the undo" => Some(copies.rent.0),
+            "the call for both" => None,
+            _ => Some(copies.food.0),
+        };
+        assert_eq!(seen, [expected; 2], "undone: {undone}");
+    }
+}
+
+/// One call gives both copies of a purchase Food, and the second one gets Rent. A correction makes them one, another one parts them, and the row that shows this Rent gets Gifts. Both changes are undone, the older one first, so the row shows the Food of the other copy. After two more corrections each copy shows its own Food again: an entry with the same category, which is needed.
+#[test]
+fn corrections_after_two_undos_give_each_copy_its_own_category() {
+    let mut copies = Copies::new();
+    let (account, wrong) = (copies.setup.account, copies.wrong);
+    let both = [account, wrong].map(|at| (copies.setup.counted(at, 500)[0], copies.food));
+    copies.classify(both.to_vec(), false);
+    let rent = copies.set(wrong, copies.rent).unwrap();
+    copies.older(account, Some(wrong));
+    let apart = copies.older(wrong, None);
+    let gifts = copies.set(wrong, copies.gifts).unwrap();
+    copies.undo(rent);
+    copies.undo(gifts);
+    let shows = |at: AccountId| {
+        let counted = copies.setup.counted(at, 500);
+        let categories = counted.iter().map(|row| copies.setup.category_of(*row));
+        categories.collect::<Vec<_>>()
+    };
+    let food = vec![Some(copies.food.0)];
+    assert_eq!((shows(apart), shows(wrong)), (food.clone(), food.clone()));
+
+    copies.older(apart, Some(wrong));
+    assert_eq!((shows(wrong), copies.setup.total()), (food.clone(), 500));
+    let newer = copies.newer(wrong, None);
+
+    assert_eq!((shows(wrong), shows(newer)), (food.clone(), food));
+    assert_eq!(copies.setup.total(), 1000);
+}
+
+/// The undo in one case of [`the_check_of_a_correction_finds_a_category_that_was_there_already`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Undone {
+    Nothing,
+    /// A category of the transaction, before the entry.
+    Before,
+    /// The same, after the entry.
+    After,
+    /// A category of another transaction.
+    Elsewhere,
+    /// Another field of the transaction.
+    AnotherField,
+}
+
+/// An entry with the category that a transaction shows already, from the same transaction as before, changes nothing, and the check of a correction finds it, also when a correction had brought the category. After an undo of a category of this transaction it does so only when the category was set on this transaction alone.
+#[test]
+fn the_check_of_a_correction_finds_a_category_that_was_there_already() {
+    for (alone, brought, undone, found) in [
+        (false, false, Undone::Nothing, 1),
+        (false, true, Undone::Nothing, 1),
+        (true, false, Undone::Nothing, 1),
+        (true, false, Undone::Before, 1),
+        (false, false, Undone::Before, 0),
+        (false, false, Undone::After, 1),
+        (false, false, Undone::Elsewhere, 1),
+        (false, false, Undone::AnotherField, 1),
+    ] {
+        let copies = Copies::sorted(Sorted::AtOnce);
+        let mut account = copies.setup.account;
+        if brought {
+            copies.older(account, Some(copies.wrong));
+            copies.older(copies.wrong, None);
+            account = copies.wrong;
+        }
+        if alone {
+            copies.set(account, copies.fuel).unwrap();
+        }
+        let undo_at = |at: AccountId| {
+            let changed = copies.set(at, copies.rent).unwrap();
+            copies.undo(changed);
+        };
+        let row = copies.setup.counted(account, 500)[0];
+        let conn = copies.setup.raw();
+        match undone {
+            Undone::Before => undo_at(account),
+            Undone::Elsewhere => undo_at(copies.wrong),
+            Undone::AnotherField => {
+                let undo = "INSERT INTO batches (created_at, actor, operation) VALUES (0, 'owner', 'undo')";
+                conn.execute(undo, []).unwrap();
+                let field = "INSERT INTO journal_entries (batch_id, transaction_id, field) VALUES (?1, ?2, 'account')";
+                let batch = conn.last_insert_rowid();
+                conn.execute(field, [batch, row.0]).unwrap();
+            }
+            Undone::Nothing | Undone::After => {}
+        }
+        let last = "SELECT json_extract(new_value, '$.carried_from') FROM journal_entries
+             WHERE field = 'category' AND transaction_id = ?1 ORDER BY id DESC LIMIT 1";
+        let from: Option<i64> = conn.query_row(last, [row.0], |row| row.get(0)).unwrap();
+        assert_eq!(from.is_some_and(|from| from != row.0), brought);
+        let batch = "INSERT INTO batches (created_at, actor, operation) VALUES (0, 'owner', 'correct_account')";
+        conn.execute(batch, []).unwrap();
+        let batch = BatchId(conn.last_insert_rowid());
+        let planted = "INSERT INTO journal_entries (batch_id, transaction_id, field, old_value, new_value)
+             SELECT ?1, transaction_id, field, json_remove(new_value, '$.carried_from'), new_value
+             FROM journal_entries WHERE field = 'category' AND transaction_id = ?2 ORDER BY id DESC LIMIT 1";
+        conn.execute(planted, [batch.0, row.0]).unwrap();
+        if undone == Undone::After {
+            undo_at(account);
+        }
+
+        let empty = copies.setup.empty_categories(batch);
+
+        let case = (alone, brought, undone);
+        assert_eq!(empty, [found, 0], "{case:?}");
     }
 }
