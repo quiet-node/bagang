@@ -1439,6 +1439,25 @@ fn a_purchase_two_connections_withdrew_comes_back_when_the_second_one_moves_too(
     assert_eq!(setup.total_of(other), 1_999_550);
 }
 
+/// The withdrawal also ended the report of the removed connection, so nothing reports the purchase as it was.
+#[test]
+fn a_purchase_that_comes_back_at_another_amount_after_a_reconnect_keeps_its_category() {
+    let (setup, second) = connected_again(&[500]);
+    setup.continue_account(setup.account, second, AGAIN);
+    let sent = |amount| update(bought(AGAIN, "again", &[amount]), vec![], &[], "d1");
+    setup.send(second, "item-2", sent(500), 2);
+    let food = add_spending_category(&setup.path, "Food");
+    setup.categorize(setup.counted(setup.account, 500)[0], food);
+    let gone = update(vec![], vec![], &["again-0"], "d2");
+    setup.send(second, "item-2", gone, 3);
+    setup.send(second, "item-2", sent(600), 4);
+    let counted = transactions(&setup.path)
+        .into_iter()
+        .filter(|row| row.counted);
+    let counted: Vec<_> = counted.map(|row| (row.amount, row.category)).collect();
+    assert_eq!(counted, [(600, Some(food))]);
+}
+
 #[test]
 fn what_a_connection_withdrew_before_the_next_one_replaced_it_stays_withdrawn_on_the_way_back() {
     let (setup, second) = connected_again(&[500]);
