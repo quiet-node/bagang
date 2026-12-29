@@ -1,7 +1,7 @@
 //! A connection's accounts, its state, and its removal (ADR-0013 decisions 5, 6, and 13).
 
 use super::{ForConnection, PlaidClient, PlaidCode, PlaidError, WireError};
-use crate::bank_text::BankText;
+use crate::bank_text::{BankText, readable};
 use crate::secret::Secret;
 use jiff::Timestamp;
 
@@ -28,7 +28,7 @@ pub(crate) struct Account {
 pub(crate) struct ItemState {
     /// Plaid's identifier for the bank, when it names one.
     pub(crate) institution_id: Option<String>,
-    /// The name Plaid gives the bank now, when it gives one.
+    /// The name Plaid gives the bank now, when it gives one that can be read.
     pub(crate) institution_name: Option<BankText>,
     pub(crate) state: ConnectionState,
     /// `None` when Plaid reports no end.
@@ -94,17 +94,34 @@ struct WireUpdates {
     last_successful_update: Option<String>,
 }
 
+/// The part of an `/item/get` answer that names the bank.
+#[derive(serde::Deserialize)]
+struct NameResponse {
+    item: WireName,
+}
+
+#[derive(serde::Deserialize)]
+struct WireName {
+    institution_name: Option<String>,
+}
+
 #[derive(serde::Deserialize)]
 struct WireItemState {
     institution_id: Option<String>,
-    institution_name: Option<String>,
     error: Option<WireError>,
     consent_expiration_time: Option<String>,
 }
 
-/// Plaid's identifier or name for a bank, or `None` when Plaid gives none or an empty one.
-pub(super) fn named(institution: Option<String>) -> Option<String> {
-    institution.filter(|given| !given.is_empty())
+/// Plaid's identifier for a bank, or `None` when Plaid names none or an empty one.
+pub(super) fn named(institution_id: Option<String>) -> Option<String> {
+    institution_id.filter(|id| !id.is_empty())
+}
+
+/// The name of the bank from the body of an `/item/get` answer, or `None` when Plaid gives none that can be read. It is read apart from the rest of the state, so no form of it makes that read fail.
+fn bank_name(body: &[u8]) -> Option<BankText> {
+    let response: NameResponse = serde_json::from_slice(body).ok()?;
+    let name = response.item.institution_name?;
+    readable(&name).then(|| BankText::new(name))
 }
 
 /// When Plaid last reached the bank, from the body of an `/item/get` answer.
@@ -168,7 +185,7 @@ impl PlaidClient {
         };
         Ok(ItemState {
             institution_id: named(response.item.institution_id),
-            institution_name: named(response.item.institution_name).map(BankText::new),
+            institution_name: bank_name(&body),
             state,
             consent_expires_at,
             provider_reached_at: reached_at(&body),
