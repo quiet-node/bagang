@@ -279,27 +279,32 @@ pub(crate) async fn name_banks(database: &Database, client: &PlaidClient, now: T
     );
     let Ok(unnamed) = unnamed else { return false };
     for (connection, provider_item, access_token) in unnamed {
-        let reply = match client.connection_state(&access_token).await {
+        match client.connection_state(&access_token).await {
             Ok(item) => {
                 let Some(institution) = item.institution_id else {
                     continue;
                 };
-                database
+                let reply = database
                     .name_institution(connection, provider_item, institution, now)
-                    .await
+                    .await;
+                if let Err(error) = flattened(reply) {
+                    tracing::error!(reason = %sources(error.as_ref()), op = "connect_bank", "the bank of a connection could not be recorded, so a finished bank sign-in waits; it is tried again");
+                    return false;
+                }
             }
             Err(PlaidError::ConnectionGone) => {
-                database
+                let removed = database
                     .remove_gone_item(connection, provider_item, now)
-                    .await
+                    .await;
+                if let Err(error) = flattened(removed) {
+                    tracing::error!(reason = %sources(error.as_ref()), op = "connect_bank", "a connection gone at Plaid could not be removed here, so a finished bank sign-in waits; it is tried again");
+                    return false;
+                }
             }
             Err(error) => {
                 tracing::warn!(op = "connect_bank", reason = %error, "the bank of a connection could not be read, so a finished bank sign-in is not exchanged yet; it is tried again");
                 return false;
             }
-        };
-        if stored(reply).is_err() {
-            return false;
         }
     }
     true
@@ -378,17 +383,21 @@ fn owner_reason(error: &PlaidError) -> String {
     }
 }
 
+/// The result of a storage call, with either failure of it as one error.
+fn flattened<T>(
+    reply: Result<Result<T, StorageError>, tokio::sync::oneshot::error::RecvError>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    Ok(reply??)
+}
+
 /// The result of a storage call, with a failure in words that name no secret and its sources logged.
 fn stored<T>(
     reply: Result<Result<T, StorageError>, tokio::sync::oneshot::error::RecvError>,
 ) -> Result<T, String> {
-    let error: Box<dyn std::error::Error> = match reply {
-        Ok(Ok(value)) => return Ok(value),
-        Ok(Err(error)) => Box::new(error),
-        Err(error) => Box::new(error),
-    };
-    tracing::error!(reason = %sources(error.as_ref()), op = "bank_sync", "a sync could not be saved");
-    Err(error.to_string())
+    flattened(reply).map_err(|error| {
+        tracing::error!(reason = %sources(error.as_ref()), op = "bank_sync", "a sync could not be saved");
+        error.to_string()
+    })
 }
 
 /// Records `failure` on the connection as [`Database::record_sync_failure`] does, and returns the failed outcome.

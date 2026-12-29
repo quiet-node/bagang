@@ -953,7 +953,19 @@ async fn an_answer_refused_for_a_connected_bank_removes_the_second_connection_wi
     use std::sync::Arc;
     use std::time::Duration;
 
-    for disconnect in [false, true] {
+    for (disconnect, gone) in [(false, false), (true, false), (false, true), (true, true)] {
+        // Whether Plaid still knows the first connection decides what the refusal answers.
+        let (state, code) = if gone {
+            (
+                Reply::status(400, fixture("error_item_not_found.json")),
+                "connection_removed",
+            )
+        } else {
+            (
+                Reply::ok(fixture("item_get_healthy.json")),
+                "bank_already_connected",
+            )
+        };
         let data = tempfile::tempdir().unwrap();
         let path = data.path().join(DATABASE_FILE);
         let Opened::Ready(database) = storage::open(&path).unwrap() else {
@@ -973,7 +985,7 @@ async fn an_answer_refused_for_a_connected_bank_removes_the_second_connection_wi
             .unwrap();
         let fake = serve(vec![
             Reply::ok(fixture("accounts_get.json")).after(Duration::from_millis(500)),
-            Reply::ok(fixture("item_get_healthy.json")),
+            state,
             Reply::ok(fixture("item_remove.json")),
         ])
         .await;
@@ -1008,7 +1020,7 @@ async fn an_answer_refused_for_a_connected_bank_removes_the_second_connection_wi
                 .unwrap();
             assert_eq!(answered.status(), StatusCode::CONFLICT);
             let answered = answered.text().await.unwrap();
-            assert!(answered.contains("bank_already_connected"), "{answered}");
+            assert!(answered.contains(code), "{answered}");
             assert!(!answered.contains("sentinel"), "{answered}");
         }
         let kept = || -> i64 {

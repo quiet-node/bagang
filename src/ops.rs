@@ -457,7 +457,7 @@ pub(crate) enum OpError {
     /// The answers do not name, for each new account with a closed match, one of its matches or none, each closed account once.
     #[error("the answers do not fit the sign-in's questions")]
     SignInAnswersInvalid,
-    /// The bank sign-in finished at a bank that already has a live connection, so it was refused and nothing of it was stored (ADR-0013 decision 5).
+    /// The bank sign-in finished at a bank that already has a live connection, so it was refused and no connection, account, or purchase of it was stored. A connection the refused sign-in already made at Plaid has its access token kept until it is removed there (ADR-0013 decision 5).
     #[error("this bank is already connected as connection {}, so the second sign-in was refused and nothing was added", connection.0)]
     BankAlreadyConnected { connection: ConnectionId },
     /// No bank connection has this identifier.
