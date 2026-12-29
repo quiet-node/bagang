@@ -4,14 +4,14 @@ use super::*;
 use crate::storage::journal::Journal;
 use crate::storage::rules::Setter;
 
-use crate::storage::sync::correct::{BankAccount, Corrected};
+use crate::storage::sync::correct::{BankAccount, Corrected, REPORTS_READ};
 
 use crate::storage::testing::{
     account_rows, add_closed_account, earlier_connection, journal_feed, name_as,
 };
 
 use crate::storage::{
-    Account, AnsweredBy, CategoryChange, CategoryId, Classified, KeyId, NewAccount,
+    Account, AnsweredBy, CategoryChange, CategoryId, Classified, KeyId, NewAccount, Reader,
 };
 
 use prop::sample::Index;
@@ -3367,6 +3367,45 @@ fn a_purchase_sent_in_the_sync_that_withdraws_another_one_has_none_of_its_catego
     assert_eq!(setup.category(new, 700), None);
     assert_eq!(setup.category(wrong, 700), None);
     assert_eq!(setup.category(wrong, 500), Some(copies.rent.0));
+}
+
+/// The first sync of a bank brings its whole history as one batch. The journal reads the reports of a batch a fixed number of times, however many the batch has, also when a sync withdraws as many purchases as it sends.
+#[test]
+fn the_journal_is_read_in_proportion_to_the_reports_of_a_batch() {
+    let read = [20, 200].map(|count: i64| {
+        let setup = setup();
+        let amounts: Vec<_> = (1..=count).collect();
+        let sent = bought(FIRST_FEED, "first", &amounts);
+        setup.apply(update(sent, vec![], &[], "c1"), 0);
+        let withdrawn: Vec<_> = (0..count).map(|place| format!("first-{place}")).collect();
+        let withdrawn: Vec<_> = withdrawn.iter().map(String::as_str).collect();
+        let sent = bought(FIRST_FEED, "second", &amounts);
+        setup.apply(update(sent, vec![], &withdrawn, "c2"), 1);
+        let conn = setup.raw();
+        REPORTS_READ.set(0);
+        let accounts = Reader { conn: &conn }.bank_accounts(setup.connection);
+        assert_eq!(accounts.unwrap().len(), 1);
+        REPORTS_READ.get()
+    });
+    assert!(read[0] > 0);
+    assert!(read[1] <= 10 * read[0], "reports read: {read:?}");
+}
+
+/// Two purchases with different categories are one transaction, and one sync withdraws both and sends a new one, which takes their place. It has the category of the one that the newer feed reported.
+#[test]
+fn a_purchase_that_takes_the_place_of_two_has_the_category_of_the_newer_report() {
+    let copies = Copies::sorted(Sorted::AtOnceInTwo);
+    let account = copies.setup.account;
+    copies.join();
+    let sent = vec![sent_by(AGAIN, "next", 500)];
+    let sent = update(sent, vec![], &["again-0"], "d2");
+    copies.setup.send(copies.second, "item-2", sent, 3);
+    let live = copies.setup.holdings();
+    assert_eq!(live.len(), 1, "{live:?}");
+
+    let apart = copies.newer(account, None);
+
+    assert_eq!(copies.setup.category(apart, 500), Some(copies.rent.0));
 }
 
 /// A purchase with Food was one with the older copy for a while. One that the bank sends after the two parted has no category.

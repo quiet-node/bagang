@@ -1,6 +1,7 @@
-use super::{cases, config};
-use proptest::test_runner::{Config, TestRunner};
-use std::cell::Cell;
+use super::{cases, check_refused_step, config};
+use proptest::prelude::any;
+use proptest::test_runner::{Config, TestCaseError, TestRunner};
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -75,6 +76,44 @@ fn a_child_given_three_cases_runs_three() {
         child.status.success() && stdout.contains("1 passed"),
         "{stdout}"
     );
+}
+
+/// The numbers are what the seed gives. An update of proptest can change them, and then the seed is chosen again: its cases must pass in every test with [`check_refused_step`].
+#[test]
+fn the_refused_step_gets_the_same_cases_in_every_run() {
+    let values = RefCell::new(Vec::new());
+    check_refused_step(&any::<u32>(), |value| {
+        values.borrow_mut().push(value);
+        Ok(())
+    });
+    let values = values.into_inner();
+    assert_eq!(
+        (values.len(), &values[..3]),
+        (48, &[921_562_233, 3_866_011_230, 636_620_963][..])
+    );
+}
+
+#[test]
+fn no_variable_changes_the_cases_of_the_refused_step() {
+    let child = a_child("the_refused_step_gets_the_same_cases_in_every_run")
+        .env("PROPTEST_CASES", "3")
+        .env("PROPTEST_RNG_SEED", "7")
+        .env("PROPTEST_RNG_ALGORITHM", "xs")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "the rule is broken")]
+fn a_broken_rule_of_the_refused_step_fails() {
+    check_refused_step(&any::<u32>(), |_| {
+        Err(TestCaseError::fail("the rule is broken"))
+    });
 }
 
 #[cfg(unix)]
