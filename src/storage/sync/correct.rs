@@ -1133,11 +1133,7 @@ impl Journal<'_> {
             }
         }
         for (feed, identifier, facts) in sent_and_withdrawn {
-            let held = self
-                .held(feed.connection, Some(feed.account), identifier)?
-                .filter(|held| held.removed_at.is_none() || held.link.0 > start);
-            let earlier = self.earlier(feed, identifier, &facts)?;
-            self.keep_withdrawn(feed, identifier, held, earlier, &facts, &mut changed)?;
+            self.keep_withdrawn(feed, identifier, &facts, start, &mut changed)?;
         }
         for purchase in &changed {
             self.settle_copies(purchase)?;
@@ -1147,7 +1143,7 @@ impl Journal<'_> {
     }
 
     /// The transaction that `feed` had linked under `identifier` and that takes its report again, so a purchase keeps its transaction where it can: the newest with the same facts, which is pending or posted as the report is when something else reports it, or, when no copy that counts matches, one that nothing reports and that no file and no other connection ever linked (ADR-0006 decision 14), one of the same account first.
-    fn earlier(
+    pub(super) fn earlier(
         &self,
         feed: Feed<'_>,
         identifier: &str,

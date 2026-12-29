@@ -848,9 +848,8 @@ impl Journal<'_> {
                 account: &transaction.account_id,
             };
             let identifier = transaction.transaction_id.as_str();
-            let held = self.held(connection, Some(feed.account), identifier)?;
             let reported = Facts::reported(account, transaction);
-            self.keep_withdrawn(feed, identifier, held, None, &reported, &mut changed)?;
+            self.keep_withdrawn(feed, identifier, &reported, 0, &mut changed)?;
         }
         // Each refusal is later than every readable copy and every removal of its identifier in the update, so refusals are stored once those have resolved what they resolve.
         for refusal in &changes.refused {
@@ -1171,19 +1170,24 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// Stores the purchase `reported`, which `feed` sent and withdrew under `identifier` in one update, as withdrawn, so that the engine knows that the feed sent it beside its others (ADR-0006 decision 6). It is on no transaction that anything reports, so its end takes no other purchase away: on `earlier` or the one `held` joins, where one of them is free and can take it, or on a new one. The reports of its other feeds that ended or live with `held` come along and end with it. When `feed` itself linked it last, everything is known already and nothing changes.
+    /// Stores the purchase `reported`, which `feed` sent and withdrew under `identifier` in one update, as withdrawn, so that the engine knows that the feed sent it beside its others (ADR-0006 decision 6). It is on no transaction that anything reports, so its end takes no other purchase away: on one that held it before, where that one is free and can take it, or on a new one. The reports of it by other feeds come along and end with it. When `feed` linked it before, everything is known already and nothing changes. A correction that says the syncs again counts only the links it made itself, those after the link `start`.
     fn keep_withdrawn(
         &mut self,
         feed: Feed<'_>,
         identifier: &str,
-        held: Option<Held>,
-        earlier: Option<Held>,
         reported: &Facts,
+        start: i64,
         changed: &mut BTreeSet<Purchase>,
     ) -> Result<(), StorageError> {
+        if self.linked_after(start, feed, identifier)? {
+            return Ok(());
+        }
+        let held = self
+            .held(feed.connection, Some(feed.account), identifier)?
+            .filter(|held| held.removed_at.is_none() || held.link.0 > start);
+        let earlier = self.earlier(feed, identifier, reported)?;
         let older = match &held {
             None => Vec::new(),
-            Some(held) if held.own => return Ok(()),
             Some(held) if held.removed_at.is_some() => self.ended_with(feed, identifier, held)?,
             // Its report came back in this update, along with another name of its purchase.
             Some(held) => {
@@ -1606,6 +1610,23 @@ impl Journal<'_> {
                      AND removed_at IS NULL
              )",
             params![transaction.0, feed.connection.0, feed.account],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Whether `feed` linked a purchase under `identifier` after the link `start`, also when that report ended.
+    fn linked_after(
+        &self,
+        start: i64,
+        feed: Feed<'_>,
+        identifier: &str,
+    ) -> Result<bool, StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM transaction_links
+                 WHERE provider_connection_id = ?1 AND provider_account = ?2 AND source_identifier = ?3 AND id > ?4
+             )",
+            params![feed.connection.0, feed.account, identifier, start],
             |row| row.get(0),
         )?)
     }

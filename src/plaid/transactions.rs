@@ -327,7 +327,7 @@ impl Update {
     ///
     /// A page says one thing about an identifier: its removal, or else its last copy, a modified copy being later than an added one (ADR-0006 decision 14). The last page that removes the identifier or sends it for a known account decides, and what other pages remove or send for a known account is dropped (ADR-0006 decision 6). A copy the engine refuses, for its amount, for a field it cannot read, or for its unknown account, changes nothing that is stored, so between pages, not inside one page, it decides nothing: it is kept beside the decision when it is later, and dropped when it is earlier (ADR-0023 decision 36).
     ///
-    /// Beside the changes, returns the last copy for a known account of each identifier that the update sends and leaves removed, in the bank's order.
+    /// Beside the changes, returns the last copy for a known account of each identifier that the update sends and leaves removed, in the order in which these copies were overruled.
     pub(crate) fn join(self, known: impl Fn(&str) -> bool) -> (Changes, Vec<Transaction>) {
         let mut joined = self.changes;
         // Each copy that something else the update says of its identifier overrules, the earliest first.

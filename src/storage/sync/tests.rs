@@ -4770,6 +4770,31 @@ impl Sender {
         amounts
     }
 
+    /// How many journal entries, batches with such an entry, links and purchases are stored. The entry that only repeats the withdrawal of a report that had ended does not count: it changes no report.
+    fn written(&self) -> [i64; 4] {
+        let conn = self.setup.raw();
+        [
+            "SELECT count(*) FROM journal_entries WHERE field IS NOT 'withdrawn'",
+            "SELECT count(DISTINCT batch_id) FROM journal_entries WHERE field IS NOT 'withdrawn'",
+            "SELECT count(*) FROM transaction_links",
+            "SELECT count(*) FROM transactions",
+        ]
+        .map(|count| conn.query_row(count, [], |row| row.get(0)).unwrap())
+    }
+
+    /// Applies one update of the live feed, on one page, or on two of which the second one withdraws.
+    fn send_on(&mut self, pages: usize, sent: &[(&str, i64)], withdrawn: &[&str]) {
+        if pages == 1 {
+            return self.send(sent, withdrawn);
+        }
+        let sent: Vec<String> = sent
+            .iter()
+            .map(|(id, amount)| format!("{id}@{amount}"))
+            .collect();
+        let withdrawn: Vec<String> = withdrawn.iter().map(|id| format!("x {id}")).collect();
+        self.send_pages(&sent.join(", "), &withdrawn.join(", "));
+    }
+
     /// Each live report of a feed as `account identifier`, in order.
     fn live_reports(&self) -> Vec<String> {
         let links = self.setup.feed_links();
@@ -4952,7 +4977,22 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
                 withdrawn.push(id.as_str());
             }
         }
-        sender.send(&sent, &withdrawn);
+        // An update that sends and withdraws a purchase at once says nothing new the second time.
+        let at_once = sent.iter().any(|(id, _)| withdrawn.contains(id));
+        let pages = if at_once { 1 + sent.len() % 2 } else { 1 };
+        sender.send_on(pages, &sent, &withdrawn);
+        if at_once {
+            let first = (sender.written(), sender.live_reports());
+            for pages in [1, 2] {
+                sender.send_on(pages, &sent, &withdrawn);
+                prop_assert_eq!(
+                    &(sender.written(), sender.live_reports()),
+                    &first,
+                    "sent again: {:?}",
+                    changes
+                );
+            }
+        }
         let setup = &sender.setup;
         let stored = transactions(path(setup));
         let links = setup.feed_links();
@@ -5030,12 +5070,13 @@ proptest! {
         prop_assert_eq!((sender.live_reports(), sender.amounts()), before);
     }
 
-    /// The bank sends `t-0` and `t-1` and withdraws `t-0` at once, on the first connection or the second one, a new feed sends `t-0`, and other updates come before and after it. A correction moves one feed to a new account. Both accounts together then count at least what the bank holds for certain. Each account counts at least the purchases that only its own feeds sent and that are two for certain, and at most one for each identifier that its feeds sent and that the bank did not withdraw. A purchase that a feed of the other account sent later, under its identifier or a later one, can belong there.
+    /// The bank sends `t-0` and `t-1` and withdraws `t-0` at once, on the first connection or the second one, a new feed sends `t-0`, and other updates come before and after it. The live feed can send and withdraw `t-0` at last, and once more after the correction, which changes nothing then. A correction moves one feed to a new account. Both accounts together then count at least what the bank holds for certain. Each account counts at least the purchases that only its own feeds sent and that are two for certain, and at most one for each identifier that its feeds sent and that the bank did not withdraw. A purchase that a feed of the other account sent later, under its identifier or a later one, can belong there.
     #[test]
     fn a_moved_feed_that_sent_only_a_part_loses_no_purchase_and_adds_none(
         again in any::<bool>(),
         between in prop::collection::vec(sent_and_withdrawn_step(), 0..=1),
         steps in prop::collection::vec(sent_and_withdrawn_step(), 0..=4),
+        last in any::<bool>(),
         place in any::<prop::sample::Index>(),
     ) {
         let sent = vec![Some(500)];
@@ -5048,7 +5089,10 @@ proptest! {
         history.extend(between);
         history.extend([PartStep::NewFeed, said_of(vec!["t-0"], vec![sent])]);
         history.extend(steps);
-        let (sender, told, _) = play_parts(history)?;
+        if last {
+            history.push(said_of(vec!["t-0"], vec![vec![Some(500), None]]));
+        }
+        let (mut sender, told, _) = play_parts(history)?;
         let sent: std::collections::BTreeSet<(usize, usize)> = told.values().flat_map(|one| one.feeds.clone()).collect();
         let moved = *place.get(&sent.into_iter().collect::<Vec<_>>());
         let account = sender.setup.account;
@@ -5077,6 +5121,15 @@ proptest! {
                 most,
                 sender.live_reports()
             );
+        }
+        // The live feed says its last word again, which the correction said again too.
+        if last {
+            let name = format!("{}-t-0", sender.connection);
+            let first = (sender.written(), sender.live_reports());
+            for pages in [1, 2] {
+                sender.send_on(pages, &[(&name, 500)], &[&name]);
+                prop_assert_eq!(&(sender.written(), sender.live_reports()), &first);
+            }
         }
     }
 }
@@ -5872,21 +5925,6 @@ fn a_purchase_sent_and_withdrawn_in_one_update_keeps_its_earlier_category() {
 /// The bank sends its last update again. No batch, journal entry, link or purchase is written, also when an older feed or a removed connection reported the purchase before.
 #[test]
 fn an_update_that_sends_and_withdraws_a_purchase_changes_nothing_the_second_time() {
-    let written = |sender: &Sender| -> [i64; 4] {
-        let conn = sender.setup.raw();
-        [
-            "batches",
-            "journal_entries",
-            "transaction_links",
-            "transactions",
-        ]
-        .map(|table| {
-            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                row.get(0)
-            })
-            .unwrap()
-        })
-    };
     for (before, update) in [
         ("", "b, d, x b"),
         ("", "b, d & x b"),
@@ -5904,11 +5942,11 @@ fn an_update_that_sends_and_withdraws_a_purchase_changes_nothing_the_second_time
             sender.play(before);
         }
         let counted = sender.play(update);
-        let first = (written(&sender), sender.live_reports());
+        let first = (sender.written(), sender.live_reports());
         for _ in 0..2 {
             assert_eq!(sender.play(update), counted, "{before} | {update}");
             assert_eq!(
-                (written(&sender), sender.live_reports()),
+                (sender.written(), sender.live_reports()),
                 first,
                 "{before} | {update}"
             );
