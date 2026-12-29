@@ -8520,7 +8520,7 @@ impl Story {
 
     /// Checks that a correction and its immediate way back change nothing: each source reports a purchase of the same account, amount and day, which shows the same category. `before` and `shown` hold what was there before the correction, and `hiding` the sources whose category can change.
     ///
-    /// Two equal purchases of one day cannot be told apart, so a source can be on one transaction with another one of them than before (ADR-0006 decision 14). Such a purchase can show a category that a source now on its transaction had before the correction, and no category is gone.
+    /// Two equal purchases of one day cannot be told apart, so a source can be on one transaction with another one of them than before (ADR-0006 decision 14). Such a purchase can show a category that a source now on its transaction had before the correction, and no category is gone. For the same reason a withdrawn purchase can be on another transaction than before: it takes its own category along, and the purchase it leaves, which only showed that one, shows none.
     fn comes_back(
         &self,
         before: &BTreeMap<Source, (i64, bool)>,
@@ -8539,6 +8539,23 @@ impl Story {
             let Some((_, showed)) = shown.get(source) else {
                 continue;
             };
+            // A category belongs to the purchase it was set on, also when the bank withdrew that one: it is where that purchase is now.
+            let (was, is) = (before[source].0, sources[source].0);
+            let left_with_its_own = |(other, at): (&Source, &(i64, bool))| {
+                let own = self.set.get(other).and_then(|set| set.last());
+                let there = sources[other].0;
+                *at == (was, false)
+                    && there != is
+                    && own.is_some_and(|own| Some(own.1.0) == *showed)
+                    && own.copied() == self.showing(there)
+            };
+            if shows.is_none()
+                && !self.own(is).iter().any(|own| Some(own.0) == *showed)
+                && before.iter().any(left_with_its_own)
+            {
+                *shows = *showed;
+                continue;
+            }
             let others = beside(&sources, source);
             if others != beside(before, source) {
                 let brought = others
@@ -9420,4 +9437,37 @@ fn a_changed_purchase_and_the_one_it_equals_each_keep_their_own_category_when_so
             assert_eq!(shown, expected, "{sorted}, {again}, {corrected}");
         }
     }
+}
+
+/// The transaction of two joined purchases shows Food, which was set on a third one, `old-1`, that is withdrawn there. A correction parts them, and after the way back `old-1` is on another transaction, because equal purchases of one day cannot be told apart. Food is where `old-1` is, and the purchase that never had it waits in the work queue (ADR-0006 decision 14).
+#[test]
+fn a_withdrawn_purchase_takes_its_category_along_on_the_way_back_to_another_transaction() {
+    let (setup, second, wrong) = posted_again(&[500, 500]);
+    let food = add_spending_category(&setup.path, "Food");
+    let send = |sent: &[&str], withdrawn: &[&str], minute| {
+        let sent = sent.iter().map(|name| sent_by(AGAIN, name, 500)).collect();
+        let changes = update(sent, vec![], withdrawn, &format!("d{minute}"));
+        setup.send(second, "item-2", changes, minute);
+    };
+    send(&[], &["again-0"], 3);
+    let sorted = setup.counted(setup.account, 500)[1];
+    setup.categorize(sorted, food);
+    setup.import_into_any(setup.account, &[500]);
+    send(&["next"], &["again-1"], 4);
+    send(&["again-0"], &[], 5);
+    let first = setup.connection;
+    let old = setup.account;
+    setup.correct(first, FIRST_FEED, old, Some(wrong)).unwrap();
+    assert_eq!(shown(&setup, wrong), [None, Some(food)]);
+    let total = setup.total_of(wrong);
+
+    let (_, new) = setup.correct(first, FIRST_FEED, wrong, None).unwrap();
+    assert_eq!(shown(&setup, new), [None, Some(food)]);
+    setup.correct(first, FIRST_FEED, new, Some(wrong)).unwrap();
+
+    assert_eq!((setup.total_of(wrong), total), (1_000, 1_000));
+    assert_eq!(shown(&setup, wrong), [None, None]);
+    let rows = transactions(&setup.path).into_iter();
+    let mut kept = rows.filter(|row| row.account == wrong && row.category == Some(food));
+    assert!(kept.next().is_some_and(|row| !row.counted));
 }
