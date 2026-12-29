@@ -354,7 +354,7 @@ async fn waiting(
             Ok(Ok(Admission::AlreadyConnected(connection))) => {
                 tracing::warn!(
                     op = "connect_bank",
-                    "a bank sign-in finished at a bank that is already connected, so it was refused and never exchanged; the state of the first connection is read"
+                    "a bank sign-in finished at a bank that is already connected, so its public token is never exchanged; the state of the first connection is read"
                 );
                 crate::sync::check(database, client, connection, Timestamp::now()).await;
                 return Watch::Done;
@@ -409,11 +409,16 @@ async fn at_trial_limit(
     now: Timestamp,
 ) -> Watch {
     match database.refuse_exchange(session, code, now).await {
-        Ok(Ok(())) => {
+        Ok(Ok(ended)) => {
+            let next = if ended {
+                "The sign-in ended, and the"
+            } else {
+                "The"
+            };
             tracing::warn!(
                 op = "connect_bank",
                 reason = TRIAL_CONNECTION_LIMIT,
-                "the connection limit of Plaid's Trial plan is reached, so Plaid refused to exchange the public token of a bank sign-in. The sign-in ended, and the exchange is not tried again"
+                "the connection limit of Plaid's Trial plan is reached, so Plaid refused to exchange the public token of a bank sign-in. {next} exchange is not tried again"
             );
             Watch::Done
         }
@@ -436,13 +441,18 @@ async fn of_another_environment(
     if now < session.expires_at + RESULT_KEPT {
         return Watch::Waiting;
     }
-    end(database, session, dropped, now).await
+    end(database, session, dropped, now).await.0
 }
 
-/// Ends a sign-in whose time is past, or settles it when it was `dropped`.
-async fn end(database: &Database, session: &SignIn, dropped: bool, now: Timestamp) -> Watch {
+/// Ends a sign-in whose time is past, or settles it when it was `dropped`. Also returns whether this ended the sign-in: settling a dropped one ends nothing.
+async fn end(
+    database: &Database,
+    session: &SignIn,
+    dropped: bool,
+    now: Timestamp,
+) -> (Watch, bool) {
     if dropped {
-        settle_cancelled(database, session).await
+        (settle_cancelled(database, session).await, false)
     } else {
         expire(database, session, now).await
     }
@@ -470,18 +480,20 @@ async fn unfinished(
             Err(error) => failed(&error, Watch::Waiting),
         };
     }
-    let next = end(database, session, dropped, now).await;
+    let (next, ended) = end(database, session, dropped, now).await;
     if matches!(next, Watch::Done) {
         if let Some(error) = unread {
+            let so = if ended { ", so the sign-in ended" } else { "" };
             tracing::warn!(
                 op = "sign_in",
                 reason = %sources(error),
-                "Plaid's result of a bank sign-in could not be read for as long as Plaid keeps it, so the sign-in ended. Plaid may still hold a connection that was finished on its page"
+                "Plaid's result of a bank sign-in could not be read for as long as Plaid keeps it{so}. Plaid may still hold a connection that was finished on its page"
             );
         } else if let Ok(SessionResult::Finished { .. }) = result {
+            let and = if ended { ", and the sign-in ended" } else { "" };
             tracing::warn!(
                 op = "connect_bank",
-                "Plaid reported a bank sign-in finished with no public token, so there was no connection to store or remove, and the sign-in ended"
+                "Plaid reported a bank sign-in finished with no public token, so there was no connection to store or remove{and}"
             );
         }
     }
@@ -502,15 +514,17 @@ pub(crate) fn refused_as(error: &PlaidError, refusal: &str) -> bool {
     matches!(error, PlaidError::Refused { code: Some(code), .. } if code.as_str() == refusal)
 }
 
-/// Ends a waiting sign-in whose address expired, and that Plaid does not report finished, or reports finished with no public token.
-async fn expire(database: &Database, session: &SignIn, now: Timestamp) -> Watch {
+/// Ends a waiting sign-in whose address expired, and that Plaid does not report finished, or reports finished with no public token. Also returns whether it ended the sign-in.
+async fn expire(database: &Database, session: &SignIn, now: Timestamp) -> (Watch, bool) {
     match database.expire_sign_in(session, now).await {
-        Ok(Ok(())) => {
-            tracing::info!(op = "sign_in", "a bank sign-in expired");
-            Watch::Done
+        Ok(Ok(ended)) => {
+            if ended {
+                tracing::info!(op = "sign_in", "a bank sign-in expired");
+            }
+            (Watch::Done, ended)
         }
-        Ok(Err(error)) => failed(&error, Watch::Waiting),
-        Err(error) => failed(&error, Watch::Waiting),
+        Ok(Err(error)) => (failed(&error, Watch::Waiting), false),
+        Err(error) => (failed(&error, Watch::Waiting), false),
     }
 }
 
@@ -544,11 +558,19 @@ async fn failed_at_plaid(
 /// Ends a connect whose public token Plaid refused: no later exchange of it can succeed. The engine never received the connection's access token, so it cannot remove a connection Plaid may have made.
 async fn refused(database: &Database, session: &SignIn, now: Timestamp) -> Watch {
     match database.expire_sign_in(session, now).await {
-        Ok(Ok(())) => {
+        Ok(Ok(true)) => {
             tracing::warn!(
                 op = "connect_bank",
                 reason = INVALID_PUBLIC_TOKEN,
                 "Plaid refused the public token of a finished bank sign-in: it expired after the 30 minutes Plaid keeps it, it is not valid, or it belongs to another Plaid environment than the stored keys. The sign-in ended with no connection. Run bagang bank connect to try again. The engine never received an access token, so it cannot remove a connection Plaid may have made"
+            );
+            Watch::Done
+        }
+        Ok(Ok(false)) => {
+            tracing::warn!(
+                op = "connect_bank",
+                reason = INVALID_PUBLIC_TOKEN,
+                "Plaid refused the public token of a finished bank sign-in that was cancelled or replaced meanwhile. The engine never received an access token, so it cannot remove a connection Plaid may have made"
             );
             Watch::Done
         }
@@ -566,11 +588,13 @@ async fn repaired(database: &Database, session: &SignIn, now: Timestamp) -> Watc
         }
         Ok(Ok(RepairEnd::NotWaiting)) => Watch::Done,
         Ok(Ok(RepairEnd::ConnectionRemoved)) => match database.expire_sign_in(session, now).await {
-            Ok(Ok(())) => {
-                tracing::warn!(
-                    op = "repair_connection",
-                    "a bank connection was removed while it was repaired; the repair ended"
-                );
+            Ok(Ok(ended)) => {
+                if ended {
+                    tracing::warn!(
+                        op = "repair_connection",
+                        "a bank connection was removed while it was repaired; the repair ended"
+                    );
+                }
                 Watch::Done
             }
             Ok(Err(error)) => failed(&error, Watch::Waiting),
@@ -667,12 +691,12 @@ async fn removed(database: &Database, client: &PlaidClient, dropped: &DroppedCon
         tracing::warn!(
             op = "sign_in",
             reason = INVALID_ACCESS_TOKEN,
-            "a bank sign-in ended before its connection was stored, and Plaid refused to remove the connection: its access token is not valid. Plaid may still hold the connection, and the engine cannot remove it"
+            "Plaid refused to remove a bank connection that was never stored: its access token is not valid. Plaid may still hold the connection, and the engine cannot remove it"
         );
     } else {
         tracing::warn!(
             op = "sign_in",
-            "a bank sign-in ended before its connection was stored; the connection was removed at Plaid"
+            "a bank connection was never stored; the connection was removed at Plaid"
         );
     }
     true
