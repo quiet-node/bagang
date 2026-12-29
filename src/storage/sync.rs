@@ -118,7 +118,7 @@ pub(crate) struct Applied {
     pub(crate) batch: Option<BatchId>,
     /// Transactions stored for the first time, without those that the same update withdrew.
     pub(crate) added: usize,
-    /// Posted transactions linked to a transaction already held that they match (ADR-0006 decisions 2 and 5).
+    /// Posted transactions linked to a transaction already held that they match (ADR-0006 decisions 2 and 5), and earlier names that went back to one (decision 14).
     pub(crate) linked: usize,
     /// Transactions held from this connection whose bank facts changed, or that the connection reported again after removing them.
     pub(crate) updated: usize,
@@ -724,6 +724,13 @@ impl<'a> Words<'a> {
     }
 }
 
+/// The batch that last set the category of each transaction, and the batch that made each link, both before the open batch.
+#[derive(Default)]
+pub(super) struct Categorized {
+    set: HashMap<i64, i64>,
+    linked: HashMap<i64, i64>,
+}
+
 /// A provider link: the feed it names and the identifier it holds.
 #[derive(Clone)]
 struct ProviderLink {
@@ -824,7 +831,14 @@ impl Journal<'_> {
             if let Some(ended) = self.withdraw(connection, identifier)? {
                 applied.removed += 1;
                 changed.insert(ended.held.facts.purchase());
-                self.restate_names(connection, identifier, &ended, &mut words, &mut changed)?;
+                self.restate_names(
+                    connection,
+                    identifier,
+                    &ended,
+                    &mut words,
+                    &mut changed,
+                    &mut applied,
+                )?;
             } else {
                 self.note_withdrawal(connection, identifier)?;
             }
@@ -1084,6 +1098,7 @@ impl Journal<'_> {
         withdrawn: &Withdrawn,
         words: &mut Words<'_>,
         changed: &mut BTreeSet<Purchase>,
+        applied: &mut Applied,
     ) -> Result<(), StorageError> {
         if withdrawn.live_feed {
             return Ok(());
@@ -1117,7 +1132,6 @@ impl Journal<'_> {
             }
             if let (Some(word), Some((first, older))) = (word, reports.split_first()) {
                 let newest = self.newest_link()?;
-                let applied = &mut Applied::default();
                 let transaction = self.put(first.feed(), &name, older, word, applied)?;
                 changed.insert(word.purchase());
                 self.carry_along(first.link, held.transaction, transaction, newest)?;
@@ -1323,10 +1337,10 @@ impl Journal<'_> {
              JOIN transaction_links AS links ON links.provider_connection_id = ended.provider_connection_id
                  AND links.source_identifier = ended.source_identifier AND links.provider_account = ended.provider_account
              JOIN transactions ON transactions.id = links.transaction_id
-             WHERE ended.ended_by_link_id = ?1 AND ended.removed_at = ?2 AND links.id > ended.id AND links.removed_at IS NULL
+             WHERE ended.ended_by_link_id = ?1 AND links.removed_at IS NULL
              ORDER BY links.id",
         )?;
-        let rows = statement.query_map(params![held.link.0, held.removed_at], |row| {
+        let rows = statement.query_map([held.link.0], |row| {
             let purchase = Purchase {
                 account: row.get(5)?,
                 amount: row.get(6)?,
@@ -2172,21 +2186,47 @@ impl Journal<'_> {
         if category.is_none() || held.is_none() || category == held {
             return self.carry(from, category, to);
         }
-        let set_there: bool = self.tx.query_row(
-            "SELECT NOT EXISTS (
-                 SELECT 1 FROM transaction_links WHERE transaction_id = ?3 AND removed_at IS NULL AND id <= ?4
-             ) AND EXISTS (
-                 SELECT 1 FROM journal_entries
-                 WHERE transaction_id = ?1 AND field = 'category'
-                     AND batch_id > (SELECT batch_id FROM journal_entries WHERE transaction_link_id = ?2 AND field IS NULL)
+        let counted_before: bool = self.tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM transaction_links WHERE transaction_id = ?1 AND removed_at IS NULL AND id <= ?2
              )",
-            params![from.0, link.0, to.0, newest],
+            params![to.0, newest],
             |row| row.get(0),
         )?;
+        if counted_before {
+            return Ok(());
+        }
+        let read = match self.categorized.take() {
+            Some(read) => read,
+            None => self.categorized()?,
+        };
+        let arrived = read.linked.get(&link.0);
+        let set_there = arrived.is_some() && read.set.get(&from.0) > arrived;
+        self.categorized = Some(read);
         if set_there {
             self.put_category(to, held, category, Some(from))?;
         }
         Ok(())
+    }
+
+    /// Reads [`Categorized`] in one pass, because the journal has no index by transaction or by link.
+    fn categorized(&self) -> Result<Categorized, StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT transaction_id, transaction_link_id, batch_id FROM journal_entries
+             WHERE batch_id < ?1 AND (field = 'category' OR (field IS NULL AND transaction_link_id IS NOT NULL))
+             ORDER BY id",
+        )?;
+        let mut rows = statement.query([self.batch.0])?;
+        let mut read = Categorized::default();
+        while let Some(row) = rows.next()? {
+            let batch = row.get(2)?;
+            if let Some(link) = row.get(1)? {
+                read.linked.insert(link, batch);
+            } else {
+                read.set.insert(row.get(0)?, batch);
+            }
+        }
+        Ok(read)
     }
 
     /// Links the posted transaction `posted` to the pending one this connection supplied under `pending_id`, whatever the state of that link, and carries the pending category to it when it has none, with the batch or the rule that set it (ADR-0023 decision 28). A pending transaction the engine does not hold, or one already replaced, links nothing. Returns whether a link was made.

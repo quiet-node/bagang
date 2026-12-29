@@ -1089,7 +1089,14 @@ impl Journal<'_> {
         for identifier in &withdrawn {
             if let Some(ended) = self.withdraw(connection, identifier)? {
                 changed.insert(ended.held.facts.purchase());
-                self.restate_names(connection, identifier, &ended, &mut words, &mut changed)?;
+                self.restate_names(
+                    connection,
+                    identifier,
+                    &ended,
+                    &mut words,
+                    &mut changed,
+                    &mut Applied::default(),
+                )?;
             }
         }
         for (feed, account, statement) in sync {
