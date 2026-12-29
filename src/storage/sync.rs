@@ -7,7 +7,7 @@ use super::accounts::BANK_ACCOUNT;
 use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
 use super::refusals::{self, NewRefusal, Resolution};
 use super::rules::Setter;
-use super::undo::Category;
+use super::undo::{Category, parse_category};
 use super::{AccountId, BatchId, CategoryId, Database, Reader, Reply, StorageError};
 use crate::plaid::{Environment, History, Update};
 use crate::secret::Secret;
@@ -732,10 +732,10 @@ impl<'a> Words<'a> {
     }
 }
 
-/// The batch that last set the category of each transaction, and the batch that made each link, both before the open batch.
+/// Each journal entry that set the category of a transaction, with its batch, in the order written, and the batch that made each link, both before the open batch.
 #[derive(Default)]
 pub(super) struct Categorized {
-    set: HashMap<i64, i64>,
+    set: HashMap<i64, Vec<(i64, i64)>>,
     linked: HashMap<i64, i64>,
 }
 
@@ -1331,7 +1331,7 @@ impl Journal<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The live links of the names that the withdrawal of `held`, the report under `identifier`, gave back what the bank had said of them, each with its transaction. They go along with `identifier` again when the bank sends it again (ADR-0006 decision 14), except a name that the bank sent since and that is another purchase then.
+    /// The live links of the names that the withdrawal of `held`, the report under `identifier`, gave back what the bank had said of them, each with its transaction. Each comes once, however often it ended with `held`. They go along with `identifier` again when the bank sends it again (ADR-0006 decision 14), except a name that the bank sent since and that is another purchase then.
     fn restated_with(
         &self,
         connection: ConnectionId,
@@ -1341,11 +1341,14 @@ impl Journal<'_> {
         let mut statement = self.tx.prepare(
             "SELECT links.id, links.provider_connection_id, links.provider_account, links.source_identifier,
                  transactions.id, account_id, amount, posted_date
-             FROM transaction_links AS ended
-             JOIN transaction_links AS links ON links.provider_connection_id = ended.provider_connection_id
-                 AND links.source_identifier = ended.source_identifier AND links.provider_account = ended.provider_account
-             JOIN transactions ON transactions.id = links.transaction_id
-             WHERE ended.ended_by_link_id = ?1 AND links.removed_at IS NULL
+             FROM transaction_links AS links JOIN transactions ON transactions.id = links.transaction_id
+             WHERE links.removed_at IS NULL AND links.id IN (
+                 SELECT same.id
+                 FROM transaction_links AS ended JOIN transaction_links AS same
+                     ON same.provider_connection_id = ended.provider_connection_id
+                     AND same.source_identifier = ended.source_identifier AND same.provider_account = ended.provider_account
+                 WHERE ended.ended_by_link_id = ?1
+             )
              ORDER BY links.id",
         )?;
         let rows = statement.query_map([held.link.0], |row| {
@@ -2178,7 +2181,7 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// Carries the category of `from`, once nothing reports it, to `to`, where the purchase that `link` reported on `from` is now. A category that was set on `from` while the purchase was there also replaces the one `to` holds from before, unless a report not newer than the link `newest` counts `to` already.
+    /// Gives `to`, where the purchase that `link` reported on `from` is now, the category of that purchase, once nothing reports `from`: the one [`Self::set_on_the_way`] finds, or else the one of `from` when `to` has none. The category that `to` holds from before stays when a report not newer than the link `newest` counts `to` already.
     fn carry_along(
         &mut self,
         link: LinkId,
@@ -2191,8 +2194,8 @@ impl Journal<'_> {
         }
         let category = self.category_of(from)?;
         let held = self.category_of(to)?;
-        if category.is_none() || held.is_none() || category == held {
-            return self.carry(from, category, to);
+        if category.is_none() && held.is_none() {
+            return Ok(());
         }
         let counted_before: bool = self.tx.query_row(
             "SELECT EXISTS (
@@ -2201,26 +2204,73 @@ impl Journal<'_> {
             params![to.0, newest],
             |row| row.get(0),
         )?;
-        if counted_before {
+        if held.is_some() && counted_before {
             return Ok(());
         }
         let read = match self.categorized.take() {
             Some(read) => read,
             None => self.categorized()?,
         };
-        let arrived = read.linked.get(&link.0);
-        let set_there = arrived.is_some() && read.set.get(&from.0) > arrived;
+        let set = self.set_on_the_way(&read, link, to)?;
         self.categorized = Some(read);
-        if set_there {
-            self.put_category(to, held, category, Some(from))?;
+        let Some((last, place)) = set else {
+            return self.carry(from, category, to);
+        };
+        if held != last {
+            self.put_category(to, held, last, Some(place))?;
         }
         Ok(())
+    }
+
+    /// The category that was set last while the purchase that `link` reports was on another transaction, since it left `to`, as it is now, and the transaction it was set on. The bank can change a purchase several times, and each transaction it was on can hold a category from before, so every one is looked at, the latest first. A transaction that something still reports keeps its category for itself.
+    fn set_on_the_way(
+        &self,
+        read: &Categorized,
+        link: LinkId,
+        to: TransactionId,
+    ) -> Result<Option<(Category, TransactionId)>, StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT earlier.id, earlier.transaction_id
+             FROM transaction_links AS links JOIN transaction_links AS earlier
+                 ON earlier.provider_connection_id = links.provider_connection_id
+                 AND earlier.source_identifier = links.source_identifier AND earlier.provider_account = links.provider_account
+             WHERE links.id = ?1 AND earlier.id <= ?1
+             ORDER BY earlier.id DESC",
+        )?;
+        let mut places = statement.query([link.0])?;
+        let mut left = i64::MAX;
+        while let Some(place) = places.next()? {
+            let transaction = TransactionId(place.get(1)?);
+            let Some(arrived) = read.linked.get(&place.get(0)?) else {
+                return Ok(None);
+            };
+            if transaction == to {
+                return Ok(None);
+            }
+            if !self.counted(transaction)? {
+                let entries = read.set.get(&transaction.0).into_iter().flatten().rev();
+                for (_, entry) in entries.filter(|(batch, _)| *batch > *arrived && *batch < left) {
+                    let value: Option<String> = self.tx.query_row(
+                        "SELECT new_value FROM journal_entries WHERE id = ?1",
+                        [entry],
+                        |row| row.get(0),
+                    )?;
+                    if let Some((category, setter)) = parse_category(value.as_deref())?
+                        && let Some(category) = self.set_by(category, setter)?
+                    {
+                        return Ok(Some((Some((category, setter)), transaction)));
+                    }
+                }
+            }
+            left = *arrived;
+        }
+        Ok(None)
     }
 
     /// Reads [`Categorized`] in one pass, because the journal has no index by transaction or by link.
     fn categorized(&self) -> Result<Categorized, StorageError> {
         let mut statement = self.tx.prepare(
-            "SELECT transaction_id, transaction_link_id, batch_id FROM journal_entries
+            "SELECT transaction_id, transaction_link_id, batch_id, id FROM journal_entries
              WHERE batch_id < ?1 AND (field = 'category' OR (field IS NULL AND transaction_link_id IS NOT NULL))
              ORDER BY id",
         )?;
@@ -2231,7 +2281,8 @@ impl Journal<'_> {
             if let Some(link) = row.get(1)? {
                 read.linked.insert(link, batch);
             } else {
-                read.set.insert(row.get(0)?, batch);
+                let set = read.set.entry(row.get(0)?).or_default();
+                set.push((batch, row.get(3)?));
             }
         }
         Ok(read)
