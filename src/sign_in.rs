@@ -385,7 +385,7 @@ async fn waiting(
                 tracing::warn!(
                     op = "connect_bank",
                     reason = INVALID_PUBLIC_TOKEN,
-                    "Plaid refused the public token of a cancelled bank sign-in that was finished. The engine received no access token for it now, so it cannot remove a connection that Plaid may still hold"
+                    "Plaid refused the public token of a finished bank sign-in that was cancelled or replaced. The engine received no access token for it now, so it cannot remove a connection that Plaid may still hold"
                 );
                 settle_cancelled(database, session).await
             } else {
@@ -401,7 +401,7 @@ async fn waiting(
     }
 }
 
-/// Ends a connect whose exchange Plaid refused with `code` because the connections of the Trial plan are used. One the owner had not cancelled ends as cancelled with that code.
+/// Ends a connect whose exchange Plaid refused with `code` because the connections of the Trial plan are used. A waiting one ends as cancelled with that code, and one that had ended as cancelled with an error code takes that code in its place. One cancelled with no error code, as by the owner or a restore, keeps none.
 async fn at_trial_limit(
     database: &Database,
     session: &SignIn,

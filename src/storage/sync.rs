@@ -331,11 +331,26 @@ impl Database {
         provider_item: String,
         ends: Option<Timestamp>,
     ) -> Reply<Result<(), StorageError>> {
-        self.record_reported_time(
+        self.record_reported(
             "UPDATE provider_connections SET consent_expires_at = ?1 WHERE id = ?2 AND provider_item = ?3 AND removed_at IS NULL",
             connection,
             provider_item,
-            ends,
+            ends.map(Timestamp::as_millisecond),
+        )
+    }
+
+    /// Stores the name Plaid gives the bank of a connection now, for the question before a removal (ADR-0013 decision 6). It is bookkeeping, and is refused to the same connections, as in [`Self::record_consent_expiry`].
+    pub(crate) fn record_bank_name(
+        &self,
+        connection: ConnectionId,
+        provider_item: String,
+        name: crate::bank_text::BankText,
+    ) -> Reply<Result<(), StorageError>> {
+        self.record_reported(
+            "UPDATE provider_connections SET bank_name = ?1 WHERE id = ?2 AND provider_item = ?3 AND removed_at IS NULL",
+            connection,
+            provider_item,
+            name.as_received().to_owned(),
         )
     }
 
@@ -346,34 +361,27 @@ impl Database {
         provider_item: String,
         reached: Timestamp,
     ) -> Reply<Result<(), StorageError>> {
-        self.record_reported_time(
+        self.record_reported(
             "UPDATE provider_connections SET provider_reached_at = ?1 WHERE id = ?2 AND provider_item = ?3 AND removed_at IS NULL",
             connection,
             provider_item,
-            Some(reached),
+            Some(reached.as_millisecond()),
         )
     }
 
-    /// Runs `update`, which stores the time ?1 on the connection ?2 that holds the item ?3, in its own transaction.
-    fn record_reported_time(
+    /// Runs `update`, which stores the reported value ?1 on the connection ?2 that holds the item ?3, in its own transaction.
+    fn record_reported(
         &self,
         update: &'static str,
         connection: ConnectionId,
         provider_item: String,
-        time: Option<Timestamp>,
+        value: impl rusqlite::ToSql + Send + 'static,
     ) -> Reply<Result<(), StorageError>> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
             let recorded = (|| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute(
-                    update,
-                    params![
-                        time.map(Timestamp::as_millisecond),
-                        connection.0,
-                        provider_item
-                    ],
-                )?;
+                tx.execute(update, params![value, connection.0, provider_item])?;
                 tx.commit()?;
                 Ok(())
             })();

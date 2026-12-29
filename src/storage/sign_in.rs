@@ -5,6 +5,7 @@
 use super::jobs::{self, Job};
 use super::journal::{self, Actor, Mode, NewBatch, Operation, Record};
 use super::{AccountId, ConnectionId, Database, Reader, Reply, StorageError};
+use crate::bank_text::readable;
 use crate::plaid::{Environment, PlaidCode};
 use crate::secret::Secret;
 use jiff::Timestamp;
@@ -614,7 +615,7 @@ impl Database {
         })
     }
 
-    /// Ends the connect `session` for good at `now`, after Plaid refused the exchange of its public token with the error `code` and no later exchange can succeed: a waiting session ends as cancelled with the code, and one cancelled before stays as it is. Plaid is asked nothing more about either, also after a start. Returns whether it ended the session.
+    /// Ends the connect `session` for good at `now`, after Plaid refused the exchange of its public token with the error `code` and no later exchange can succeed: a waiting session ends as cancelled with the code, one already cancelled with an error code takes this code in its place, and one cancelled with no error code, as by the owner or a restore, keeps none. Plaid is asked nothing more about either, also after a start. Returns whether it ended the session.
     pub(crate) fn refuse_exchange(
         &self,
         session: &SignIn,
@@ -624,6 +625,10 @@ impl Database {
         let (id, link_token) = (session.id, session.link_token.clone());
         keep(self, move |tx| {
             let ended = mark_failed(tx, id, &link_token, Some(&code), now)?;
+            tx.execute(
+                "UPDATE sign_in_sessions SET error_code = ?1 WHERE id = ?2 AND link_token = ?3 AND state = 'cancelled' AND error_code IS NOT NULL",
+                params![code.as_str(), id.0, link_token.expose()],
+            )?;
             mark_settled(tx, &link_token)?;
             Ok(ended)
         })
@@ -786,15 +791,21 @@ impl super::Journal<'_> {
             .optional()?
             .ok_or(StorageError::SignInAnswersInvalid)?;
         let (access_token, provider_item, institution) = held;
+        // One answer of Plaid names the bank for all of them. Like the times a later sync stores, the name is bookkeeping that the journal does not hold.
+        let bank_name = accounts
+            .first()
+            .and_then(|account| account.institution.as_deref())
+            .filter(|name| readable(name));
         self.tx.execute(
-            "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, provider_institution)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, provider_institution, bank_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 environment.as_str(),
                 provider_item,
                 access_token,
                 self.batch().0,
-                institution
+                institution,
+                bank_name
             ],
         )?;
         let connection = ConnectionId(self.tx.last_insert_rowid());

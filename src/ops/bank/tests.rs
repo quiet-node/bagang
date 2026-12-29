@@ -1664,6 +1664,71 @@ async fn the_owner_corrects_an_account_in_one_owner_batch_and_a_repeat_changes_n
     assert!(back.batch.is_some());
 }
 
+/// A bank that Plaid renamed, connected again: the account the owner chose keeps the name the bank had before, which sorts after the new one.
+#[tokio::test]
+async fn the_removal_question_names_the_bank_as_plaid_named_it_for_this_connection() {
+    let setup = setup();
+    let connected = setup.connected().await;
+    let old = add_closed_account(&setup.path, "Old checking", "Zebra Bank", "9999");
+    let earlier = earlier_connection(&setup.path, old, "account-old");
+    setup
+        .database
+        .remove_connection(earlier, now())
+        .await
+        .unwrap()
+        .unwrap();
+    name_as(&setup.path, earlier, connected.connection);
+    let asked = async || {
+        let check = CheckRemovalRequest {
+            connection: connected.connection,
+        };
+        check_remove_connection(&setup.database, Caller::Owner, check)
+            .await
+            .unwrap()
+    };
+    let before = asked().await;
+    assert_eq!(before.institution.as_deref(), Some("Placeholder Bank"));
+    assert_eq!(before.open_accounts, 2);
+
+    setup
+        .correct(connected.connection, connected.accounts[0], Some(old))
+        .await
+        .unwrap();
+
+    assert_eq!(asked().await, before);
+}
+
+/// Plaid gave no readable name when the bank was connected, so the question names the bank by its accounts.
+#[tokio::test]
+async fn a_name_with_nothing_to_read_at_the_connect_does_not_hide_the_name_of_an_account() {
+    for given in ["", "  ", "\u{200b}", "\u{3164}", "..."] {
+        let setup = setup();
+        let session = setup.answering().await;
+        let accounts = fixture("accounts_get.json").replace("Placeholder Bank", given);
+        let fake = serve(vec![Reply::ok(accounts)]).await;
+        let answers = ["account-checking-1", "account-card-1"].map(|account| answer(account, None));
+        let connected = setup
+            .answer(&bank_of(&fake), session, answers.to_vec())
+            .await
+            .unwrap();
+        rusqlite::Connection::open(&setup.path)
+            .unwrap()
+            .execute("UPDATE accounts SET institution = 'Zebra Bank'", [])
+            .unwrap();
+        let check = CheckRemovalRequest {
+            connection: connected.connection,
+        };
+        let asked = check_remove_connection(&setup.database, Caller::Owner, check)
+            .await
+            .unwrap();
+        assert_eq!(
+            asked.institution.as_deref(),
+            Some("Zebra Bank"),
+            "{given:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_answer_of_a_correction_names_another_account_that_reported_the_same_purchase() {
     let setup = setup();

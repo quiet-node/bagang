@@ -561,7 +561,7 @@ struct SupplyingConnection {
     removed_at: Option<String>,
 }
 
-/// How a bank is named whose accounts hold no name of it.
+/// How a bank is named when no name of it that can be read is stored.
 const NO_BANK_NAME: &str = "a bank with no name";
 
 /// What `bagang bank connect` says before it opens a sign-in: each live connection of `accounts` with its bank, and what a second sign-in there can do. `None` when no bank is connected.
@@ -819,12 +819,9 @@ fn escaped(json: &str) -> String {
 
 /// The bank `institution` as [`shown`] on the terminal, or [`NO_BANK_NAME`] when that leaves no name to read.
 fn shown_bank(institution: Option<&str>) -> String {
-    let name = shown(institution.unwrap_or_default());
-    if name.contains(char::is_alphanumeric) {
-        name
-    } else {
-        NO_BANK_NAME.to_owned()
-    }
+    institution
+        .filter(|name| bank_text::readable(name))
+        .map_or_else(|| NO_BANK_NAME.to_owned(), shown)
 }
 
 /// Asks on `prompts`, for each new account with closed matches, whether it is one of them, and reads the answers from `input`, a line each. One match is answered y or n; several are answered by number, or n for a new account. A question is asked again until its answer is one of those.
