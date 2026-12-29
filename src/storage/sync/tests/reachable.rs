@@ -18,6 +18,8 @@ enum Word {
     Report(usize, usize, usize, bool),
     /// Withdrawn.
     Withdraw(usize),
+    /// Reported as in `Report` and withdrawn in the same update.
+    ReportAndWithdraw(usize, usize, usize, bool),
     /// Reported as posted under a new identifier, which replaces the one before.
     Post(usize, usize, usize),
 }
@@ -57,6 +59,8 @@ fn word() -> impl Strategy<Value = Word> {
         6 => (purchase.clone(), 0..2_usize, 0..2_usize, prop::bool::weighted(0.15))
             .prop_map(|(purchase, side, amount, pending)| Word::Report(purchase, side, amount, pending)),
         3 => purchase.clone().prop_map(Word::Withdraw),
+        1 => (purchase.clone(), 0..2_usize, 0..2_usize, prop::bool::weighted(0.15))
+            .prop_map(|(purchase, side, amount, pending)| Word::ReportAndWithdraw(purchase, side, amount, pending)),
         1 => (purchase, 0..2_usize, 0..2_usize)
             .prop_map(|(purchase, side, amount)| Word::Post(purchase, side, amount)),
     ]
@@ -100,6 +104,8 @@ fn word_of_two() -> impl Strategy<Value = Word> {
         5 => (purchase(), 0..2_usize, amount(), prop::bool::weighted(0.15))
             .prop_map(|(purchase, side, amount, pending)| Word::Report(purchase, side, amount, pending)),
         3 => purchase().prop_map(Word::Withdraw),
+        2 => (purchase(), 0..2_usize, amount(), prop::bool::weighted(0.15))
+            .prop_map(|(purchase, side, amount, pending)| Word::ReportAndWithdraw(purchase, side, amount, pending)),
         3 => (purchase(), 0..2_usize, amount())
             .prop_map(|(purchase, side, amount)| Word::Post(purchase, side, amount)),
     ]
@@ -399,8 +405,10 @@ impl World {
         let mut spoken = BTreeSet::new();
         let mut said = BTreeSet::new();
         for word in words {
-            let (Word::Report(purchase, ..) | Word::Withdraw(purchase) | Word::Post(purchase, ..)) =
-                word;
+            let (Word::Report(purchase, ..)
+            | Word::Withdraw(purchase)
+            | Word::ReportAndWithdraw(purchase, ..)
+            | Word::Post(purchase, ..)) = word;
             // One update says one thing of a purchase.
             if !spoken.insert(purchase) {
                 continue;
@@ -447,13 +455,24 @@ impl World {
                     bank.words.insert(known, posted);
                     self.holds[purchase] = posted;
                 }
-                Word::Withdraw(_) => {
+                Word::Withdraw(_) | Word::ReportAndWithdraw(..) => {
+                    let at_once = if let Word::ReportAndWithdraw(_, side, amount, pending) = word {
+                        sent.push(Transaction {
+                            pending,
+                            ..sent_by(&feed(at, side), &known, PURCHASES[purchase][amount])
+                        });
+                        true
+                    } else {
+                        false
+                    };
                     leave(None);
                     if let Some(old) = before {
                         let gone = (known.clone(), old, removed.clone());
                         bank.withdrawn.insert(known.clone(), gone);
                     }
-                    said.insert(if was {
+                    said.insert(if at_once {
+                        "a purchase is reported and withdrawn in one update"
+                    } else if was {
                         "a purchase is withdrawn"
                     } else {
                         "an unknown purchase is withdrawn"

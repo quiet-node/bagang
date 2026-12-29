@@ -115,7 +115,7 @@ pub(crate) struct ConnectionToken {
 pub(crate) struct Applied {
     /// The batch of the update, or `None` when it changed nothing.
     pub(crate) batch: Option<BatchId>,
-    /// Transactions stored for the first time.
+    /// Transactions stored for the first time, without those that the same update withdrew.
     pub(crate) added: usize,
     /// Posted transactions linked to a transaction already held that they match (ADR-0006 decisions 2 and 5).
     pub(crate) linked: usize,
@@ -775,13 +775,13 @@ fn value(value: serde_json::Value) -> Option<serde_json::Value> {
 }
 
 impl Journal<'_> {
-    /// Applies one update (ADR-0006 decision 6). First its removals, so a purchase the update removes and sends again under a new identifier is matched once its old report has ended, as in two separate updates. Then each transaction it sends, those the connection still links before the others: one it links, or linked before, is applied to the transaction that holds it, as [`Self::report`] does; any other is linked to the copy it matches, which keeps its category, or stored as a new transaction (ADR-0006 decisions 2 to 7 and 10). [`Update::join`] has settled which removal or copy of an identifier decides, so at most one of each identifier is applied, and a later copy for an unknown account is refused beside it. Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), and applies the rules to each transaction this update supplied anew that still has no category (ADR-0004 decision 1): no rule runs for a purchase the connection still reported before the update.
+    /// Applies one update (ADR-0006 decision 6). First its removals, so a purchase the update removes and sends again under a new identifier is matched once its old report has ended, as in two separate updates. Then each transaction it sends, those the connection still links before the others: one it links, or linked before, is applied to the transaction that holds it, as [`Self::report`] does; any other is linked to the copy it matches, which keeps its category, or stored as a new transaction (ADR-0006 decisions 2 to 7 and 10). [`Update::join`] has settled which removal or copy of an identifier decides, so at most one of each identifier is applied, and a later copy for an unknown account is refused beside it. Then it stores each purchase the update sent and withdrew, as [`Self::keep_withdrawn`] does, links each posted transaction to the pending one it replaced (ADR-0023 decision 28), and applies the rules to each transaction this update supplied anew that still has no category (ADR-0004 decision 1): no rule runs for a purchase the connection still reported before the update.
     ///
     /// Last, each purchase the update changed, as it was before and as it is after, is settled, so as many copies are counted as the live source that reports the most of them reports, as [`Self::settle_copies`] does. The category of a copy no longer counted is read only then, once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
     fn apply(&mut self, connection: ConnectionId, update: Update) -> Result<Applied, StorageError> {
         // Read once, so the pages are joined and the copies are refused by the same answer.
         let accounts = self.accounts_of(connection)?;
-        let changes = update.join(|account| accounts.contains_key(account));
+        let (changes, sent_and_withdrawn) = update.join(|account| accounts.contains_key(account));
         let mut applied = Applied::default();
         let mut replacing = Vec::new();
         let mut supplied = Vec::new();
@@ -846,6 +846,18 @@ impl Journal<'_> {
             if let (false, Some(pending_id)) = (transaction.pending, pending_id) {
                 replacing.push((id, pending_id));
             }
+        }
+        let sent_and_withdrawn = sent_and_withdrawn
+            .iter()
+            .filter_map(|transaction| Some((transaction, *accounts.get(&transaction.account_id)?)));
+        for (transaction, account) in sent_and_withdrawn {
+            let feed = Feed {
+                connection,
+                account: &transaction.account_id,
+            };
+            let identifier = transaction.transaction_id.as_str();
+            let reported = Facts::reported(account, transaction);
+            self.keep_withdrawn(feed, identifier, &reported, 0, &mut changed)?;
         }
         // Each refusal is later than every readable copy and every removal of its identifier in the update, so refusals are stored once those have resolved what they resolve.
         for refusal in &changes.refused {
@@ -1163,6 +1175,67 @@ impl Journal<'_> {
             self.update(&held, reported)?;
             applied.linked += 1;
         }
+        Ok(())
+    }
+
+    /// Stores the purchase `reported`, which `feed` sent and withdrew under `identifier` in one update, as withdrawn, so that the engine knows that the feed sent it beside its others (ADR-0006 decision 6). It is on no transaction that anything reports, so its end takes no other purchase away: on one that held it before, where that one is free and can take it, or on a new one. The reports of it by other feeds come along and end with it. When `feed` linked it before, everything is known already and nothing changes. A correction that says the syncs again counts only the links it made itself, those after the link `start`.
+    fn keep_withdrawn(
+        &mut self,
+        feed: Feed<'_>,
+        identifier: &str,
+        reported: &Facts,
+        start: i64,
+        changed: &mut BTreeSet<Purchase>,
+    ) -> Result<(), StorageError> {
+        if self.linked_after(start, feed, identifier)? {
+            return Ok(());
+        }
+        let held = self
+            .held(feed.connection, Some(feed.account), identifier)?
+            .filter(|held| held.removed_at.is_none() || held.link.0 > start);
+        let earlier = self.earlier(feed, identifier, reported)?;
+        let older = match &held {
+            None => Vec::new(),
+            Some(held) if held.removed_at.is_some() => self.ended_with(feed, identifier, held)?,
+            // Its report came back in this update, along with another name of its purchase.
+            Some(held) => {
+                let older = self.reports_of(feed.connection, identifier, None)?;
+                for link in &older {
+                    self.end(link.link)?;
+                }
+                changed.insert(held.facts.purchase());
+                older
+            }
+        };
+        let left = held.as_ref().map(|held| held.transaction);
+        let mut free = None;
+        for known in earlier.into_iter().chain(held) {
+            let takes = known.facts.purchase() == reported.purchase()
+                || !self.linked_otherwise(feed.connection, identifier, known.transaction)?;
+            if free.is_none() && takes && !self.is_reported(known.transaction)? {
+                free = Some(known);
+            }
+        }
+        let transaction = if let Some(free) = free {
+            let transaction = free.transaction;
+            self.link(feed, transaction, identifier)?;
+            let free = Held {
+                removed_at: None,
+                ..free
+            };
+            self.update(&free, reported)?;
+            transaction
+        } else {
+            self.add(feed, identifier, reported)?
+        };
+        if let Some(left) = left
+            && !self.counted(left)?
+        {
+            let category = self.category_of(left)?;
+            self.carry(left, category, transaction)?;
+        }
+        self.link_again(&older, transaction)?;
+        self.withdraw(feed.connection, identifier)?;
         Ok(())
     }
 
@@ -1545,6 +1618,32 @@ impl Journal<'_> {
                      AND removed_at IS NULL
              )",
             params![transaction.0, feed.connection.0, feed.account],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Whether `feed` linked a purchase under `identifier` after the link `start`, also when that report ended.
+    fn linked_after(
+        &self,
+        start: i64,
+        feed: Feed<'_>,
+        identifier: &str,
+    ) -> Result<bool, StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM transaction_links
+                 WHERE provider_connection_id = ?1 AND provider_account = ?2 AND source_identifier = ?3 AND id > ?4
+             )",
+            params![feed.connection.0, feed.account, identifier, start],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Whether anything reports `transaction`: a feed, or a file, also an excluded one.
+    fn is_reported(&self, transaction: TransactionId) -> Result<bool, StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM transaction_links WHERE transaction_id = ?1 AND removed_at IS NULL)",
+            params![transaction.0],
             |row| row.get(0),
         )?)
     }

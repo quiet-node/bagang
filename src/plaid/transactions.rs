@@ -9,8 +9,8 @@ use crate::secret::Secret;
 use jiff::civil::Date;
 use serde::Serialize;
 use serde_json::value::RawValue;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 /// The most changes one page asks for, Plaid's maximum.
 const PAGE_SIZE: u32 = 500;
@@ -326,8 +326,12 @@ impl Update {
     /// Joins the pages into the changes to apply. `known` tells whether the connection holds an account.
     ///
     /// A page says one thing about an identifier: its removal, or else its last copy, a modified copy being later than an added one (ADR-0006 decision 14). The last page that removes the identifier or sends it for a known account decides, and what other pages remove or send for a known account is dropped (ADR-0006 decision 6). A copy the engine refuses, for its amount, for a field it cannot read, or for its unknown account, changes nothing that is stored, so between pages, not inside one page, it decides nothing: it is kept beside the decision when it is later, and dropped when it is earlier (ADR-0023 decision 36).
-    pub(crate) fn join(self, known: impl Fn(&str) -> bool) -> Changes {
+    ///
+    /// Beside the changes, returns the last copy for a known account of each identifier that the update sends and leaves removed, in the order in which these copies were overruled.
+    pub(crate) fn join(self, known: impl Fn(&str) -> bool) -> (Changes, Vec<Transaction>) {
         let mut joined = self.changes;
+        // Each copy that something else the update says of its identifier overrules, the earliest first.
+        let mut overruled = Vec::new();
         for mut page in self.pages {
             // Each identifier the page removes or sends in a readable copy, and whether that decides it.
             let mut named: HashMap<String, bool> = page
@@ -335,23 +339,28 @@ impl Update {
                 .iter()
                 .map(|removed| (removed.transaction_id.clone(), true))
                 .collect();
+            let mut within = Vec::new();
             for list in [&mut page.modified, &mut page.added] {
                 list.reverse();
-                list.retain(|copy| match named.entry(copy.transaction_id.clone()) {
-                    Entry::Occupied(_) => false,
-                    Entry::Vacant(last) => {
-                        last.insert(known(&copy.account_id));
-                        true
+                within.extend(list.extract_if(.., |copy| {
+                    match named.entry(copy.transaction_id.clone()) {
+                        Entry::Occupied(_) => true,
+                        Entry::Vacant(last) => {
+                            last.insert(known(&copy.account_id));
+                            false
+                        }
                     }
-                });
+                }));
                 list.reverse();
             }
             for list in [&mut joined.added, &mut joined.modified] {
-                list.retain(|earlier| match named.get(&earlier.transaction_id) {
-                    None => true,
-                    Some(decided) => !decided && known(&earlier.account_id),
-                });
+                overruled.extend(list.extract_if(.., |earlier| {
+                    named
+                        .get(&earlier.transaction_id)
+                        .is_some_and(|decided| *decided || !known(&earlier.account_id))
+                }));
             }
+            overruled.extend(within.into_iter().rev());
             joined
                 .removed
                 .retain(|earlier| named.get(&earlier.transaction_id) != Some(&true));
@@ -361,7 +370,18 @@ impl Update {
             joined.removed.extend(page.removed);
             joined.refused.extend(page.refused);
         }
-        joined
+        let mut removed: HashSet<&str> = joined
+            .removed
+            .iter()
+            .map(|removed| removed.transaction_id.as_str())
+            .collect();
+        let mut withdrawn: Vec<Transaction> = overruled
+            .into_iter()
+            .rev()
+            .filter(|copy| known(&copy.account_id) && removed.remove(copy.transaction_id.as_str()))
+            .collect();
+        withdrawn.reverse();
+        (joined, withdrawn)
     }
 }
 
@@ -445,7 +465,7 @@ impl PlaidClient {
         cursor: &str,
     ) -> Result<Changes, PlaidError> {
         let update = self.fetch_update(access_token, cursor).await?;
-        Ok(update.join(|_| true))
+        Ok(update.join(|_| true).0)
     }
 }
 
