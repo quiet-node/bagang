@@ -207,6 +207,8 @@ pub(crate) struct Journal<'t> {
     pub(super) removed_then: Option<BTreeSet<ConnectionId>>,
     /// While a correction says a sync again, the provider accounts that the accounts of its connection named then, as a JSON list; `None` in every other batch, where the accounts tell. A feed is live when it is one of them.
     pub(super) live_then: Option<String>,
+    /// When each category was set and each report arrived, read once when the batch first needs it.
+    pub(super) categorized: Option<super::sync::Categorized>,
 }
 
 impl Journal<'_> {
@@ -341,6 +343,7 @@ fn open_batch<'t>(tx: &'t Transaction<'t>, batch: &NewBatch) -> Result<Journal<'
         settled: false,
         removed_then: None,
         live_then: None,
+        categorized: None,
     })
 }
 
