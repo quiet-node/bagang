@@ -5,6 +5,7 @@
 use super::jobs::{self, Job};
 use super::journal::{self, Actor, Mode, NewBatch, Operation, Record};
 use super::{AccountId, ConnectionId, Database, Reader, Reply, StorageError};
+use crate::bank_text::readable;
 use crate::plaid::{Environment, PlaidCode};
 use crate::secret::Secret;
 use jiff::Timestamp;
@@ -786,15 +787,21 @@ impl super::Journal<'_> {
             .optional()?
             .ok_or(StorageError::SignInAnswersInvalid)?;
         let (access_token, provider_item, institution) = held;
+        // One answer of Plaid names the bank for all of them. Like the times a later sync stores, the name is bookkeeping that the journal does not hold.
+        let bank_name = accounts
+            .first()
+            .and_then(|account| account.institution.as_deref())
+            .filter(|name| readable(name));
         self.tx.execute(
-            "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, provider_institution)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, provider_institution, bank_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 environment.as_str(),
                 provider_item,
                 access_token,
                 self.batch().0,
-                institution
+                institution,
+                bank_name
             ],
         )?;
         let connection = ConnectionId(self.tx.last_insert_rowid());

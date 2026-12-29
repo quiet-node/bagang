@@ -40,7 +40,7 @@ pub(crate) struct ConnectionStatus {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemovableConnection {
-    /// The bank, by the name its accounts hold.
+    /// The bank, as Plaid last named it for this connection. Until that name is stored, as after an upgrade, it is a name its accounts hold.
     pub(crate) institution: Option<String>,
     /// How many open accounts the removal closes.
     pub(crate) open_accounts: u32,
@@ -317,7 +317,8 @@ impl Reader<'_> {
     ) -> Result<Option<RemovableConnection>, StorageError> {
         self.conn
             .query_row(
-                "SELECT max(accounts.institution), count(accounts.id) FILTER (WHERE accounts.closed = 0),
+                "SELECT coalesce(provider_connections.bank_name, max(accounts.institution)),
+                        count(accounts.id) FILTER (WHERE accounts.closed = 0),
                         batches.created_at, provider_connections.removed_at IS NOT NULL
                  FROM provider_connections
                      JOIN batches ON batches.id = provider_connections.created_batch_id
