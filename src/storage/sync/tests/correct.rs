@@ -3079,13 +3079,18 @@ fn a_purchase_shows_the_category_set_last_when_the_report_it_was_set_on_comes_ba
     }
 }
 
-/// The history of [`the_way_back_of_a_correction_keeps_the_category_of_each_purchase`], checked by what the random histories check.
-#[test]
-fn a_random_history_finds_a_category_that_the_way_back_replaces() {
+/// The index that is the place `place` among `count`.
+fn pick(place: usize, count: usize) -> Index {
     let mut runner = TestRunner::deterministic();
     let mut picks =
         std::iter::repeat_with(|| any::<Index>().new_tree(&mut runner).unwrap().current());
-    let [first, second] = [0, 1].map(|place| picks.find(|pick| pick.index(2) == place).unwrap());
+    picks.find(|pick| pick.index(count) == place).unwrap()
+}
+
+/// The history of [`the_way_back_of_a_correction_keeps_the_category_of_each_purchase`], checked by what the random histories check.
+#[test]
+fn a_random_history_finds_a_category_that_the_way_back_replaces() {
+    let [first, second] = [0, 1].map(|place| pick(place, 2));
     let steps = [
         StoryStep::Move(1, Some(0)),
         StoryStep::Classify(first, 0),
@@ -3098,6 +3103,78 @@ fn a_random_history_finds_a_category_that_the_way_back_replaces() {
     ];
 
     Story::new(2, false).play(&steps).unwrap();
+}
+
+/// Three equal purchases. The second gets Food and is withdrawn, and the third gets a new identifier and takes its place. A correction makes the first one a transaction with the withdrawn one, so it shows Food, which nobody set on it (the limit of ADR-0006 decision 14). Another correction and its way back end that, and the third keeps Food.
+#[test]
+fn a_category_that_a_purchase_only_borrowed_ends_with_a_later_correction() {
+    let mut story = Story::new(3, true);
+    let shown = |story: &Story| {
+        let connection = story.feeds[1].0.0;
+        let shown = story.shown();
+        let shown = [0, 2].map(|place| {
+            let source = (connection, story.sent[place].identifier.clone());
+            shown[&source].1.is_some()
+        });
+        (shown, story.setup.total())
+    };
+    let steps = [
+        StoryStep::Move(0, None),
+        StoryStep::WithdrawOrSendAgain(pick(0, 3)),
+        StoryStep::Classify(pick(0, 5), 0),
+        StoryStep::WithdrawOrSendAgain(pick(1, 3)),
+        StoryStep::Rename(pick(2, 3)),
+        StoryStep::WithdrawOrSendAgain(pick(0, 3)),
+    ];
+    story.play(&steps).unwrap();
+    assert_eq!(shown(&story), ([false, true], 2_500));
+
+    story.play(&[StoryStep::Move(1, None)]).unwrap();
+    assert_eq!(shown(&story), ([true, true], 2_500));
+
+    let there_and_back = StoryStep::Correct(pick(0, 2), pick(1, 3), true);
+    story.play(&[there_and_back]).unwrap();
+    assert_eq!(shown(&story), ([false, true], 2_500));
+}
+
+/// The way back leaves a purchase without the category it showed. The check accepts that only when the category was set on another purchase, which still shows it or was withdrawn.
+#[test]
+fn the_check_of_the_way_back_accepts_only_the_end_of_a_borrowed_category() {
+    for (set_on, withdrawn, shows, accepted) in [
+        (None, false, true, false),
+        (Some("again-0"), false, false, false),
+        (Some("again-1"), false, true, true),
+        (Some("again-1"), false, false, false),
+        (Some("again-1"), true, true, true),
+    ] {
+        let mut story = Story::new(2, false);
+        let connection = story.feeds[1].0.0;
+        let food = story.categories[0].0;
+        if let Some(name) = set_on {
+            let source = (connection, name.to_owned());
+            let on = story.sources()[&source].0;
+            story.setup.categorize(TransactionId(on), food);
+            let set = story.showing(on).unwrap();
+            story.set.entry(source).or_default().push(set);
+            if withdrawn {
+                story.sync(vec![], vec![], &[name]);
+            }
+            if !shows {
+                let lost = "UPDATE transactions SET category_id = NULL, category_set_by_batch_id = NULL WHERE id = ?1";
+                story.setup.raw().execute(lost, [on]).unwrap();
+            }
+        }
+        let (sources, mut shown) = (story.sources(), story.shown());
+        shown
+            .get_mut(&(connection, "again-0".to_owned()))
+            .unwrap()
+            .1 = Some(food);
+
+        let checked = story.comes_back(&sources, &shown, &Shown::new());
+
+        let case = (set_on, withdrawn, shows);
+        assert_eq!(checked.is_ok(), accepted, "{case:?}: {checked:?}");
+    }
 }
 
 /// Two copies of a purchase that are two transactions, as the bank connected again with its account wrongly answered as a new one, and what sorts them.
@@ -8702,6 +8779,8 @@ impl Story {
     /// Checks that a correction and its immediate way back change nothing: each source reports a purchase of the same account, amount and day, which shows the same category. `before` and `shown` hold what was there before the correction, and `hiding` the sources whose category can change.
     ///
     /// Two equal purchases of one day cannot be told apart, so a source can be on one transaction with another one of them than before (ADR-0006 decision 14). Such a purchase can show a category that a source now on its transaction had before the correction, and no category is gone.
+    ///
+    /// A category that was never set on a purchase can end on it: it showed that of another one (the limit of ADR-0006 decision 14). The purchase it was set on still has it then, or was withdrawn.
     fn comes_back(
         &self,
         before: &BTreeMap<Source, (i64, bool)>,
@@ -8720,6 +8799,19 @@ impl Story {
             let Some((_, showed)) = shown.get(source) else {
                 continue;
             };
+            let set_on = |other: &Source| {
+                let mut sets = self.set.get(other).into_iter().flatten();
+                sets.any(|set| Some(set.1.0) == *showed)
+            };
+            let has_its_own = |(other, (there, live)): (&Source, &(i64, bool))| {
+                let own = self.set.get(other).and_then(|set| set.last());
+                own.is_some_and(|own| Some(own.1.0) == *showed)
+                    && (!live || own.copied() == self.showing(*there))
+            };
+            if shows.is_none() && !set_on(source) && sources.iter().any(has_its_own) {
+                *shows = *showed;
+                continue;
+            }
             let others = beside(&sources, source);
             if others != beside(before, source) {
                 let brought = others
