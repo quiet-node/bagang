@@ -3,7 +3,7 @@
 use super::{
     Applied, ConnectionId, Facts, Feed, Held, LinkId, Purchase, TransactionId, Words, state,
 };
-use crate::storage::accounts::{BANK_ACCOUNT, accounts_of_bank};
+use crate::storage::accounts::{BANK_ACCOUNT, Bank, accounts_of_bank};
 use crate::storage::journal::{Journal, Operation};
 use crate::storage::rules::Setter;
 use crate::storage::sign_in::NewAccount;
@@ -119,29 +119,6 @@ type Said<'a> = (Feed<'a>, AccountId, &'a Statement);
 
 /// A feed by its connection and the provider's identifier for the account.
 type FeedKey = (ConnectionId, String);
-
-/// A connection's bank, and whether the connection was removed.
-struct Bank {
-    environment: String,
-    /// Plaid's identifier for the bank, when Plaid named one.
-    institution: Option<String>,
-    removed: bool,
-}
-
-impl Bank {
-    /// Whether both are surely one bank. A bank Plaid has not named is no other connection's.
-    fn is(&self, other: &Self) -> bool {
-        self.may_be(other) && self.institution.is_some() && other.institution.is_some()
-    }
-
-    /// Whether both can be one bank, as far as Plaid has named them.
-    fn may_be(&self, other: &Self) -> bool {
-        self.environment == other.environment
-            && (self.institution == other.institution
-                || self.institution.is_none()
-                || other.institution.is_none())
-    }
-}
 
 /// What every feed said, and what it reports now, as the journal holds it.
 #[derive(Default)]

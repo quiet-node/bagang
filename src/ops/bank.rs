@@ -424,7 +424,7 @@ pub(crate) async fn sign_in(
     if session.state == SignInState::Answering {
         let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
         match questions(database, &client, request.id, now).await? {
-            Some(found) => asked = found,
+            Some(found) => asked = found.questions,
             None => session = read(database, request.id).await?,
         }
     }
@@ -466,8 +466,8 @@ pub(crate) async fn answer_sign_in(
             state: session.state,
         });
     };
-    let accounts = fit(asked, &request.answers)?;
-    match finish(database, &client, request.id, accounts, now).await? {
+    let accounts = fit(asked.questions, &request.answers)?;
+    match finish(database, &client, request.id, asked.named, accounts, now).await? {
         Finish::Connected(connected) => Ok(connected),
         Finish::Refused(connection) => Err(refused_for(database, connection).await),
     }
@@ -489,16 +489,17 @@ enum Finish {
     Refused(ConnectionId),
 }
 
-/// Finishes the answering connect `id` with `accounts`. When it is refused, the state of the first connection is read at Plaid, as the second sign-in can have ended it.
+/// Finishes the answering connect `id` with `accounts` of the bank that Plaid's answer about them identifies by `named`. When it is refused, the state of the first connection is read at Plaid, as the second sign-in can have ended it.
 async fn finish(
     database: &Database,
     client: &PlaidClient,
     id: SignInId,
+    named: Option<String>,
     accounts: Vec<NewAccount>,
     now: Timestamp,
 ) -> Result<Finish, OpError> {
     match database
-        .finish_connect(id, client.environment(), accounts, now)
+        .finish_connect_at(id, client.environment(), named, accounts, now)
         .await
         .map_err(gone)?
     {
@@ -557,10 +558,14 @@ pub(crate) async fn settle(
     let Some(asked) = questions(database, client, id, now).await? else {
         return Ok(Settled::Ended);
     };
-    if asked.iter().any(|question| !question.matches.is_empty()) {
+    if asked
+        .questions
+        .iter()
+        .any(|question| !question.matches.is_empty())
+    {
         return Ok(Settled::Asking);
     }
-    let accounts = fit(asked, &[])?;
+    let accounts = fit(asked.questions, &[])?;
     let held = database
         .read(move |reader| reader.held_connection(id))
         .await
@@ -568,7 +573,7 @@ pub(crate) async fn settle(
     let Some(held) = held else {
         return Ok(Settled::Ended);
     };
-    match finish(database, client, id, accounts, now).await {
+    match finish(database, client, id, asked.named, accounts, now).await {
         Ok(Finish::Connected(connected)) => Ok(Settled::Finished(connected)),
         Ok(Finish::Refused(_)) => Ok(Settled::Refused(DroppedConnection {
             access_token: held.access_token,
@@ -588,13 +593,20 @@ async fn read(database: &Database, id: SignInId) -> Result<SignIn, OpError> {
         .ok_or(OpError::SignInNotFound)
 }
 
+/// What an answering connect asks the owner.
+struct Asked {
+    questions: Vec<Question>,
+    /// Plaid's identifier for the bank, as the answer about the accounts names it.
+    named: Option<String>,
+}
+
 /// The questions of the answering connect `id`: each account of the connection it holds, read from Plaid, with its closed matches. `None` when it is not answering, or when Plaid no longer knows the connection: then the sign-in is ended as expired and the connection it held is dropped.
 async fn questions(
     database: &Database,
     client: &PlaidClient,
     id: SignInId,
     now: Timestamp,
-) -> Result<Option<Vec<Question>>, OpError> {
+) -> Result<Option<Asked>, OpError> {
     let held = database
         .read(move |reader| reader.held_connection(id))
         .await
@@ -618,7 +630,8 @@ async fn questions(
             "Plaid reported the accounts of another connection".into(),
         ));
     }
-    if let Some(institution) = reported.institution_id {
+    let named = reported.institution_id;
+    if let Some(institution) = named.clone() {
         database
             .name_held_institution(id, client.environment(), reported.item_id, institution)
             .await
@@ -636,12 +649,16 @@ async fn questions(
             matches: Vec::new(),
         })
         .collect();
-    let asked = database
+    let (environment, identifier) = (client.environment(), named.clone());
+    let questions = database
         .read(move |reader| {
             asked
                 .into_iter()
                 .map(|mut question| {
-                    question.matches = reader.closed_matches(
+                    question.matches = reader.closed_matches_at(
+                        id,
+                        environment,
+                        identifier.clone(),
                         question.institution.as_deref(),
                         question.last_four.as_deref(),
                     )?;
@@ -651,7 +668,7 @@ async fn questions(
         })
         .await
         .map_err(gone)??;
-    Ok(Some(asked))
+    Ok(Some(Asked { questions, named }))
 }
 
 /// The accounts a connect stores, from its questions and the owner's answers. An answer that names no question, a question answered twice, a question with matches left unanswered, a closed account that is not one of the question's matches, or one named twice, is refused.
