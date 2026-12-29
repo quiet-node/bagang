@@ -205,7 +205,21 @@ struct Step {
     removed: Option<ConnectionId>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many reports [`Step::reports`] gave on this thread.
+    pub(super) static REPORTS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Step {
+    /// Each report whose link was made or ended, in their order, with its place before the batch.
+    fn reports(&self) -> impl DoubleEndedIterator<Item = (&Reported, Option<i64>)> {
+        let reports = self.before.iter().map(|(reported, left)| (reported, *left));
+        #[cfg(test)]
+        let reports = reports.inspect(|_| REPORTS_READ.set(REPORTS_READ.get() + 1));
+        reports
+    }
+
     /// Whether the batch corrected an account.
     fn corrects(&self) -> bool {
         self.operation == Operation::CorrectAccount.name()
@@ -540,15 +554,15 @@ impl History {
 
     /// Notes what the batch `step` set on each purchase (ADR-0006 decision 14). A correction sets nothing. A purchase that a sync reports for the first time, or sends again on another transaction, has what was set on the withdrawn one whose place it takes, or else what was set on the purchase whose category its transaction shows.
     fn note_categories(&mut self, step: &Step) {
-        let new = step.before.iter().filter(|(_, left)| left.is_none());
+        let new = step.reports().filter(|(_, left)| left.is_none());
         for (reported, _) in new {
             let Some(now) = self.live.get(reported).copied() else {
                 continue;
             };
-            let withdrawn = |(other, left): &(&Reported, &Option<i64>)| {
-                **left == Some(now) && !self.live.contains_key(*other)
+            let withdrawn = |(other, left): &(&Reported, Option<i64>)| {
+                *left == Some(now) && !self.live.contains_key(*other)
             };
-            let replaced = step.before.iter().rev().find(withdrawn);
+            let replaced = step.reports().rev().find(withdrawn);
             let reporter = Reporter::Feed(reported.clone());
             let set = if let Some((other, _)) = replaced {
                 let other = Reporter::Feed(other.clone());
