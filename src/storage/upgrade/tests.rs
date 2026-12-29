@@ -1650,3 +1650,39 @@ fn step_24_adds_an_empty_ending_link_and_keeps_every_link() {
         assert!(conn.execute_batch(refused).is_err(), "{refused}");
     }
 }
+
+/// Step 25 adds the name Plaid gives a connection's bank. A connection stored before it is kept and has no such name until the next sync reads one.
+#[test]
+fn step_25_adds_an_empty_bank_name_and_keeps_every_connection_and_account() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(25)).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id, provider_institution, consent_expires_at, provider_reached_at)
+             VALUES (1, 'sandbox', 'item-1', 'token', 1, 'bank-1', 6, 7);
+         INSERT INTO accounts (name, institution, provider_connection_id, provider_account) VALUES ('Checking', 'Old Bank', 1, 'account-1');",
+    )
+    .unwrap();
+    let kept = |conn: &Connection| -> String {
+        conn.query_row(
+            "SELECT json_array(provider_item, access_token, provider_institution, consent_expires_at, provider_reached_at, accounts.institution, accounts.provider_account)
+             FROM provider_connections JOIN accounts ON accounts.provider_connection_id = provider_connections.id",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let before = kept(&conn);
+    run(&mut conn, STEPS).unwrap();
+    assert_eq!(kept(&conn), before);
+    let name = |conn: &Connection| -> Option<String> {
+        conn.query_row("SELECT bank_name FROM provider_connections", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(name(&conn), None);
+    conn.execute("UPDATE provider_connections SET bank_name = 'New Bank'", [])
+        .unwrap();
+    assert_eq!(name(&conn).as_deref(), Some("New Bank"));
+}

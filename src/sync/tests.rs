@@ -1514,6 +1514,134 @@ fn institutions(path: &Path) -> Vec<Option<String>> {
         .unwrap()
 }
 
+/// Each stored connection's name for its bank, in the order made.
+fn bank_names(path: &Path) -> Vec<Option<String>> {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .prepare("SELECT bank_name FROM provider_connections ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The `/item/get` answer of the healthy fixture, with `institution_name` set to `name`.
+fn item_get_named(name: impl Into<serde_json::Value>) -> Reply {
+    let mut body: serde_json::Value =
+        serde_json::from_str(&fixture("item_get_healthy.json")).unwrap();
+    body["item"]["institution_name"] = name.into();
+    Reply::ok(body.to_string())
+}
+
+/// The bank that the question before a removal of `connection` names.
+async fn asked_bank(database: &Database, connection: ConnectionId) -> Option<String> {
+    database
+        .read(move |reader| reader.removable_connection(connection))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .institution
+}
+
+#[tokio::test]
+async fn the_removal_question_names_the_bank_as_the_last_sync_read_it() {
+    let setup = setup();
+    add_account(&setup.path, setup.connection, "account-card-1");
+    let raw = rusqlite::Connection::open(setup.path()).unwrap();
+    raw.execute_batch(
+        "UPDATE accounts SET institution = CASE provider_account WHEN 'account-card-1' THEN 'Zebra Bank' ELSE 'Alpha Bank' END;",
+    )
+    .unwrap();
+    let asked = || asked_bank(&setup.database, setup.connection);
+    assert_eq!(asked().await.as_deref(), Some("Zebra Bank"));
+
+    for (minute, sent, expected) in [
+        (0, "New Bank".into(), "New Bank"),
+        (1, "Newer Bank".into(), "Newer Bank"),
+        (2, serde_json::Value::Null, "Newer Bank"),
+        (3, "".into(), "Newer Bank"),
+    ] {
+        setup
+            .poll_once(
+                vec![page("first_loading.json"), item_get_named(sent)],
+                minute,
+            )
+            .await;
+        assert_eq!(asked().await.as_deref(), Some(expected), "{minute}");
+    }
+    let accounts: String = raw
+        .query_row(
+            "SELECT group_concat(institution, ', ' ORDER BY id) FROM accounts",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(accounts, "Alpha Bank, Zebra Bank");
+}
+
+/// The stored database of `v0.0.3` holds one bank connection and no name for its bank: the question shows the name of its accounts until a sync reads one.
+#[tokio::test]
+async fn a_connection_of_v0_0_3_is_named_by_its_accounts_until_the_first_sync_after_the_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let released = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/upgrades/v0.0.3.sqlite3");
+    std::fs::copy(released, &path).unwrap();
+    let Opened::Ready(database) = open(&path).unwrap() else {
+        panic!("a released database is never newer");
+    };
+    let polled = database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .unwrap()
+        .unwrap()
+        .remove(0);
+    let connection = polled.id;
+    assert_eq!(bank_names(&path), [None]);
+    assert_eq!(
+        asked_bank(&database, connection).await.as_deref(),
+        Some("Placeholder Bank")
+    );
+
+    let fake = serve(vec![page("first_loading.json"), item_get_named("New Bank")]).await;
+    sync_and_note_consent(&database, &fake.client(), polled, Timestamp::now()).await;
+    assert_eq!(
+        asked_bank(&database, connection).await.as_deref(),
+        Some("New Bank")
+    );
+}
+
+#[tokio::test]
+async fn a_bank_name_that_cannot_be_saved_is_logged_without_the_name_and_leaves_the_rest_alone() {
+    let setup = setup();
+    rusqlite::Connection::open(setup.path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_name BEFORE UPDATE OF bank_name ON provider_connections
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    let (captured, _guard) = capture();
+    let mut state: serde_json::Value =
+        serde_json::from_str(&fixture("item_get_healthy.json")).unwrap();
+    state["item"]["institution_name"] = "Sentinel Bank".into();
+    state["item"]["consent_expiration_time"] = "2025-12-15T00:00:00Z".into();
+    let (report, _) = setup
+        .poll_once(
+            vec![page("first_loading.json"), Reply::ok(state.to_string())],
+            0,
+        )
+        .await;
+    assert!(!report.failed(), "{}", report.summary());
+    assert_eq!(bank_names(setup.path()), [None]);
+    assert_eq!(consent_in_status(&setup, 0).await.0, "2025-12-15T00:00:00Z");
+    let log = captured.text();
+    let line = "the name of a connection's bank could not be recorded";
+    assert!(log.contains(line), "{line} missing in: {log}");
+    assert!(!log.contains("Sentinel"), "{log}");
+}
+
 #[tokio::test]
 async fn a_poll_stores_the_bank_of_a_connection_that_has_none_once_and_in_the_journal() {
     let setup = setup();
@@ -1685,6 +1813,7 @@ async fn a_restore_or_a_removal_while_the_state_is_read_stores_no_bank() {
         );
         assert!(!report.failed(), "{}", report.summary());
         assert_eq!(institutions(&path), [None], "restored: {restored}");
+        assert_eq!(bank_names(&path), [None], "restored: {restored}");
     }
 }
 
