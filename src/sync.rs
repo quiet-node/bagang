@@ -288,7 +288,8 @@ pub(crate) async fn name_banks(database: &Database, client: &PlaidClient, now: T
                 let removed = database
                     .remove_gone_item(connection, provider_item, now)
                     .await;
-                if stored(removed).is_err() {
+                if let Err(error) = flattened(removed) {
+                    tracing::error!(reason = %sources(error.as_ref()), op = "connect_bank", "a connection gone at Plaid could not be removed here, so a finished bank sign-in waits; it is tried again");
                     return false;
                 }
             }
