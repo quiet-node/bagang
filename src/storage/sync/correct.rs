@@ -213,7 +213,7 @@ thread_local! {
 
 impl Step {
     /// Each report whose link was made or ended, in their order, with its place before the batch.
-    fn reports(&self) -> impl DoubleEndedIterator<Item = (&Reported, Option<i64>)> {
+    fn reports(&self) -> impl Iterator<Item = (&Reported, Option<i64>)> {
         let reports = self.before.iter().map(|(reported, left)| (reported, *left));
         #[cfg(test)]
         let reports = reports.inspect(|_| REPORTS_READ.set(REPORTS_READ.get() + 1));
@@ -554,18 +554,23 @@ impl History {
 
     /// Notes what the batch `step` set on each purchase (ADR-0006 decision 14). A correction sets nothing. A purchase that a sync reports for the first time, or sends again on another transaction, has what was set on the withdrawn one whose place it takes, or else what was set on the purchase whose category its transaction shows.
     fn note_categories(&mut self, step: &Step) {
+        // The withdrawn report whose place a new one on each transaction takes: the last one there, in the order of the reports.
+        let mut withdrawn = BTreeMap::new();
+        for (other, left) in step.reports() {
+            if let Some(left) = left
+                && !self.live.contains_key(other)
+            {
+                withdrawn.insert(left, other);
+            }
+        }
         let new = step.reports().filter(|(_, left)| left.is_none());
         for (reported, _) in new {
             let Some(now) = self.live.get(reported).copied() else {
                 continue;
             };
-            let withdrawn = |(other, left): &(&Reported, Option<i64>)| {
-                *left == Some(now) && !self.live.contains_key(*other)
-            };
-            let replaced = step.reports().rev().find(withdrawn);
             let reporter = Reporter::Feed(reported.clone());
-            let set = if let Some((other, _)) = replaced {
-                let other = Reporter::Feed(other.clone());
+            let set = if let Some(other) = withdrawn.get(&now) {
+                let other = Reporter::Feed((*other).clone());
                 self.set.get(&other).cloned().unwrap_or_default()
             } else if self.set.contains_key(&reporter) {
                 continue;
