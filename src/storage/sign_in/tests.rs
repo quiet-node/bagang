@@ -5,7 +5,7 @@ use super::{
 use crate::plaid::Environment;
 use crate::secret::Secret;
 use crate::storage::testing::{
-    StoredBatch, add_connection, batches, entries, repair_times, stored_token,
+    StoredBatch, add_connection, batches, entries, journal_feed, repair_times, stored_token,
 };
 use crate::storage::{
     AccountId, ConnectionId, DATABASE_FILE, Database, Opened, StorageError, open,
@@ -616,10 +616,13 @@ fn closed_matches_are_closed_accounts_of_the_same_institution_and_last_four() {
             [],
         )
         .unwrap();
+    let id = setup.answering();
     let matches = |institution: Option<&'static str>, last_four: Option<&'static str>| {
         setup
             .database
-            .read(move |reader| reader.closed_matches(institution, last_four))
+            .read(move |reader| {
+                reader.closed_matches(id, Environment::Sandbox, institution, last_four)
+            })
             .blocking_recv()
             .unwrap()
             .unwrap()
@@ -634,6 +637,307 @@ fn closed_matches_are_closed_accounts_of_the_same_institution_and_last_four() {
     assert_eq!(matches(None, Some("0000")), []);
     assert_eq!(matches(Some("Placeholder Bank"), None), []);
     assert_eq!(matches(Some("Unknown Bank"), Some("0000")), []);
+}
+
+impl Setup {
+    /// A removed connection of `environment` at the bank that Plaid identifies by `institution`, or gave no identifier for.
+    fn removed_connection(&self, environment: &str, institution: Option<&str>) -> ConnectionId {
+        let conn = self.raw();
+        conn.execute(
+            "INSERT INTO batches (created_at, actor, operation) VALUES (0, 'owner', 'connect_bank')",
+            [],
+        )
+        .unwrap();
+        let batch = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, provider_institution)
+             VALUES (?1, ?2, 'sentinel-old-token', ?3, ?4)",
+            rusqlite::params![environment, format!("item-{batch}"), batch, institution],
+        )
+        .unwrap();
+        let connection = ConnectionId(conn.last_insert_rowid());
+        conn.execute(
+            "UPDATE provider_connections SET removed_at = 1 WHERE id = ?1",
+            [connection.0],
+        )
+        .unwrap();
+        connection
+    }
+
+    /// A closed account ending in 0000 of a bank called `name`, which a removed Sandbox connection at `institution` reported.
+    fn closed_at(&self, name: &str, institution: Option<&str>) -> AccountId {
+        let connection = self.removed_connection("sandbox", institution);
+        let account = self.closed_account(name, "0000", Some((connection, "old-account")));
+        journal_feed(&self.path, account, connection, "old-account");
+        account
+    }
+
+    /// An answering connect in the Sandbox at the bank that Plaid identifies by `institution`, or gives no identifier for.
+    fn answering_at(&self, institution: Option<&str>) -> SignInId {
+        let made: i64 = self
+            .raw()
+            .query_row("SELECT count(*) FROM provider_connections", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let held = HeldConnection {
+            provider_item: format!("item-new-{made}"),
+            ..held()
+        };
+        let item = held.provider_item.clone();
+        let (session, _) = self.start();
+        assert!(
+            self.database
+                .sign_in_answered(session.id, held)
+                .blocking_recv()
+                .unwrap()
+                .unwrap()
+        );
+        if let Some(institution) = institution {
+            self.database
+                .name_held_institution(
+                    session.id,
+                    Environment::Sandbox,
+                    item,
+                    institution.to_owned(),
+                )
+                .blocking_recv()
+                .unwrap()
+                .unwrap();
+        }
+        session.id
+    }
+
+    /// Ends every sign-in and connection and gives every account other last digits, so that the next case of a test meets none of them.
+    fn clear(&self) {
+        self.raw()
+            .execute_batch(
+                "DELETE FROM sign_in_sessions;
+                 UPDATE provider_connections SET removed_at = 1 WHERE removed_at IS NULL;
+                 UPDATE accounts SET last_four = '9999', closed = 1;",
+            )
+            .unwrap();
+    }
+
+    /// The closed accounts offered for an account ending in 0000 that the connect `id` found at a bank called `name`.
+    fn offered(&self, id: SignInId, name: Option<&str>) -> Vec<AccountId> {
+        let name = name.map(str::to_owned);
+        self.database
+            .read(move |reader| {
+                reader.closed_matches(id, Environment::Sandbox, name.as_deref(), Some("0000"))
+            })
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|account| account.id)
+            .collect()
+    }
+
+    /// Finishes the connect `id` with one account ending in 0000 at a bank called `name`, which the owner says is `closed`.
+    fn name_closed(
+        &self,
+        id: SignInId,
+        name: Option<&str>,
+        closed: AccountId,
+    ) -> Result<Connected, StorageError> {
+        let account = NewAccount {
+            institution: name.map(str::to_owned),
+            ..plaid_account("account-checking-1", Some("0000"), Some(closed))
+        };
+        self.finish(id, vec![account])
+    }
+
+    /// Asserts that a connect at `institution`, called `name`, is offered `closed` and joins it when the owner names it.
+    fn assert_joins(
+        &self,
+        institution: Option<&str>,
+        name: Option<&str>,
+        closed: AccountId,
+        case: &str,
+    ) {
+        let label = format!("{case}: {institution:?} {name:?}");
+        let id = self.answering_at(institution);
+        assert_eq!(self.offered(id, name), [closed], "{label}");
+        let joined = self.name_closed(id, name, closed);
+        assert!(
+            matches!(&joined, Ok(connected) if connected.accounts == [closed]),
+            "{label}: {joined:?}"
+        );
+    }
+
+    /// Asserts that a connect at `institution`, called `name`, is offered nothing, and that an answer naming `closed` is refused and saves nothing.
+    fn assert_never_joins(
+        &self,
+        institution: Option<&str>,
+        name: Option<&str>,
+        closed: AccountId,
+        case: &str,
+    ) {
+        let label = format!("{case}: {institution:?} {name:?}");
+        let id = self.answering_at(institution);
+        assert_eq!(self.offered(id, name), [], "{label}");
+        let before = (batches(&self.path), entries(&self.path));
+        let refused = self.name_closed(id, name, closed);
+        assert!(
+            matches!(refused, Err(StorageError::SignInAnswersInvalid)),
+            "{label}"
+        );
+        assert_eq!(
+            (batches(&self.path), entries(&self.path)),
+            before,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn a_closed_account_of_another_bank_with_the_same_name_and_digits_is_never_joined() {
+    let setup = setup();
+    let closed = setup.closed_at("Placeholder Bank", Some("bank-a"));
+    setup.assert_never_joins(Some("bank-b"), Some("Placeholder Bank"), closed, "");
+}
+
+#[test]
+fn a_closed_account_of_the_same_bank_with_the_same_name_and_digits_is_joined() {
+    let setup = setup();
+    let closed = setup.closed_at("Placeholder Bank", Some("bank-a"));
+    setup.assert_joins(Some("bank-a"), Some("Placeholder Bank"), closed, "");
+}
+
+/// What decides whether a closed account may be the new one.
+#[derive(Clone, Copy, Debug)]
+enum Decision {
+    Joins,
+    ByName,
+    Never,
+}
+
+/// For each set of banks that reported a closed account, by identifier or without one, what decides at a connect of `bank-a`, and at one of a bank without an identifier.
+const DECISIONS: &[(&[Option<&str>], Decision, Decision)] = {
+    use Decision::{ByName, Joins, Never};
+    const SAME: Option<&str> = Some("bank-a");
+    const OTHER: Option<&str> = Some("bank-b");
+    const THIRD: Option<&str> = Some("bank-c");
+    &[
+        (&[], ByName, ByName),
+        (&[None], ByName, ByName),
+        (&[SAME], Joins, ByName),
+        (&[OTHER], Never, ByName),
+        (&[None, None], ByName, ByName),
+        (&[SAME, SAME], Joins, ByName),
+        (&[SAME, None], Joins, ByName),
+        (&[None, SAME], Joins, ByName),
+        (&[OTHER, None], Never, ByName),
+        (&[None, OTHER], Never, ByName),
+        (&[SAME, OTHER], Never, Never),
+        (&[OTHER, SAME], Never, Never),
+        (&[OTHER, THIRD], Never, Never),
+        (&[SAME, None, OTHER], Never, Never),
+    ]
+};
+
+/// The name stored with a closed account, the name Plaid gives the bank of the connect, and whether both name one bank.
+const NAMES: &[(Option<&str>, Option<&str>, bool)] = &[
+    (Some("Placeholder Bank"), Some("Placeholder Bank"), true),
+    (Some("Placeholder Bank"), Some("Other Bank"), false),
+    (Some("Placeholder Bank"), Some(""), false),
+    (Some("Placeholder Bank"), None, false),
+    (Some(""), Some("Placeholder Bank"), false),
+    (Some(""), Some(""), false),
+    (Some(""), None, false),
+    (None, Some("Placeholder Bank"), false),
+    (None, Some(""), false),
+    (None, None, false),
+];
+
+/// The offer and the check of the owner's answer agree in every case.
+#[test]
+fn the_reporters_of_a_closed_account_and_the_names_decide_whether_it_is_joined() {
+    let setup = setup();
+    for (reporters, identified, unidentified) in DECISIONS {
+        for (institution, decision) in [(Some("bank-a"), identified), (None, unidentified)] {
+            for (then, now, same_name) in NAMES {
+                let closed = setup.closed_account("", "0000", None);
+                for reporter in *reporters {
+                    let connection = setup.removed_connection("sandbox", *reporter);
+                    setup
+                        .raw()
+                        .execute(
+                            "UPDATE accounts SET provider_connection_id = ?1, provider_account = 'old-account' WHERE id = ?2",
+                            [connection.0, closed.0],
+                        )
+                        .unwrap();
+                    journal_feed(&setup.path, closed, connection, "old-account");
+                }
+                setup
+                    .raw()
+                    .execute(
+                        "UPDATE accounts SET institution = ?1 WHERE id = ?2",
+                        rusqlite::params![then, closed.0],
+                    )
+                    .unwrap();
+                let case = format!("{reporters:?} stored as {then:?}");
+                let joins = match decision {
+                    Decision::Joins => true,
+                    Decision::ByName => *same_name,
+                    Decision::Never => false,
+                };
+                if joins {
+                    setup.assert_joins(institution, *now, closed, &case);
+                } else {
+                    setup.assert_never_joins(institution, *now, closed, &case);
+                }
+                setup.clear();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_name_with_nothing_to_read_joins_nothing_when_an_identifier_is_missing() {
+    for name in ["", "  ", "\u{200b}", "..."] {
+        for (then, now) in [(Some("bank-a"), None), (None, Some("bank-a")), (None, None)] {
+            let setup = setup();
+            let closed = setup.closed_at(name, then);
+            setup.assert_never_joins(now, Some(name), closed, "");
+        }
+        let setup = setup();
+        let closed = setup.closed_account(name, "0000", None);
+        setup.assert_never_joins(Some("bank-a"), Some(name), closed, "");
+    }
+}
+
+/// A correction takes the connection from the account it leaves, so only the journal says which bank reported it.
+#[test]
+fn a_closed_account_that_lost_its_connection_is_still_of_the_bank_that_reported_it() {
+    let closed_without_connection = |setup: &Setup| {
+        let connection = setup.removed_connection("sandbox", Some("bank-a"));
+        let closed = setup.closed_account("Placeholder Bank", "0000", None);
+        journal_feed(&setup.path, closed, connection, "old-account");
+        closed
+    };
+    let other = setup();
+    let closed = closed_without_connection(&other);
+    other.assert_never_joins(Some("bank-b"), Some("Placeholder Bank"), closed, "");
+    let same = setup();
+    let closed = closed_without_connection(&same);
+    same.assert_joins(Some("bank-a"), Some("Renamed Bank"), closed, "");
+}
+
+#[test]
+fn a_closed_account_of_another_plaid_environment_is_never_joined() {
+    for institution in [Some("bank-a"), None] {
+        let setup = setup();
+        let connection = setup.removed_connection("production", institution);
+        let closed = setup.closed_account(
+            "Placeholder Bank",
+            "0000",
+            Some((connection, "old-account")),
+        );
+        journal_feed(&setup.path, closed, connection, "old-account");
+        setup.assert_never_joins(institution, Some("Placeholder Bank"), closed, "");
+    }
 }
 
 #[test]

@@ -2,14 +2,15 @@
 //!
 //! A session's own rows are the engine's bookkeeping and write no batch. Finishing a connect is one owner batch that cannot be undone (ADR-0013 decision 13): the new connection, journaled without its access token, and each of its accounts, created or reopened. Finishing a repair is one owner batch too: the time of the repair, journaled on the connection, whose access token is kept.
 
+use super::accounts::{Bank, reporters};
 use super::jobs::{self, Job};
 use super::journal::{self, Actor, Mode, NewBatch, Operation, Record};
-use super::{AccountId, ConnectionId, Database, Reader, Reply, StorageError};
+use super::{Account, AccountId, ConnectionId, Database, Reader, Reply, StorageError};
 use crate::bank_text::readable;
 use crate::plaid::{Environment, PlaidCode};
 use crate::secret::Secret;
 use jiff::Timestamp;
-use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 /// A sign-in session's identifier.
@@ -278,30 +279,81 @@ impl Reader<'_> {
             .optional()?)
     }
 
-    /// The closed accounts of `institution` whose last four digits are `last_four`, in the order made. A missing institution or last four matches nothing.
-    pub(crate) fn closed_matches(
+    /// The closed accounts that a new account of the connect `id` may be, as [`closed_accounts`] finds them. The new account is at a bank of `environment` called `institution`, which Plaid's answer about the accounts identifies by `named`, and ends in `last_four`.
+    pub(crate) fn closed_matches_at(
         &self,
+        id: SignInId,
+        environment: Environment,
+        named: Option<String>,
         institution: Option<&str>,
         last_four: Option<&str>,
-    ) -> Result<Vec<super::Account>, StorageError> {
-        let (Some(institution), Some(last_four)) = (institution, last_four) else {
-            return Ok(Vec::new());
-        };
-        let mut statement = self.conn.prepare(
-            "SELECT id, name, institution, last_four, closed FROM accounts
-             WHERE closed = 1 AND institution = ?1 AND last_four = ?2 ORDER BY id",
-        )?;
-        let rows = statement.query_map(params![institution, last_four], |row| {
-            Ok(super::Account {
-                id: AccountId(row.get(0)?),
-                name: row.get(1)?,
-                institution: row.get(2)?,
-                last_four: row.get(3)?,
-                closed: row.get(4)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+    ) -> Result<Vec<Account>, StorageError> {
+        let identifier: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT provider_institution FROM sign_in_sessions WHERE id = ?1",
+                [id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let bank = sign_in_bank(environment, identifier.flatten(), named);
+        closed_accounts(self.conn, &bank, institution, last_four)
     }
+
+    /// [`Reader::closed_matches_at`] for a test in which Plaid names no other identifier than the sign-in holds.
+    #[cfg(test)]
+    pub(crate) fn closed_matches(
+        &self,
+        id: SignInId,
+        environment: Environment,
+        institution: Option<&str>,
+        last_four: Option<&str>,
+    ) -> Result<Vec<Account>, StorageError> {
+        self.closed_matches_at(id, environment, None, institution, last_four)
+    }
+}
+
+/// The bank of a connect: by the identifier the sign-in holds, or else by `named`, the one in Plaid's answer about the accounts. The sign-in does not hold that one while a live connection has it.
+fn sign_in_bank(environment: Environment, held: Option<String>, named: Option<String>) -> Bank {
+    Bank {
+        environment: environment.as_str().to_owned(),
+        institution: held.or(named),
+        removed: false,
+    }
+}
+
+/// The closed accounts of `bank` whose last four digits are `last_four`, in the order made, without one that a connection still reports. Missing last four digits match nothing.
+///
+/// No connection of another bank ever reported such an account, nor did connections of two banks. When no connection that reported it is surely of `bank`, because Plaid's identifier is missing on one side, its bank has the name `name`; a name with nothing to read is no name.
+fn closed_accounts(
+    conn: &Connection,
+    bank: &Bank,
+    name: Option<&str>,
+    last_four: Option<&str>,
+) -> Result<Vec<Account>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT accounts.id, accounts.name, accounts.institution, accounts.last_four, accounts.closed
+         FROM accounts LEFT JOIN provider_connections ON provider_connections.id = accounts.provider_connection_id
+         WHERE accounts.closed = 1 AND accounts.last_four = ?1
+             AND (accounts.provider_connection_id IS NULL OR provider_connections.removed_at IS NOT NULL)
+         ORDER BY accounts.id",
+    )?;
+    let mut closed = statement
+        .query_map(params![last_four], Account::stored)?
+        .collect::<Result<Vec<_>, _>>()?;
+    if closed.is_empty() {
+        return Ok(closed);
+    }
+    let reporters = reporters(conn)?;
+    closed.retain(|account| {
+        let banks = reporters.get(&account.id).map_or(&[][..], Vec::as_slice);
+        let named = name.is_some_and(readable) && account.institution.as_deref() == name;
+        let one_bank = |reporter: &Bank| {
+            reporter.may_be(bank) && banks.iter().all(|other| reporter.may_be(other))
+        };
+        banks.iter().all(one_bank) && (named || banks.iter().any(|reporter| reporter.is(bank)))
+    });
+    Ok(closed)
 }
 
 /// Runs `work` in one immediate transaction on the write connection, as engine bookkeeping with no batch.
@@ -671,13 +723,14 @@ impl Database {
 
     /// Finishes the answering connect session `id` in one owner batch that cannot be undone: stores the connection it holds, made in `environment`, and journals it without its access token; creates each of `accounts`, or reopens the closed account the owner named and joins it to the new connection; then marks the session finished and drops the token it held.
     ///
-    /// A session that is not answering, or an account to reopen that is not closed, is not of the same institution and last four digits, or is named twice, is refused with [`StorageError::SignInAnswersInvalid`] and nothing is saved.
+    /// A session that is not answering, or an account to reopen that is not one of the [`closed_accounts`] of this bank with the same last four digits, or is named twice, is refused with [`StorageError::SignInAnswersInvalid`] and nothing is saved.
     ///
     /// The bank can have got a live connection since the exchange, as when a poll names the bank of a connection stored without its identifier. Then the connect is refused with [`StorageError::BankAlreadyConnected`], the session ends, and the connection it held is kept until [`Database::connection_removed`].
-    pub(crate) fn finish_connect(
+    pub(crate) fn finish_connect_at(
         &self,
         id: SignInId,
         environment: Environment,
+        named: Option<String>,
         accounts: Vec<NewAccount>,
         now: Timestamp,
     ) -> Reply<Result<Connected, StorageError>> {
@@ -692,13 +745,25 @@ impl Database {
             let written = refused.and_then(|refused| match refused {
                 Some(connection) => Err(StorageError::BankAlreadyConnected(connection)),
                 None => journal::write_batch(conn, &batch, Mode::Save, |journal| {
-                    journal.finish_connect(id, environment, &accounts)
+                    journal.finish_connect(id, environment, named, &accounts)
                 })
                 .map(|(_, connected)| connected),
             });
             let _ = reply.send(written);
         }));
         receiver
+    }
+
+    /// [`Database::finish_connect_at`] for a test in which Plaid names no other identifier than the sign-in holds.
+    #[cfg(test)]
+    pub(crate) fn finish_connect(
+        &self,
+        id: SignInId,
+        environment: Environment,
+        accounts: Vec<NewAccount>,
+        now: Timestamp,
+    ) -> Reply<Result<Connected, StorageError>> {
+        self.finish_connect_at(id, environment, None, accounts, now)
     }
 }
 
@@ -773,6 +838,7 @@ impl super::Journal<'_> {
         &mut self,
         id: SignInId,
         environment: Environment,
+        named: Option<String>,
         accounts: &[NewAccount],
     ) -> Result<Connected, StorageError> {
         let held = self
@@ -820,10 +886,11 @@ impl super::Journal<'_> {
             None,
             Some(&row),
         )?;
+        let bank = sign_in_bank(environment, institution, named);
         let mut made = Vec::with_capacity(accounts.len());
         for account in accounts {
             made.push(match account.reopen {
-                Some(closed) => self.reopen_account(closed, connection, account)?,
+                Some(closed) => self.reopen_account(closed, connection, account, &bank)?,
                 None => self.connected_account(connection, account)?,
             });
         }
@@ -870,22 +937,22 @@ impl super::Journal<'_> {
         Ok(id)
     }
 
-    /// Reopens the closed account `closed` and joins it to `connection` as `account`, journaling each field it changes. The account must be closed, of the same institution and last four digits as `account`, and joined to no connection that is not removed.
+    /// Reopens the closed account `closed` and joins it to `connection` as `account`, journaling each field it changes. The account must be one that [`closed_accounts`] finds for `account`, which is at `bank`.
     fn reopen_account(
         &mut self,
         closed: AccountId,
         connection: ConnectionId,
         account: &NewAccount,
+        bank: &Bank,
     ) -> Result<AccountId, StorageError> {
-        let fits: bool = self.tx.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM accounts LEFT JOIN provider_connections ON provider_connections.id = accounts.provider_connection_id
-                 WHERE accounts.id = ?1 AND accounts.closed = 1 AND accounts.institution = ?2 AND accounts.last_four = ?3
-                     AND (accounts.provider_connection_id IS NULL OR provider_connections.removed_at IS NOT NULL)
-             )",
-            params![closed.0, account.institution, account.last_four],
-            |row| row.get(0),
-        )?;
+        let fits = closed_accounts(
+            self.tx,
+            bank,
+            account.institution.as_deref(),
+            account.last_four.as_deref(),
+        )?
+        .iter()
+        .any(|fitting| fitting.id == closed);
         if !fits {
             return Err(StorageError::SignInAnswersInvalid);
         }
