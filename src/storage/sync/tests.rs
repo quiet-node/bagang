@@ -2,6 +2,7 @@ use super::{Applied, ConnectionId, TransactionId};
 use crate::bank_text::BankText;
 use crate::money::Cents;
 use crate::plaid::{Changes, History, Refusal, Refused, Removed, Skipped, Transaction};
+use crate::proptest_cases::check_refused_step;
 use crate::storage::testing::{
     StoredLink, StoredRefusal, account_closed, add_account, add_connection, add_rule,
     add_spending_category, batches, classify, connection, entries, fail_links_to, links, refusals,
@@ -298,6 +299,7 @@ fn applying_the_same_update_twice_changes_nothing_more() {
     assert_eq!(batches(path(&setup)).len(), batches_before);
 }
 
+/// An identifier that the connection does not hold is refused, also a new one of an account that it does hold. The change that allows it makes the tests with [`check_refused_step`] random again (issue #375).
 #[test]
 fn a_transaction_for_an_account_this_connection_does_not_hold_is_kept_as_a_refusal_not_stored() {
     let setup = setup();
@@ -5044,33 +5046,164 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
     Ok((sender, told, live))
 }
 
+/// What a history does where it holds [`PartStep::NewFeed`].
+type Through = fn(Vec<PartStep>) -> Vec<PartStep>;
+
+/// The history with each new identifier in place, which the program refuses today.
+fn new_identifiers(history: Vec<PartStep>) -> Vec<PartStep> {
+    history
+}
+
+/// The history with the bank removed and connected again in place of each new identifier, as an owner can do. The bank then names every purchase anew, so no two feeds share an identifier: only the tests with [`new_identifiers`] have that.
+fn new_connections(history: Vec<PartStep>) -> Vec<PartStep> {
+    let steps = history.into_iter().map(|step| match step {
+        PartStep::NewFeed => PartStep::NewConnection,
+        step => step,
+    });
+    steps.collect()
+}
+
+#[test]
+fn a_history_of_new_connections_has_no_new_identifier_on_a_live_connection() {
+    let history = || {
+        let sent = said_of(vec!["t-0"], vec![vec![Some(500)]]);
+        vec![
+            sent.clone(),
+            PartStep::NewFeed,
+            sent.clone(),
+            PartStep::NewConnection,
+            sent,
+        ]
+    };
+    let steps = |history: Vec<PartStep>| format!("{history:?}");
+    assert_eq!(steps(new_identifiers(history())), steps(history()));
+    assert_eq!(
+        steps(new_connections(history())),
+        steps(history()).replace("NewFeed", "NewConnection")
+    );
+}
+
+/// A new feed may send only some of the purchases, under the identifiers they had, or under new ones when it is that of a new connection. Two identifiers name two purchases for certain unless every feed that sent the one is older than every feed that sent the other. So no purchase that no later identifier can have renamed is lost, whichever feed sent it, and no report the live feed corrected or withdrew stays as it was. The reports of an identifier end together and come back together.
+fn check_parts(
+    through: Through,
+    steps: Vec<PartStep>,
+    equal: Vec<PartStep>,
+    again: Vec<bool>,
+) -> Result<(), TestCaseError> {
+    play_parts(through(steps))?;
+    // The same holds for equal purchases through new connections, and purchases that the bank withdraws and sends again unchanged leave every report and the total as they were.
+    let (mut sender, _, live) = play_parts(through(equal))?;
+    let again: Vec<(&str, i64)> = live
+        .iter()
+        .zip(again)
+        .filter(|(_, again)| *again)
+        .map(|((id, amount), _)| (id.as_str(), *amount))
+        .collect();
+    let before = (sender.live_reports(), sender.amounts());
+    let withdrawn: Vec<&str> = again.iter().map(|(id, _)| *id).collect();
+    sender.send(&[], &withdrawn);
+    sender.send(&again, &[]);
+    prop_assert_eq!((sender.live_reports(), sender.amounts()), before);
+    Ok(())
+}
+
+/// The bank sends `t-0` and `t-1` and withdraws `t-0` at once, on the first connection or the second one, a new feed sends `t-0`, and other updates come before and after it. The live feed can send and withdraw `t-0` at last, and once more after the correction, which changes nothing then. A correction moves one feed to a new account. Both accounts together then count at least what the bank holds for certain. Each account counts at least the purchases that only its own feeds sent and that are two for certain, and at most one for each identifier that its feeds sent and that the bank did not withdraw. A purchase that a feed of the other account sent later, under its identifier or a later one, can belong there.
+fn check_moved_feed(
+    through: Through,
+    again: bool,
+    between: Vec<PartStep>,
+    steps: Vec<PartStep>,
+    last: bool,
+    place: prop::sample::Index,
+) -> Result<(), TestCaseError> {
+    let sent = vec![Some(500)];
+    let first = said_of(
+        vec!["t-0", "t-1"],
+        vec![vec![Some(500), None], sent.clone()],
+    );
+    let mut history = Vec::new();
+    if again {
+        history.extend([
+            said_of(vec!["t-2"], vec![sent.clone()]),
+            PartStep::NewConnection,
+        ]);
+    }
+    history.push(first);
+    history.extend(between);
+    history.extend([PartStep::NewFeed, said_of(vec!["t-0"], vec![sent])]);
+    history.extend(steps);
+    if last {
+        history.push(said_of(vec!["t-0"], vec![vec![Some(500), None]]));
+    }
+    let (mut sender, told, _) = play_parts(through(history))?;
+    let sent: std::collections::BTreeSet<(usize, usize)> =
+        told.values().flat_map(|one| one.feeds.clone()).collect();
+    let moved = *place.get(&sent.into_iter().collect::<Vec<_>>());
+    let account = sender.setup.account;
+    let first = sender.setup.connection.0 + 1 - i64::try_from(sender.connection).unwrap();
+    let connection = ConnectionId(first + i64::try_from(moved.0).unwrap() - 1);
+    let new = sender.correct(
+        connection,
+        &format!("account-{}-{}", moved.0, moved.1),
+        account,
+        None,
+    );
+    if new == account {
+        return Ok(());
+    }
+    let all = sender.amounts().len();
+    prop_assert!(
+        all >= least(&told, 500, |_| true),
+        "{} counted in both accounts",
+        all
+    );
+    for (holder, here) in [(account, false), (new, true)] {
+        let counted = transactions(path(&sender.setup))
+            .into_iter()
+            .filter(|transaction| transaction.counted && transaction.account == holder)
+            .count();
+        let ours = |feed: &(usize, usize)| (*feed == moved) == here;
+        let least = least(&told, 500, |one| one.feeds.iter().all(ours));
+        let sent = told.iter().filter(|(_, one)| one.feeds.iter().any(ours));
+        let most = most(
+            &sent.map(|(id, one)| (id.clone(), one.clone())).collect(),
+            500,
+        );
+        prop_assert!(
+            (least..=most).contains(&counted),
+            "{} counted, the feeds sent {} to {}: {:?}",
+            counted,
+            least,
+            most,
+            sender.live_reports()
+        );
+    }
+    // The live feed says its last word again, which the correction said again too.
+    if last {
+        let name = format!("{}-t-0", sender.connection);
+        let first = (sender.written(), sender.live_reports());
+        for pages in [1, 2] {
+            sender.send_on(pages, &[(&name, 500)], &[&name]);
+            prop_assert_eq!(&(sender.written(), sender.live_reports()), &first);
+        }
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(crate::proptest_cases::config(48))]
 
-    /// A new feed may send only some of the purchases, under the identifiers they had. Two identifiers name two purchases for certain unless every feed that sent the one is older than every feed that sent the other. So no purchase that no later identifier can have renamed is lost, whichever feed sent it, and no report the live feed corrected or withdrew stays as it was. The reports of an identifier end together and come back together.
+    /// The rule of [`check_parts`] through new connections, on random histories.
     #[test]
     fn feeds_that_send_only_a_part_lose_no_purchase_and_leave_no_old_report(
         steps in prop::collection::vec(part_step(), 2..14),
         equal in prop::collection::vec(equal_part_step(), 8..=20),
         again in prop::collection::vec(any::<bool>(), 4),
     ) {
-        play_parts(steps)?;
-        // The same holds for equal purchases through new connections, and purchases that the bank withdraws and sends again unchanged leave every report and the total as they were.
-        let (mut sender, _, live) = play_parts(equal)?;
-        let again: Vec<(&str, i64)> = live
-            .iter()
-            .zip(again)
-            .filter(|(_, again)| *again)
-            .map(|((id, amount), _)| (id.as_str(), *amount))
-            .collect();
-        let before = (sender.live_reports(), sender.amounts());
-        let withdrawn: Vec<&str> = again.iter().map(|(id, _)| *id).collect();
-        sender.send(&[], &withdrawn);
-        sender.send(&again, &[]);
-        prop_assert_eq!((sender.live_reports(), sender.amounts()), before);
+        check_parts(new_connections, steps, equal, again)?;
     }
 
-    /// The bank sends `t-0` and `t-1` and withdraws `t-0` at once, on the first connection or the second one, a new feed sends `t-0`, and other updates come before and after it. The live feed can send and withdraw `t-0` at last, and once more after the correction, which changes nothing then. A correction moves one feed to a new account. Both accounts together then count at least what the bank holds for certain. Each account counts at least the purchases that only its own feeds sent and that are two for certain, and at most one for each identifier that its feeds sent and that the bank did not withdraw. A purchase that a feed of the other account sent later, under its identifier or a later one, can belong there.
+    /// The rule of [`check_moved_feed`] through new connections, on random histories.
     #[test]
     fn a_moved_feed_that_sent_only_a_part_loses_no_purchase_and_adds_none(
         again in any::<bool>(),
@@ -5079,59 +5212,36 @@ proptest! {
         last in any::<bool>(),
         place in any::<prop::sample::Index>(),
     ) {
-        let sent = vec![Some(500)];
-        let first = said_of(vec!["t-0", "t-1"], vec![vec![Some(500), None], sent.clone()]);
-        let mut history = Vec::new();
-        if again {
-            history.extend([said_of(vec!["t-2"], vec![sent.clone()]), PartStep::NewConnection]);
-        }
-        history.push(first);
-        history.extend(between);
-        history.extend([PartStep::NewFeed, said_of(vec!["t-0"], vec![sent])]);
-        history.extend(steps);
-        if last {
-            history.push(said_of(vec!["t-0"], vec![vec![Some(500), None]]));
-        }
-        let (mut sender, told, _) = play_parts(history)?;
-        let sent: std::collections::BTreeSet<(usize, usize)> = told.values().flat_map(|one| one.feeds.clone()).collect();
-        let moved = *place.get(&sent.into_iter().collect::<Vec<_>>());
-        let account = sender.setup.account;
-        let first = sender.setup.connection.0 + 1 - i64::try_from(sender.connection).unwrap();
-        let connection = ConnectionId(first + i64::try_from(moved.0).unwrap() - 1);
-        let new = sender.correct(connection, &format!("account-{}-{}", moved.0, moved.1), account, None);
-        if new == account {
-            return Ok(());
-        }
-        let all = sender.amounts().len();
-        prop_assert!(all >= least(&told, 500, |_| true), "{} counted in both accounts", all);
-        for (holder, here) in [(account, false), (new, true)] {
-            let counted = transactions(path(&sender.setup))
-                .into_iter()
-                .filter(|transaction| transaction.counted && transaction.account == holder)
-                .count();
-            let ours = |feed: &(usize, usize)| (*feed == moved) == here;
-            let least = least(&told, 500, |one| one.feeds.iter().all(ours));
-            let sent = told.iter().filter(|(_, one)| one.feeds.iter().any(ours));
-            let most = most(&sent.map(|(id, one)| (id.clone(), one.clone())).collect(), 500);
-            prop_assert!(
-                (least..=most).contains(&counted),
-                "{} counted, the feeds sent {} to {}: {:?}",
-                counted,
-                least,
-                most,
-                sender.live_reports()
-            );
-        }
-        // The live feed says its last word again, which the correction said again too.
-        if last {
-            let name = format!("{}-t-0", sender.connection);
-            let first = (sender.written(), sender.live_reports());
-            for pages in [1, 2] {
-                sender.send_on(pages, &[(&name, 500)], &[&name]);
-                prop_assert_eq!(&(sender.written(), sender.live_reports()), &first);
-            }
-        }
+        check_moved_feed(new_connections, again, between, steps, last, place)?;
     }
+}
+
+/// The rule of [`check_parts`] with a new identifier on a live connection, which the program refuses until issue #375.
+#[test]
+fn new_identifiers_that_send_only_a_part_lose_no_purchase_and_leave_no_old_report() {
+    let histories = (
+        prop::collection::vec(part_step(), 2..14),
+        prop::collection::vec(equal_part_step(), 8..=20),
+        prop::collection::vec(any::<bool>(), 4),
+    );
+    check_refused_step(&histories, |(steps, equal, again)| {
+        check_parts(new_identifiers, steps, equal, again)
+    });
+}
+
+/// The rule of [`check_moved_feed`] with a new identifier on a live connection, which the program refuses until issue #375.
+#[test]
+fn a_moved_new_identifier_that_sent_only_a_part_loses_no_purchase_and_adds_none() {
+    let histories = (
+        any::<bool>(),
+        prop::collection::vec(sent_and_withdrawn_step(), 0..=1),
+        prop::collection::vec(sent_and_withdrawn_step(), 0..=4),
+        any::<bool>(),
+        any::<prop::sample::Index>(),
+    );
+    check_refused_step(&histories, |(again, between, steps, last, place)| {
+        check_moved_feed(new_identifiers, again, between, steps, last, place)
+    });
 }
 
 /// Two purchases that one feed sent together stay two when a later feed withdraws one of them and sends it again (issue #471). `t-2` and `t-3` come from the first feed at once, so they are two purchases for certain, whatever the identifiers of the later feeds stand for.
