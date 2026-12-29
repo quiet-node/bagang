@@ -23,7 +23,7 @@
 - **Amended:** 2026-12-26, the open ticket #477 does not stop a release either: the owner's decision of that date on counting bugs that the first bank cannot reach covers it (decision 29) (#474)
 - **Amended:** 2026-12-28, by the owner's decision in chat on that date, pull requests run no macOS tests: they run on the default branch after each merge, each night and before each release (decisions 22 and 25, Consequences, #528)
 - **Amended:** 2026-12-29, the open tickets #544 and #545 do not stop the next version either, by the owner's decision in chat on that date (decision 29) (#558)
-- **Amended:** 2026-12-29, a property whose histories need a step that the released program refuses may run with a fixed seed and a fixed number of cases until the program allows the step (Required tests) (#560)
+- **Amended:** 2026-12-29, a property whose histories can hold a step that the released program refuses may run with a fixed seed and a fixed number of cases until the program allows the step, beside a random one without that step (Required tests) (#560)
 
 ## Context
 
@@ -35,7 +35,7 @@ The lifecycle of a change is set in ADR-0021: the change is built first with fas
 
 ### Required tests
 
-A property test states a rule that must always hold and checks it against many generated inputs, not a few chosen examples. Property tests use proptest, a dev-dependency (checked on crates.io on 2026-12-06: version 1.12.0, released 2026-10-10, MIT OR Apache-2.0). The failing cases it saves under `proptest-regressions/` are committed, so every later run replays them. A property whose histories need a step that the released program refuses, today a new account identifier on a live connection (#375) or a file import (#324), may run with a fixed seed and a fixed number of cases, also in the nightly run. A test shows that the program refuses the step, and the change that allows it makes the property random and strict again. Every other property stays random and has no exception for a known fault.
+A property test states a rule that must always hold and checks it against many generated inputs, not a few chosen examples. Property tests use proptest, a dev-dependency (checked on crates.io on 2026-12-06: version 1.12.0, released 2026-10-10, MIT OR Apache-2.0). The failing cases it saves under `proptest-regressions/` are committed, so every later run replays them. A property may run with a fixed seed and a fixed number of cases, also in the nightly run, when its histories can hold a step that the released program refuses, today a new account identifier on a live connection (#375) or a file import (#324). A test shows that the program refuses the step, and the change that allows it makes the property random and strict again. The fixed seed never replaces the random check: another property checks the same rule on histories without such a step, stays random, and skips a check only as decision 29 allows.
 
 1. **Duplicate matching.** A property test applies syncs, imports, removals by the provider, and exclusions of an import from several sources in every order. A transaction that a live source reports is counted exactly once, and two real purchases of the same amount stay two ([ADR-0006](0006-duplicate-removal.md), [ADR-0023](0023-data-model-and-money-rules.md) decision 5).
 2. **Undo.** A property test applies a batch and then undoes it, and the state equals the state before the batch ([ADR-0003](0003-change-journal-and-undo.md)).
