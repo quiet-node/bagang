@@ -111,6 +111,19 @@ fn each_new_account_with_closed_matches_is_asked_about_and_the_others_are_not() 
 }
 
 #[test]
+fn a_question_about_an_account_of_a_bank_without_a_readable_name_says_so() {
+    for name in ["null", r#""""#, r#""...""#] {
+        let mut questions = asked(QUESTIONS);
+        questions[0].institution = serde_json::from_str(name).unwrap();
+        let (_, prompts) = run_answers(&questions, "n\nn\n");
+        assert!(
+            prompts.contains("the account Checking ending in 0000 at a bank with no name."),
+            "{prompts}"
+        );
+    }
+}
+
+#[test]
 fn no_makes_a_new_account() {
     let questions = asked(QUESTIONS);
     let (answers, _) = run_answers(&questions, "n\nno\n");
