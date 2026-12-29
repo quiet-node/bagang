@@ -9362,49 +9362,62 @@ proptest! {
     }
 }
 
-/// The bank changes `b` from 5.00 to the 6.00 of `c`, and their transaction shows the category that the owner gave one of the two. To sort it into the same category once more writes nothing. A correction parts them, and the other one has no category again (ADR-0006 decision 14).
+/// The bank changes `b` from 5.00 to the 6.00 of `c`, and their transaction shows the category that the owner gave one of the two. To sort it into the same category once more, by a classification or a correction, writes nothing. A correction of the account parts them, each at its amount, and the other one has no category again (ADR-0006 decision 14).
 #[test]
 fn a_changed_purchase_and_the_one_it_equals_each_keep_their_own_category_when_sorted_the_same_again()
  {
     for sorted in ["b", "c"] {
         for (again, corrected) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
             let mut history = Deeds::new();
+            let account = history.setup.account;
+            let food = history.categories[0];
+            let sort = |history: &Deeds, amount| {
+                let purchase = history.setup.counted(account, amount)[0];
+                history.setup.categorize(purchase, food);
+            };
             history.bank(&Word::Say(vec![("c", Some(600))]), 2);
+            if sorted == "c" {
+                sort(&history, 600);
+            }
             history.bank(&Word::Reconnect, 3);
             history.bank(&Word::Say(vec![("b", Some(500))]), 4);
-            let account = history.setup.account;
-            let own = if sorted == "b" { 500 } else { 600 };
-            let food = history.categories[0];
-            let purchase = history.setup.counted(account, own)[0];
-            history.setup.categorize(purchase, food);
+            if sorted == "b" {
+                sort(&history, 500);
+            }
             history.bank(&Word::Say(vec![("b", Some(600))]), 5);
             assert_eq!(history.setup.category(account, 600), Some(food));
             if again {
+                let shared = history.setup.counted(account, 600)[0];
+                let food = CategoryId(food);
                 let written = entries(&history.setup.path).len();
-                history.sort(1, 0);
+                let classified = history.setup.owner(Operation::Classify, move |journal| {
+                    journal.classify(shared, food, None)
+                });
+                assert_eq!(classified.unwrap(), (None, Classified::Skipped));
+                let corrected = history.setup.owner(Operation::Correct, move |journal| {
+                    journal.correct_transaction(shared, food, food)
+                });
+                assert_eq!(corrected.unwrap(), (None, false));
                 assert_eq!(entries(&history.setup.path).len(), written);
             }
 
             let (connection, feed, from) = history.feeds[corrected].clone();
-            history
-                .setup
-                .correct(connection, &feed, from, None)
-                .unwrap();
+            let parted = history.setup.correct(connection, &feed, from, None);
+            parted.unwrap();
 
-            let reports = history.reports().into_iter();
-            let shown: BTreeMap<_, _> = reports
+            let rows = transactions(&history.setup.path);
+            let amount = |on| rows.iter().find(|row| row.id.0 == on).unwrap().amount;
+            let shown: Vec<_> = history
+                .reports()
+                .into_iter()
                 .filter(|((.., name), _)| name != "alone")
-                .map(|((.., name), (_, category, counted))| (name, (category, counted)))
+                .map(|((.., name), (on, category, counted))| (name, amount(on), category, counted))
                 .collect();
-            let expected = ["b", "c"].map(|name| {
+            let expected = ["c", "b"].map(|name| {
                 let category = (name == sorted).then_some(food);
-                (name.to_owned(), (category, true))
+                (name.to_owned(), 600, category, true)
             });
-            assert_eq!(
-                shown,
-                BTreeMap::from(expected),
-                "{sorted}, {again}, {corrected}"
-            );
+            assert_eq!(shown, expected, "{sorted}, {again}, {corrected}");
         }
     }
 }
