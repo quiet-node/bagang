@@ -2493,6 +2493,44 @@ async fn a_removed_connection_does_not_block_a_new_sign_in_at_its_bank() {
 }
 
 #[tokio::test]
+async fn a_removed_connection_whose_bank_was_never_named_is_not_asked_for_it() {
+    let setup = setup();
+    let first = setup.unnamed_connection();
+    let fake = serve(vec![removed()]).await;
+    let check = crate::ops::CheckRemovalRequest { connection: first };
+    let shown = crate::ops::check_remove_connection(&setup.database, Caller::Owner, check)
+        .await
+        .unwrap();
+    remove_connection(
+        &setup.database,
+        Caller::Owner,
+        RemoveConnectionRequest {
+            connection: first,
+            shown,
+        },
+        &Bank::new(Some(fake.client())),
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(institutions(&setup), [None]);
+    let (_, asked) = setup
+        .second_sign_in(
+            vec![connected(), exchanged_second(), accounts_second()],
+            &[("finished", false)],
+        )
+        .await;
+    assert_eq!(
+        asked,
+        [
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/accounts/get"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_cancelled_connect_finished_at_a_connected_bank_is_never_exchanged() {
     let setup = setup();
     let first = setup.connected_bank().await;
@@ -2824,6 +2862,51 @@ async fn a_sign_in_is_not_exchanged_while_the_bank_of_a_connection_cannot_be_rea
 }
 
 #[tokio::test]
+async fn a_sign_in_is_not_exchanged_while_the_bank_of_a_connection_cannot_be_recorded() {
+    // The write that fails, what Plaid says of the unnamed connection, and the line logged.
+    for (column, state, line) in [
+        (
+            "provider_institution",
+            healthy as fn() -> Reply,
+            "the bank of a connection could not be recorded",
+        ),
+        (
+            "removed_at",
+            || Reply::status(400, fixture("error_item_not_found.json")),
+            "a connection gone at Plaid could not be removed here",
+        ),
+    ] {
+        let (captured, _guard) = capture();
+        let setup = setup();
+        setup.unnamed_connection();
+        rusqlite::Connection::open(&setup.path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse_banks BEFORE UPDATE OF {column} ON provider_connections
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END"
+            ))
+            .unwrap();
+        // The watcher runs past the failed write, so an exchange that follows it would be asked.
+        let (_, asked) = setup
+            .second_sign_in(
+                vec![connected(), state(), connected(), state()],
+                &[("waiting", false)],
+            )
+            .await;
+        assert_eq!(asked[..2], ["/link/token/get", "/item/get"]);
+        assert!(!asked.contains(&"/item/public_token/exchange".to_owned()));
+        let logged = captured.text();
+        let found = logged.lines().find(|logged| logged.contains(line));
+        assert!(
+            found.is_some_and(|found| found.contains("connect_bank") && found.contains("waits")),
+            "{logged}"
+        );
+        assert!(!logged.contains("a sync could not be saved"), "{logged}");
+        assert!(!logged.contains("sentinel"), "{logged}");
+    }
+}
+
+#[tokio::test]
 async fn a_connection_plaid_does_not_know_or_names_no_bank_for_blocks_no_sign_in() {
     for (state, live) in [
         (Reply::status(400, fixture("error_item_not_found.json")), 1),
@@ -2853,47 +2936,56 @@ async fn a_connection_plaid_does_not_know_or_names_no_bank_for_blocks_no_sign_in
 
 #[tokio::test]
 async fn a_sign_in_whose_bank_turns_out_connected_while_it_is_stored_is_refused_and_removed() {
-    let (captured, _guard) = capture();
-    let setup = setup();
-    let first = setup.unnamed_connection();
-    let fake = serve(vec![
-        connected(),
-        healthy_at(serde_json::json!(null)),
-        exchanged_second(),
-        accounts_second().after(EVERY * 100),
-        Reply::ok(fixture("item_get_login_required.json")),
-        Reply::status(500, "{}"),
-        removed(),
-    ])
-    .await;
-    let session = setup.stored_as(SECOND_LINK_TOKEN, LATER).await;
-    let watcher = setup.watcher(&fake);
-    watcher.resume().await;
-    calls(&fake, 4).await;
-    setup.poll().await;
-    let journaled = (batches(&setup.path), entries(&setup.path));
-    setup.until(&[("expired", false)]).await;
-    calls(&fake, 7).await;
-    setup.until_all_removed().await;
-    watcher.stop().await;
-    let asked = fake.requests();
-    assert_eq!(asked[4].path, "/item/get");
-    assert_eq!(asked[4].body["access_token"], "sentinel-first-token");
-    for removal in &asked[5..] {
-        assert_eq!(removal.path, "/item/remove");
-        assert_eq!(removal.body["access_token"], "sentinel-second-access-token");
+    for read in [true, false] {
+        let state = if read {
+            Reply::ok(fixture("item_get_login_required.json"))
+        } else {
+            Reply::status(500, "{}")
+        };
+        let (captured, _guard) = capture();
+        let setup = setup();
+        let first = setup.unnamed_connection();
+        let fake = serve(vec![
+            connected(),
+            healthy_at(serde_json::json!(null)),
+            exchanged_second(),
+            accounts_second().after(EVERY * 100),
+            state,
+            Reply::status(500, "{}"),
+            removed(),
+        ])
+        .await;
+        let session = setup.stored_as(SECOND_LINK_TOKEN, LATER).await;
+        let watcher = setup.watcher(&fake);
+        watcher.resume().await;
+        calls(&fake, 4).await;
+        setup.poll().await;
+        let journaled = (batches(&setup.path), entries(&setup.path));
+        setup.until(&[("expired", false)]).await;
+        calls(&fake, 7).await;
+        setup.until_all_removed().await;
+        watcher.stop().await;
+        let asked = fake.requests();
+        assert_eq!(asked[4].path, "/item/get");
+        assert_eq!(asked[4].body["access_token"], "sentinel-first-token");
+        for removal in &asked[5..] {
+            assert_eq!(removal.path, "/item/remove");
+            assert_eq!(removal.body["access_token"], "sentinel-second-access-token");
+        }
+        assert_eq!(live_connections(&setup), 1);
+        assert!(account_rows(&setup.path).is_empty());
+        assert_eq!((batches(&setup.path), entries(&setup.path)), journaled);
+        assert_eq!(repair_times(&setup.path, first).0.is_some(), read);
+        assert_eq!(
+            setup.answered(&session).await.code(),
+            "bank_already_connected"
+        );
+        let logged = captured.text();
+        assert!(logged.contains("already connected"), "{logged}");
+        // No line claims that the state of the first connection was read, as the read can fail.
+        assert!(!logged.contains("was read"), "{logged}");
+        assert!(!logged.contains("sentinel"), "{logged}");
     }
-    assert_eq!(live_connections(&setup), 1);
-    assert!(account_rows(&setup.path).is_empty());
-    assert_eq!((batches(&setup.path), entries(&setup.path)), journaled);
-    assert!(repair_times(&setup.path, first).0.is_some());
-    assert_eq!(
-        setup.answered(&session).await.code(),
-        "bank_already_connected"
-    );
-    let logged = captured.text();
-    assert!(logged.contains("already connected"), "{logged}");
-    assert!(!logged.contains("sentinel"), "{logged}");
 }
 
 #[tokio::test]
