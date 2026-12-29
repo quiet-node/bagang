@@ -4,7 +4,7 @@ use super::journal::Record;
 use super::{ConnectionId, Journal, Reader, StorageError};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// An account's identifier.
 #[derive(
@@ -185,27 +185,82 @@ impl Reader<'_> {
     }
 }
 
-/// The accounts that the bank of `connection`, and no other bank, ever reported, as the journal holds it. Banks are told apart by Plaid's identifier in one environment, never by name, because two banks can have the same name. A bank Plaid has not named is no other connection's bank, nor its own.
-pub(super) fn accounts_of_bank(
-    conn: &Connection,
-    connection: ConnectionId,
-) -> Result<BTreeSet<AccountId>, StorageError> {
+/// A connection's bank, and whether the connection was removed.
+pub(super) struct Bank {
+    pub(super) environment: String,
+    /// Plaid's identifier for the bank, when Plaid named one.
+    pub(super) institution: Option<String>,
+    pub(super) removed: bool,
+}
+
+impl Bank {
+    /// Whether both are surely one bank. A bank Plaid has not named is no other connection's.
+    pub(super) fn is(&self, other: &Self) -> bool {
+        self.may_be(other) && self.institution.is_some() && other.institution.is_some()
+    }
+
+    /// Whether both can be one bank, as far as Plaid has named them.
+    pub(super) fn may_be(&self, other: &Self) -> bool {
+        self.environment == other.environment
+            && (self.institution == other.institution
+                || self.institution.is_none()
+                || other.institution.is_none())
+    }
+}
+
+/// The bank of `connection`.
+pub(super) fn bank_of(conn: &Connection, connection: ConnectionId) -> Result<Bank, StorageError> {
+    conn.query_row(
+        "SELECT environment, provider_institution, removed_at IS NOT NULL FROM provider_connections WHERE id = ?1",
+        params![connection.0],
+        |row| {
+            Ok(Bank {
+                environment: row.get(0)?,
+                institution: row.get(1)?,
+                removed: row.get(2)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or(StorageError::ConnectionNotFound)
+}
+
+/// The banks of the connections that ever reported each account, as the journal holds them. An account that no connection reported is left out.
+pub(super) fn reporters(conn: &Connection) -> Result<BTreeMap<AccountId, Vec<Bank>>, StorageError> {
     let mut statement = conn.prepare(
-        "SELECT reports.account_id
+        "SELECT reports.account_id, reporter.environment, reporter.provider_institution, reporter.removed_at IS NOT NULL
          FROM (
              SELECT account_id,
                  json_extract(new_value, CASE WHEN field IS NULL THEN '$.provider_connection' ELSE '$' END) AS connection
              FROM journal_entries
              WHERE account_id IS NOT NULL AND (field IS NULL OR field = 'provider_connection')
          ) AS reports
-         JOIN provider_connections AS reporter ON reporter.id = reports.connection
-         JOIN provider_connections AS asked ON asked.id = ?1
-         GROUP BY reports.account_id
-         HAVING min(coalesce(reporter.environment = asked.environment
-             AND reporter.provider_institution = asked.provider_institution, 0)) = 1",
+         JOIN provider_connections AS reporter ON reporter.id = reports.connection",
     )?;
-    let rows = statement.query_map(params![connection.0], |row| Ok(AccountId(row.get(0)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut rows = statement.query([])?;
+    let mut reporters: BTreeMap<AccountId, Vec<Bank>> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let banks = reporters.entry(AccountId(row.get(0)?)).or_default();
+        banks.push(Bank {
+            environment: row.get(1)?,
+            institution: row.get(2)?,
+            removed: row.get(3)?,
+        });
+    }
+    Ok(reporters)
+}
+
+/// The accounts that the bank of `connection`, and no other bank, ever reported, as the journal holds it. Banks are told apart by Plaid's identifier in one environment, never by name, because two banks can have the same name. A bank Plaid has not named is no other connection's bank, nor its own.
+pub(super) fn accounts_of_bank(
+    conn: &Connection,
+    connection: ConnectionId,
+) -> Result<BTreeSet<AccountId>, StorageError> {
+    let asked = bank_of(conn, connection)?;
+    Ok(reporters(conn)?
+        .into_iter()
+        .filter(|(_, banks)| banks.iter().all(|bank| bank.is(&asked)))
+        .map(|(account, _)| account)
+        .collect())
 }
 
 #[cfg(test)]
