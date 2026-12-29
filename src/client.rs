@@ -840,7 +840,7 @@ fn ask_answers(
             "Plaid reports the account {} ending in {} at {}.",
             shown(&question.name),
             shown(question.last_four.as_deref().unwrap_or("")),
-            shown(question.institution.as_deref().unwrap_or("")),
+            shown_bank(question.institution.as_deref()),
         )?;
         let same_as = if let [only] = question.matches.as_slice() {
             loop {
