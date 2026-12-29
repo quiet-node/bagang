@@ -1,9 +1,9 @@
 use super::{
     AnswerSignInRequest, BankAccounts, BankAccountsRequest, CheckRemovalRequest,
     ConnectBankRequest, CorrectAccountRequest, CorrectedAccount, RemoveConnectionRequest,
-    RepairConnectionRequest, SignInAnswer, SignInRequest, account_name, answer_sign_in,
+    RepairConnectionRequest, Settled, SignInAnswer, SignInRequest, account_name, answer_sign_in,
     bank_accounts, cancel_sign_in, check_remove_connection, connect_bank, correct_account,
-    remove_connection, repair_connection, sign_in,
+    remove_connection, repair_connection, settle, sign_in,
 };
 use crate::bank_text::BankText;
 use crate::money::Cents;
@@ -2245,6 +2245,130 @@ async fn a_sign_in_that_ended_with_nothing_stored_says_to_look_before_a_new_conn
         assert!(looks_before_connecting(&hint), "{hint}");
         assert!(!hint.contains("only if it is not there"), "{hint}");
         assert!(!hint.contains("worked"), "{hint}");
+    }
+}
+
+impl Setup {
+    /// A closed account ending in 0000 of a bank called `name`, whose removed connection has the identifier `institution`, if any.
+    fn closed_at(&self, name: &str, institution: Option<&str>) -> AccountId {
+        let closed = add_closed_account(&self.path, "Old checking", name, "0000");
+        let earlier = earlier_connection(&self.path, closed, "account-old");
+        let conn = rusqlite::Connection::open(&self.path).unwrap();
+        conn.execute(
+            "UPDATE provider_connections SET provider_institution = ?1, removed_at = 1 WHERE id = ?2",
+            rusqlite::params![institution, earlier.0],
+        )
+        .unwrap();
+        conn.execute("UPDATE accounts SET closed = 1 WHERE id = ?1", [closed.0])
+            .unwrap();
+        closed
+    }
+}
+
+#[tokio::test]
+async fn a_connect_offers_no_closed_account_of_another_bank_with_the_same_name() {
+    let setup = setup();
+    let closed = setup.closed_at("Placeholder Bank", Some("institution-other"));
+    let id = setup.answering().await;
+    let fake = serve(vec![accounts(), accounts()]).await;
+    let bank = bank_of(&fake);
+    let view = setup.view(&bank, id).await.unwrap();
+    assert!(view.questions.iter().all(|asked| asked.matches.is_empty()));
+    let rows = account_rows(&setup.path);
+    let answers = vec![answer("account-checking-1", Some(closed))];
+    let refused = setup.answer(&bank, id, answers).await;
+    assert!(
+        matches!(refused, Err(OpError::SignInAnswersInvalid)),
+        "{refused:?}"
+    );
+    assert_eq!(account_rows(&setup.path), rows);
+}
+
+/// The sign-in does not hold an identifier that a live connection has, so only Plaid's answer about the accounts tells the bank.
+#[tokio::test]
+async fn an_identifier_that_a_live_connection_has_still_tells_the_banks_apart() {
+    for (closed_at, name, joins) in [
+        ("institution-other", "Placeholder Bank", false),
+        ("institution-placeholder-1", "Renamed Bank", true),
+    ] {
+        let setup = setup();
+        let closed = setup.closed_at("Placeholder Bank", Some(closed_at));
+        let live = add_connection(&setup.path, "item-live", "sentinel-live-token");
+        rusqlite::Connection::open(&setup.path)
+            .unwrap()
+            .execute(
+                "UPDATE provider_connections SET provider_institution = 'institution-placeholder-1' WHERE id = ?1",
+                [live.0],
+            )
+            .unwrap();
+        let id = setup.answering().await;
+        let reported = fixture("accounts_get.json").replace("Placeholder Bank", name);
+        let fake = serve(vec![Reply::ok(reported.clone()), Reply::ok(reported)]).await;
+        let bank = bank_of(&fake);
+        let view = setup.view(&bank, id).await.unwrap();
+        let offered: Vec<AccountId> = view
+            .questions
+            .iter()
+            .flat_map(|asked| asked.matches.iter().map(|account| account.id))
+            .collect();
+        let answers = vec![answer("account-checking-1", Some(closed))];
+        let answered = setup.answer(&bank, id, answers).await;
+        if joins {
+            assert_eq!(offered, [closed]);
+            assert_eq!(answered.unwrap().accounts[0], closed);
+        } else {
+            assert_eq!(offered, []);
+            assert!(
+                matches!(answered, Err(OpError::SignInAnswersInvalid)),
+                "{answered:?}"
+            );
+        }
+    }
+}
+
+/// With no name to read and an identifier missing, nothing says that the bank is the same, so its account becomes a second one. The owner can join them once Plaid has identified both.
+#[tokio::test]
+async fn an_account_of_a_bank_without_a_name_or_identifier_becomes_a_new_one_that_a_correction_joins()
+ {
+    for (identified, joins) in [(Some("institution-placeholder-1"), true), (None, false)] {
+        let setup = setup();
+        let closed = setup.closed_at("", identified);
+        let id = setup.answering().await;
+        let unnamed = fixture("accounts_get.json")
+            .replace(r#""institution-placeholder-1""#, "null")
+            .replace("Placeholder Bank", "");
+        let fake = serve(vec![Reply::ok(unnamed)]).await;
+        let settled = settle(&setup.database, &fake.client(), id, now())
+            .await
+            .unwrap();
+        let Settled::Finished(connected) = settled else {
+            panic!("the owner is asked: {settled:?}");
+        };
+        let made = connected.accounts[0];
+        assert_ne!(made, closed);
+        assert_eq!(account_rows(&setup.path).len(), 3);
+        setup
+            .database
+            .name_institution(
+                connected.connection,
+                "item-placeholder-1".to_owned(),
+                "institution-placeholder-1".to_owned(),
+                now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let corrected = setup
+            .correct(connected.connection, made, Some(closed))
+            .await;
+        if joins {
+            assert_eq!(corrected.unwrap().account, closed);
+        } else {
+            assert!(
+                matches!(corrected, Err(OpError::AccountOfAnotherBank)),
+                "{corrected:?}"
+            );
+        }
     }
 }
 
