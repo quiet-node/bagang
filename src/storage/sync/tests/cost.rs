@@ -16,7 +16,7 @@ fn withdrawal(size: usize, moved: bool, sorted: bool, entries: usize) -> u64 {
         let amounts = (500..).map(|amount| amount + more);
         names.iter().cloned().zip(amounts).collect()
     };
-    let mut send = |sender: &mut Sender, purchases: Vec<(String, i64)>| {
+    let send = |sender: &mut Sender, purchases: Vec<(String, i64)>| {
         let purchases: Vec<(&str, i64)> = purchases
             .iter()
             .map(|(id, amount)| (id.as_str(), *amount))
