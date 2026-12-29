@@ -7,7 +7,7 @@ use crate::storage::rules::Setter;
 use crate::storage::sync::correct::{BankAccount, Corrected};
 
 use crate::storage::testing::{
-    account_rows, add_closed_account, earlier_connection, journal_feed, name_as,
+    account_rows, add_category, add_closed_account, earlier_connection, journal_feed, name_as,
 };
 
 use crate::storage::{
@@ -2956,6 +2956,90 @@ enum Sorted {
     ByRule,
     /// Food by the merge of a category that one call for each set.
     ByMerge,
+}
+
+/// Two equal purchases that the bank reports for the second time, one with Food and one with Rent. After the removed connection reported them, the bank withdrew one, replaced the identifier of the other, and sent the first again. A correction parts the two connections, and the removed one takes Rent along to the transaction where the purchase with Food was. After the way back each purchase has its own category, and an undo takes only that one. Each keeps its own when the withdrawn one comes back, and through another correction and its way back.
+#[test]
+fn the_way_back_of_a_correction_keeps_the_category_of_each_purchase() {
+    for (food_kind, rent_kind, spending, transfers) in [
+        ("spending", "spending", 1000, 0),
+        ("transfer", "spending", 500, 500),
+        ("spending", "transfer", 500, 500),
+    ] {
+        for undone in [None, Some("again-2"), Some("again-0")] {
+            let (setup, second, wrong) = posted_again(&[500, 500]);
+            let [food, rent] = [("Food", food_kind), ("Rent", rent_kind)].map(|(name, kind)| {
+                add_category(&setup.path, name, kind);
+                let id = "SELECT id FROM categories WHERE name = ?1";
+                setup.raw().query_row(id, [name], |row| row.get(0)).unwrap()
+            });
+            let created = setup.owner(Operation::CreateKey, |journal| {
+                journal.create_key("claude", KeyKind::Full, &[1; 32])
+            });
+            let agent = Actor::Agent(created.unwrap().1);
+            let on = |identifier: &str| {
+                let live = "SELECT transaction_id FROM transaction_links WHERE source_identifier = ?1 AND removed_at IS NULL";
+                let id = setup.raw().query_row(live, [identifier], |row| row.get(0));
+                TransactionId(id.unwrap())
+            };
+            let sort = |identifier: &str, category: i64| {
+                let row = on(identifier);
+                let sorted = setup.by(agent, Operation::Classify, move |journal| {
+                    journal.classify(row, CategoryId(category), None)
+                });
+                sorted.unwrap().0.unwrap()
+            };
+            let send = |sent: &[&str], withdrawn: &[&str], minute: i64| {
+                let sent = sent.iter().map(|id| sent_by(AGAIN, id, 500)).collect();
+                let changes = update(sent, vec![], withdrawn, &format!("d{minute}"));
+                setup.send(second, "item-2", changes, minute);
+            };
+            let shown = || ["again-2", "again-0"].map(|id| setup.category_of(on(id)));
+            setup
+                .correct(setup.connection, FIRST_FEED, setup.account, Some(wrong))
+                .unwrap();
+            let first = sort("again-0", food);
+            send(&[], &["again-0"], 3);
+            send(&["again-2"], &["again-1"], 4);
+            send(&["again-0"], &[], 5);
+            let later = sort("again-0", rent);
+            assert_eq!((shown(), setup.total()), ([Some(food), Some(rent)], 1000));
+
+            let (_, apart) = setup.correct(second, AGAIN, wrong, None).unwrap();
+            assert_eq!((shown(), setup.total()), ([Some(food), Some(rent)], 2000));
+            setup.correct(second, AGAIN, apart, Some(wrong)).unwrap();
+
+            assert_eq!((shown(), setup.total()), ([Some(food), Some(rent)], 1000));
+            assert_eq!(setup.counted(wrong, 500).len(), 2);
+            let (from, to) = (day("2026-12-01"), day("2026-12-31"));
+            let overview = setup.database.read(move |reader| reader.overview(from, to));
+            let overview = overview.blocking_recv().unwrap().unwrap();
+            let spent: i64 = overview.spending.iter().map(|one| one.total.count()).sum();
+            assert_eq!(
+                (spent, overview.transfers.total.count()),
+                (spending, transfers)
+            );
+            if let Some(undone) = undone {
+                let batch = if undone == "again-2" { first } else { later };
+                setup
+                    .by(agent, Operation::Undo, move |journal| journal.undo(batch))
+                    .unwrap();
+                let left = [("again-2", food), ("again-0", rent)]
+                    .map(|(id, category)| (id != undone).then_some(category));
+                assert_eq!(shown(), left, "undone: {undone}");
+                continue;
+            }
+
+            send(&[], &["again-0"], 6);
+            assert_eq!(setup.category_of(on("again-2")), Some(food));
+            send(&["again-0"], &[], 7);
+            assert_eq!((shown(), setup.total()), ([Some(food), Some(rent)], 1000));
+            let (_, apart) = setup.correct(second, AGAIN, wrong, None).unwrap();
+            assert_eq!((shown(), setup.total()), ([Some(food), Some(rent)], 2000));
+            setup.correct(second, AGAIN, apart, Some(wrong)).unwrap();
+            assert_eq!((shown(), setup.total()), ([Some(food), Some(rent)], 1000));
+        }
+    }
 }
 
 /// Two copies of a purchase that are two transactions, as the bank connected again with its account wrongly answered as a new one, and what sorts them.
