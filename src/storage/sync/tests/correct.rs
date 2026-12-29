@@ -7940,7 +7940,7 @@ enum StoryStep {
     /// The bank changes the amount of a purchase to one it never had.
     Change(Index),
     /// A file reports a purchase of the bank in some account.
-    Import(Index, Index),
+    Import(Index, Index, RefusedStep),
     /// The owner excludes a file.
     Exclude(Index),
     /// The owner removes the bank and connects it a third time, and answers that its account continues one, or that it is new. The bank sends its purchases under new identifiers.
@@ -7958,29 +7958,51 @@ fn story_step() -> impl Strategy<Value = StoryStep> {
         1 => any::<bool>().prop_map(StoryStep::Buy),
         2 => index().prop_map(StoryStep::Rename),
         1 => index().prop_map(StoryStep::Change),
-        1 => (index(), index()).prop_map(|(account, sent)| StoryStep::Import(account, sent)),
-        1 => index().prop_map(StoryStep::Exclude),
         1 => prop::option::of(index()).prop_map(StoryStep::ConnectAgain),
     ]
 }
 
-/// Steps that set a category before a correction and another one before the way back, on random purchases. A file and other steps can come between.
+/// An import: its place in the history, its account and its purchase. Then the exclusion of a file, when there is one: its place after the import, and the file.
+type FileSteps = ((Index, Index, Index), Option<(Index, Index)>);
+
+/// One or two files for [`with_files`].
+fn files() -> impl Strategy<Value = Vec<FileSteps>> {
+    let index = any::<Index>;
+    let import = (index(), index(), index());
+    prop::collection::vec((import, prop::option::of((index(), index()))), 1..=2)
+}
+
+/// The history with an import of each of the files, which the program refuses until issue #324, and with their exclusions.
+fn with_files(
+    mut steps: Vec<StoryStep>,
+    files: Vec<FileSteps>,
+    refused: RefusedStep,
+) -> Vec<StoryStep> {
+    for ((at, account, sent), excluded) in files {
+        let at = at.index(steps.len() + 1);
+        steps.insert(at, StoryStep::Import(account, sent, refused));
+        if let Some((later, file)) = excluded {
+            let later = at + 1 + later.index(steps.len() - at);
+            steps.insert(later, StoryStep::Exclude(file));
+        }
+    }
+    steps
+}
+
+/// Steps that set a category before a correction and another one before the way back, on random purchases. Other steps can come between.
 fn choices_around_a_correction() -> impl Strategy<Value = Vec<StoryStep>> {
     let index = any::<Index>;
     let classify =
         || (index(), 0..3_usize).prop_map(|(row, category)| StoryStep::Classify(row, category));
     let others = || prop::collection::vec(story_step(), 0..2);
-    let file = (index(), index()).prop_map(|(account, sent)| StoryStep::Import(account, sent));
     let correct = (index(), index()).prop_map(|(feed, to)| StoryStep::Correct(feed, to, false));
     (
-        prop::option::of(file),
         (classify(), others(), correct),
         (classify(), others()),
         others(),
     )
-        .prop_map(|(file, (first, between, correct), (second, later), last)| {
-            let mut steps = Vec::from_iter(file);
-            steps.push(first);
+        .prop_map(|((first, between, correct), (second, later), last)| {
+            let mut steps = vec![first];
             steps.extend(between);
             steps.extend([correct, second]);
             steps.extend(later);
@@ -8412,7 +8434,7 @@ impl Story {
                 self.sent[place].amount = 500 + self.next;
                 self.sync(vec![], vec![self.purchase(&self.sent[place])], &[]);
             }
-            StoryStep::Import(account, sent) => {
+            StoryStep::Import(account, sent, _) => {
                 let before = self.sources();
                 self.setup
                     .import_into_any(*account.get(&self.accounts), &[sent.get(&self.sent).amount]);
@@ -9201,6 +9223,32 @@ proptest! {
     ) {
         one_call_and_a_call_for_each(&steps)?;
     }
+}
+
+/// The rule of `corrections_lose_nothing_the_owner_set` with the import of a file, which the program refuses until issue #324.
+#[test]
+fn corrections_beside_a_file_lose_nothing_the_owner_set() {
+    let steps = prop::collection::vec(story_step(), 1..12);
+    let histories = (1..3_usize, any::<bool>(), steps, files());
+    check_refused_step(
+        &histories,
+        |(purchases, continued, steps, files), refused| {
+            Story::new(purchases, continued).play(&with_files(steps, files, refused))
+        },
+    );
+}
+
+/// The rule of `choices_around_a_correction_are_kept` with the import of a file, which the program refuses until issue #324.
+#[test]
+fn choices_around_a_correction_beside_a_file_are_kept() {
+    let steps = choices_around_a_correction();
+    let histories = (1..3_usize, any::<bool>(), steps, files());
+    check_refused_step(
+        &histories,
+        |(purchases, continued, steps, files), refused| {
+            Story::new(purchases, continued).play(&with_files(steps, files, refused))
+        },
+    );
 }
 
 /// Takes the steps with one call that sorts several purchases, and with a call for each, and checks that both leave the same. The history ends early, and this returns true, at the fault of #574 (see [`Story::forgets_an_origin`]).

@@ -2,7 +2,7 @@ use super::{Applied, ConnectionId, TransactionId};
 use crate::bank_text::BankText;
 use crate::money::Cents;
 use crate::plaid::{Changes, History, Refusal, Refused, Removed, Skipped, Transaction};
-use crate::proptest_cases::check_refused_step;
+use crate::proptest_cases::{RefusedStep, check_refused_step};
 use crate::storage::testing::{
     StoredLink, StoredRefusal, account_closed, add_account, add_connection, add_rule,
     add_spending_category, batches, classify, connection, entries, fail_links_to, links, refusals,
@@ -4903,7 +4903,9 @@ impl Told {
     }
 }
 
-/// The least number of purchases of `amount` that the bank holds, by what it `told`: the most that one feed sent and that are two for certain. Each identifier of a later connection that left this amount can have taken one of them along. Only the identifiers for which `here` is true count, and one for which it is false can have taken one along too.
+/// The least number of purchases of `amount` that the bank holds, by what it `told`: the most that one feed sent and that are two for certain. Only the identifiers for which `here` is true count.
+///
+/// An identifier of a later connection that had this amount and left it can have taken a purchase of a removed connection along. When it is another purchase, that is the open fault #573: the total is too low then, and this accepts it. An earlier connection is always a removed one here.
 fn least(told: &BTreeMap<String, Told>, amount: i64, here: impl Fn(&Told) -> bool) -> usize {
     let renamed = |one: &Told| {
         told.values().any(|other| {
@@ -5047,20 +5049,22 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
 }
 
 /// What a history does where it holds [`PartStep::NewFeed`].
-type Through = fn(Vec<PartStep>) -> Vec<PartStep>;
-
-/// The history with each new identifier in place, which the program refuses today.
-fn new_identifiers(history: Vec<PartStep>) -> Vec<PartStep> {
-    history
+#[derive(Clone, Copy)]
+enum Through {
+    /// The bank is removed and connected again, as an owner can do. It then names every purchase anew, so in the tests of [`check_parts`] and [`check_moved_feed`] no two feeds share an identifier.
+    NewConnections,
+    /// The account gets a new identifier on the live connection, which the program refuses today.
+    NewIdentifiers(RefusedStep),
 }
 
-/// The history with the bank removed and connected again in place of each new identifier, as an owner can do. The bank then names every purchase anew, so no two feeds share an identifier: only the tests with [`new_identifiers`] have that.
-fn new_connections(history: Vec<PartStep>) -> Vec<PartStep> {
-    let steps = history.into_iter().map(|step| match step {
-        PartStep::NewFeed => PartStep::NewConnection,
-        step => step,
-    });
-    steps.collect()
+impl Through {
+    fn steps(self, history: Vec<PartStep>) -> Vec<PartStep> {
+        let steps = history.into_iter().map(|step| match (step, self) {
+            (PartStep::NewFeed, Self::NewConnections) => PartStep::NewConnection,
+            (step, _) => step,
+        });
+        steps.collect()
+    }
 }
 
 #[test]
@@ -5076,11 +5080,37 @@ fn a_history_of_new_connections_has_no_new_identifier_on_a_live_connection() {
         ]
     };
     let steps = |history: Vec<PartStep>| format!("{history:?}");
-    assert_eq!(steps(new_identifiers(history())), steps(history()));
     assert_eq!(
-        steps(new_connections(history())),
+        steps(Through::NewConnections.steps(history())),
         steps(history()).replace("NewFeed", "NewConnection")
     );
+}
+
+/// The first connection sent two purchases of 5.00, and another identifier had that amount and left it. The bank can hold one less only when that identifier is of a later connection: the open fault #573.
+#[test]
+fn only_a_later_connection_can_have_taken_a_purchase_along() {
+    let told = |connection: usize, amounts: &[i64], latest: i64| Told {
+        latest: Some(latest),
+        amounts: amounts.iter().copied().collect(),
+        feeds: [(connection, 0)].into(),
+    };
+    for (case, other, expected) in [
+        ("it left the amount", told(2, &[500, 600], 600), 1),
+        ("it is of the same connection", told(1, &[500, 600], 600), 2),
+        (
+            "it is of an earlier connection",
+            told(0, &[500, 600], 600),
+            2,
+        ),
+        ("it never had the amount", told(2, &[600], 600), 2),
+        ("it has the amount still", told(2, &[500, 600], 500), 2),
+    ] {
+        let sent = ["t-0", "t-1"].map(|name| (name.to_owned(), told(1, &[500], 500)));
+        let mut all = BTreeMap::from(sent);
+        all.insert("t-2".to_owned(), other);
+
+        assert_eq!(least(&all, 500, |_| true), expected, "{case}");
+    }
 }
 
 /// A new feed may send only some of the purchases, under the identifiers they had, or under new ones when it is that of a new connection. Two identifiers name two purchases for certain unless every feed that sent the one is older than every feed that sent the other. So no purchase that no later identifier can have renamed is lost, whichever feed sent it, and no report the live feed corrected or withdrew stays as it was. The reports of an identifier end together and come back together.
@@ -5090,9 +5120,9 @@ fn check_parts(
     equal: Vec<PartStep>,
     again: Vec<bool>,
 ) -> Result<(), TestCaseError> {
-    play_parts(through(steps))?;
+    play_parts(through.steps(steps))?;
     // The same holds for equal purchases through new connections, and purchases that the bank withdraws and sends again unchanged leave every report and the total as they were.
-    let (mut sender, _, live) = play_parts(through(equal))?;
+    let (mut sender, _, live) = play_parts(through.steps(equal))?;
     let again: Vec<(&str, i64)> = live
         .iter()
         .zip(again)
@@ -5135,7 +5165,7 @@ fn check_moved_feed(
     if last {
         history.push(said_of(vec!["t-0"], vec![vec![Some(500), None]]));
     }
-    let (mut sender, told, _) = play_parts(through(history))?;
+    let (mut sender, told, _) = play_parts(through.steps(history))?;
     let sent: std::collections::BTreeSet<(usize, usize)> =
         told.values().flat_map(|one| one.feeds.clone()).collect();
     let moved = *place.get(&sent.into_iter().collect::<Vec<_>>());
@@ -5200,7 +5230,7 @@ proptest! {
         equal in prop::collection::vec(equal_part_step(), 8..=20),
         again in prop::collection::vec(any::<bool>(), 4),
     ) {
-        check_parts(new_connections, steps, equal, again)?;
+        check_parts(Through::NewConnections, steps, equal, again)?;
     }
 
     /// The rule of [`check_moved_feed`] through new connections, on random histories.
@@ -5212,7 +5242,7 @@ proptest! {
         last in any::<bool>(),
         place in any::<prop::sample::Index>(),
     ) {
-        check_moved_feed(new_connections, again, between, steps, last, place)?;
+        check_moved_feed(Through::NewConnections, again, between, steps, last, place)?;
     }
 }
 
@@ -5224,8 +5254,8 @@ fn new_identifiers_that_send_only_a_part_lose_no_purchase_and_leave_no_old_repor
         prop::collection::vec(equal_part_step(), 8..=20),
         prop::collection::vec(any::<bool>(), 4),
     );
-    check_refused_step(&histories, |(steps, equal, again)| {
-        check_parts(new_identifiers, steps, equal, again)
+    check_refused_step(&histories, |(steps, equal, again), refused| {
+        check_parts(Through::NewIdentifiers(refused), steps, equal, again)
     });
 }
 
@@ -5239,9 +5269,19 @@ fn a_moved_new_identifier_that_sent_only_a_part_loses_no_purchase_and_adds_none(
         any::<bool>(),
         any::<prop::sample::Index>(),
     );
-    check_refused_step(&histories, |(again, between, steps, last, place)| {
-        check_moved_feed(new_identifiers, again, between, steps, last, place)
-    });
+    check_refused_step(
+        &histories,
+        |(again, between, steps, last, place), refused| {
+            check_moved_feed(
+                Through::NewIdentifiers(refused),
+                again,
+                between,
+                steps,
+                last,
+                place,
+            )
+        },
+    );
 }
 
 /// Two purchases that one feed sent together stay two when a later feed withdraws one of them and sends it again (issue #471). `t-2` and `t-3` come from the first feed at once, so they are two purchases for certain, whatever the identifiers of the later feeds stand for.

@@ -733,7 +733,7 @@ impl World {
         }
     }
 
-    /// The fewest and the most purchases of `amount` that `account` can count, from the messages alone. A live connection, and a file that is not excluded, count as often as they report it, and the one that reports the most decides. A removed connection's purchases stay, except for one that another connection reported and then withdrew: whether that was the same purchase, the messages do not say.
+    /// The fewest and the most purchases of `amount` that `account` can count, from the messages alone. A live connection, and a file that is not excluded, count as often as they report it, and the one that reports the most decides. A removed connection's purchases stay, except for one that another connection reported and then withdrew, moved or changed after the removal: whether that was the same purchase, the messages do not say. When it was another one, that is the open fault #573: the total is too low then, and this accepts it.
     fn bounds(&self, account: AccountId, amount: i64) -> (usize, usize) {
         let here =
             |bank: &Bank, posted: &Posted| bank.holders[posted.0] == account && posted.1 == amount;
@@ -756,20 +756,13 @@ impl World {
             if bank.live {
                 sure = sure.max(reports);
             } else {
-                let withdrawn: usize = self
-                    .banks
-                    .iter()
-                    .enumerate()
-                    .filter(|(other, _)| *other != at)
-                    .map(|(_, other)| {
-                        other
-                            .left
-                            .iter()
-                            .filter(|(_, posted, _)| here(other, posted))
-                            .count()
-                    })
-                    .sum();
-                sure = sure.max(reports.saturating_sub(withdrawn));
+                let taken = |other: &Bank| {
+                    let left = other.left.iter();
+                    left.filter(|(_, posted, removed)| here(other, posted) && removed.contains(&at))
+                        .count()
+                };
+                let taken: usize = self.banks.iter().map(taken).sum();
+                sure = sure.max(reports.saturating_sub(taken));
                 most = most.max(reports);
             }
         }
@@ -1088,6 +1081,44 @@ fn corrections_after_everything_the_product_can_do_count_what_the_banks_say() {
     }
     if let Err(error) = done {
         panic!("{error}");
+    }
+}
+
+/// A removed connection reported a purchase of 5.00, and another connection had one and left it. The account can hold none only when that happened after the removal: the open fault #573.
+#[test]
+fn only_a_purchase_that_left_after_the_removal_can_have_taken_one_along() {
+    let account = AccountId(1);
+    let bank = |live: bool| Bank {
+        id: ConnectionId(0),
+        item: String::new(),
+        named: true,
+        live,
+        holders: [account, AccountId(2)],
+        words: BTreeMap::new(),
+        left: Vec::new(),
+        withdrawn: BTreeMap::new(),
+        returned: Vec::new(),
+        renamed: [0; PURCHASES.len()],
+    };
+    for (case, live, left, expected) in [
+        ("after the removal", false, Some(((0, 500), vec![0])), 0),
+        ("before the removal", false, Some(((0, 500), vec![])), 1),
+        ("not removed", true, Some(((0, 500), vec![])), 1),
+        ("another amount", false, Some(((0, 600), vec![0])), 1),
+        ("another account", false, Some(((1, 500), vec![0])), 1),
+        ("one connection", false, None, 1),
+    ] {
+        let mut world = World::new();
+        world.banks.push(bank(live));
+        let reported = ("0-0-0".to_owned(), Some((0, 500)));
+        world.banks[0].words.extend([reported]);
+        if let Some((posted, removed)) = left {
+            world.banks.push(bank(true));
+            let left = ("1-1-0".to_owned(), posted, removed);
+            world.banks[1].left.push(left);
+        }
+
+        assert_eq!(world.bounds(account, 500), (expected, 1), "{case}");
     }
 }
 
