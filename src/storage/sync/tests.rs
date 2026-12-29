@@ -2,6 +2,7 @@ use super::{Applied, ConnectionId, TransactionId};
 use crate::bank_text::BankText;
 use crate::money::Cents;
 use crate::plaid::{Changes, History, Refusal, Refused, Removed, Skipped, Transaction};
+use crate::proptest_cases::check_refused_step;
 use crate::storage::testing::{
     StoredLink, StoredRefusal, account_closed, add_account, add_connection, add_rule,
     add_spending_category, batches, classify, connection, entries, fail_links_to, links, refusals,
@@ -298,7 +299,7 @@ fn applying_the_same_update_twice_changes_nothing_more() {
     assert_eq!(batches(path(&setup)).len(), batches_before);
 }
 
-/// An identifier that the connection does not hold is refused, also a new one of an account that it does hold. The change that allows it makes the tests with `crate::proptest_cases::refused_step` random again (issue #375).
+/// An identifier that the connection does not hold is refused, also a new one of an account that it does hold. The change that allows it makes the tests with [`check_refused_step`] random again (issue #375).
 #[test]
 fn a_transaction_for_an_account_this_connection_does_not_hold_is_kept_as_a_refusal_not_stored() {
     let setup = setup();
@@ -5053,7 +5054,7 @@ fn new_identifiers(history: Vec<PartStep>) -> Vec<PartStep> {
     history
 }
 
-/// The history with the bank removed and connected again in place of each new identifier, as an owner can do.
+/// The history with the bank removed and connected again in place of each new identifier, as an owner can do. The bank then names every purchase anew, so no two feeds share an identifier: only the tests with [`new_identifiers`] have that.
 fn new_connections(history: Vec<PartStep>) -> Vec<PartStep> {
     let steps = history.into_iter().map(|step| match step {
         PartStep::NewFeed => PartStep::NewConnection,
@@ -5062,7 +5063,27 @@ fn new_connections(history: Vec<PartStep>) -> Vec<PartStep> {
     steps.collect()
 }
 
-/// A new feed may send only some of the purchases, under the identifiers they had. Two identifiers name two purchases for certain unless every feed that sent the one is older than every feed that sent the other. So no purchase that no later identifier can have renamed is lost, whichever feed sent it, and no report the live feed corrected or withdrew stays as it was. The reports of an identifier end together and come back together.
+#[test]
+fn a_history_of_new_connections_has_no_new_identifier_on_a_live_connection() {
+    let history = || {
+        let sent = said_of(vec!["t-0"], vec![vec![Some(500)]]);
+        vec![
+            sent.clone(),
+            PartStep::NewFeed,
+            sent.clone(),
+            PartStep::NewConnection,
+            sent,
+        ]
+    };
+    let steps = |history: Vec<PartStep>| format!("{history:?}");
+    assert_eq!(steps(new_identifiers(history())), steps(history()));
+    assert_eq!(
+        steps(new_connections(history())),
+        steps(history()).replace("NewFeed", "NewConnection")
+    );
+}
+
+/// A new feed may send only some of the purchases, under the identifiers they had, or under new ones when it is that of a new connection. Two identifiers name two purchases for certain unless every feed that sent the one is older than every feed that sent the other. So no purchase that no later identifier can have renamed is lost, whichever feed sent it, and no report the live feed corrected or withdrew stays as it was. The reports of an identifier end together and come back together.
 fn check_parts(
     through: Through,
     steps: Vec<PartStep>,
@@ -5172,7 +5193,7 @@ fn check_moved_feed(
 proptest! {
     #![proptest_config(crate::proptest_cases::config(48))]
 
-    /// The rule of [`check_parts`], with the bank removed and connected again.
+    /// The rule of [`check_parts`] through new connections, on random histories.
     #[test]
     fn feeds_that_send_only_a_part_lose_no_purchase_and_leave_no_old_report(
         steps in prop::collection::vec(part_step(), 2..14),
@@ -5182,7 +5203,7 @@ proptest! {
         check_parts(new_connections, steps, equal, again)?;
     }
 
-    /// The rule of [`check_moved_feed`], with the bank removed and connected again.
+    /// The rule of [`check_moved_feed`] through new connections, on random histories.
     #[test]
     fn a_moved_feed_that_sent_only_a_part_loses_no_purchase_and_adds_none(
         again in any::<bool>(),
@@ -5195,31 +5216,32 @@ proptest! {
     }
 }
 
-// The same rules with a new identifier on a live connection, which the program refuses until issue #375. See `refused_step`.
-proptest! {
-    #![proptest_config(crate::proptest_cases::refused_step())]
+/// The rule of [`check_parts`] with a new identifier on a live connection, which the program refuses until issue #375.
+#[test]
+fn new_identifiers_that_send_only_a_part_lose_no_purchase_and_leave_no_old_report() {
+    let histories = (
+        prop::collection::vec(part_step(), 2..14),
+        prop::collection::vec(equal_part_step(), 8..=20),
+        prop::collection::vec(any::<bool>(), 4),
+    );
+    check_refused_step(&histories, |(steps, equal, again)| {
+        check_parts(new_identifiers, steps, equal, again)
+    });
+}
 
-    /// The rule of [`check_parts`].
-    #[test]
-    fn new_identifiers_that_send_only_a_part_lose_no_purchase_and_leave_no_old_report(
-        steps in prop::collection::vec(part_step(), 2..14),
-        equal in prop::collection::vec(equal_part_step(), 8..=20),
-        again in prop::collection::vec(any::<bool>(), 4),
-    ) {
-        check_parts(new_identifiers, steps, equal, again)?;
-    }
-
-    /// The rule of [`check_moved_feed`].
-    #[test]
-    fn a_moved_new_identifier_that_sent_only_a_part_loses_no_purchase_and_adds_none(
-        again in any::<bool>(),
-        between in prop::collection::vec(sent_and_withdrawn_step(), 0..=1),
-        steps in prop::collection::vec(sent_and_withdrawn_step(), 0..=4),
-        last in any::<bool>(),
-        place in any::<prop::sample::Index>(),
-    ) {
-        check_moved_feed(new_identifiers, again, between, steps, last, place)?;
-    }
+/// The rule of [`check_moved_feed`] with a new identifier on a live connection, which the program refuses until issue #375.
+#[test]
+fn a_moved_new_identifier_that_sent_only_a_part_loses_no_purchase_and_adds_none() {
+    let histories = (
+        any::<bool>(),
+        prop::collection::vec(sent_and_withdrawn_step(), 0..=1),
+        prop::collection::vec(sent_and_withdrawn_step(), 0..=4),
+        any::<bool>(),
+        any::<prop::sample::Index>(),
+    );
+    check_refused_step(&histories, |(again, between, steps, last, place)| {
+        check_moved_feed(new_identifiers, again, between, steps, last, place)
+    });
 }
 
 /// Two purchases that one feed sent together stay two when a later feed withdraws one of them and sends it again (issue #471). `t-2` and `t-3` come from the first feed at once, so they are two purchases for certain, whatever the identifiers of the later feeds stand for.

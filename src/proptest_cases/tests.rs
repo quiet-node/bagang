@@ -1,6 +1,6 @@
-use super::{cases, config, refused_step};
+use super::{cases, check_refused_step, config};
 use proptest::prelude::any;
-use proptest::test_runner::{Config, TestRunner};
+use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::path::Path;
@@ -78,37 +78,42 @@ fn a_child_given_three_cases_runs_three() {
     );
 }
 
-/// The values that a property test with [`refused_step`] gets.
-fn values_of_the_refused_step() -> Vec<u32> {
-    let mut runner = TestRunner::new(refused_step());
-    let values = RefCell::new(Vec::new());
-    runner
-        .run(&any::<u32>(), |value| {
-            values.borrow_mut().push(value);
-            Ok(())
-        })
-        .unwrap();
-    values.into_inner()
-}
-
+/// The numbers are what the seed gives. An update of proptest can change them, and then the seed is chosen again: its cases must pass in every test with [`check_refused_step`].
 #[test]
 fn the_refused_step_gets_the_same_cases_in_every_run() {
-    let values = values_of_the_refused_step();
-    assert_eq!(values.len(), 48);
-    assert_eq!(values_of_the_refused_step(), values);
+    let values = RefCell::new(Vec::new());
+    check_refused_step(&any::<u32>(), |value| {
+        values.borrow_mut().push(value);
+        Ok(())
+    });
+    let values = values.into_inner();
+    assert_eq!(
+        (values.len(), &values[..3]),
+        (48, &[921_562_233, 3_866_011_230, 636_620_963][..])
+    );
 }
 
 #[test]
-fn a_child_given_three_cases_keeps_those_of_the_refused_step() {
-    let child = run_in_a_child(
-        "the_refused_step_gets_the_same_cases_in_every_run",
-        OsStr::new("3"),
-    );
+fn no_variable_changes_the_cases_of_the_refused_step() {
+    let child = a_child("the_refused_step_gets_the_same_cases_in_every_run")
+        .env("PROPTEST_CASES", "3")
+        .env("PROPTEST_RNG_SEED", "7")
+        .env("PROPTEST_RNG_ALGORITHM", "xs")
+        .output()
+        .unwrap();
     let stdout = String::from_utf8_lossy(&child.stdout);
     assert!(
         child.status.success() && stdout.contains("1 passed"),
         "{stdout}"
     );
+}
+
+#[test]
+#[should_panic(expected = "the rule is broken")]
+fn a_broken_rule_of_the_refused_step_fails() {
+    check_refused_step(&any::<u32>(), |_| {
+        Err(TestCaseError::fail("the rule is broken"))
+    });
 }
 
 #[cfg(unix)]
@@ -145,7 +150,7 @@ fn the_unicode_check_holds_when_test_output_is_not_captured() {
     );
 }
 
-/// The `proptest!` blocks under `dir` whose first line does not take the configuration from `config` or `refused_step`.
+/// The `proptest!` blocks under `dir` whose first line does not take the configuration from `config`.
 fn blocks_without_the_config(dir: &Path, found: &mut Vec<String>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -156,10 +161,9 @@ fn blocks_without_the_config(dir: &Path, found: &mut Vec<String>) {
             let lines: Vec<&str> = text.lines().collect();
             for (at, line) in lines.iter().enumerate() {
                 let first = lines.get(at + 1).map_or("", |next| next.trim());
-                let configured = first
-                    .starts_with("#![proptest_config(crate::proptest_cases::config(")
-                    || first == "#![proptest_config(crate::proptest_cases::refused_step())]";
-                if line.trim_end().ends_with("proptest! {") && !configured {
+                if line.trim_end().ends_with("proptest! {")
+                    && !first.starts_with("#![proptest_config(crate::proptest_cases::config(")
+                {
                     found.push(format!("{}:{}", path.display(), at + 1));
                 }
             }
