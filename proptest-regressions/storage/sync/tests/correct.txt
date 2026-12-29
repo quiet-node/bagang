@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c71d2e7c44cd1e3d126088d96e0813ef3ffe6e196432daa8e7147ae5ccb2f99a # shrinks to deeds = [Bank(Say([("a", Some(500))])), Bank(Say([("a", None)])), Bank(Reconnect), Bank(Say([("c", Some(500))])), Correct(2, None), Sort(1, 0), Bank(Say([("c", Some(600))])), Correct(2, Some(0)), Bank(NewFeed), Bank(Say([("b", Some(500))])), Bank(Say([("b", Some(600))])), Sort(1, 0), Correct(2, None)]

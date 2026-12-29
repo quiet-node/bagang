@@ -9179,7 +9179,7 @@ struct Deeds {
     accounts: Vec<AccountId>,
     /// Every amount that the bank gave, with the place of the identifier.
     said: Vec<(Bought, usize, i64)>,
-    /// The live reports that were on a transaction when the owner sorted it. What a sync brings along is not counted here.
+    /// The live reports that were on a transaction when the owner gave it another category. What a sync brings along is not counted here, nor is the category that the transaction shows already, which writes nothing (ADR-0006 decision 14).
     sorted: BTreeSet<Live>,
     categories: [i64; 3],
     connections: usize,
@@ -9271,9 +9271,10 @@ impl Deeds {
             .collect();
         let row = &rows[row % rows.len()];
         let category = self.categories[category];
-        if row.category != Some(category) {
-            self.setup.categorize(row.id, category);
+        if row.category == Some(category) {
+            return;
         }
+        self.setup.categorize(row.id, category);
         let here = self
             .reports()
             .into_iter()
@@ -9357,6 +9358,53 @@ proptest! {
                 Deed::Sort(row, category) => history.sort(*row, *category),
                 Deed::Correct(place, to) => history.correct(*place, *to)?,
             }
+        }
+    }
+}
+
+/// The bank changes `b` from 5.00 to the 6.00 of `c`, and their transaction shows the category that the owner gave one of the two. To sort it into the same category once more writes nothing. A correction parts them, and the other one has no category again (ADR-0006 decision 14).
+#[test]
+fn a_changed_purchase_and_the_one_it_equals_each_keep_their_own_category_when_sorted_the_same_again()
+ {
+    for sorted in ["b", "c"] {
+        for (again, corrected) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
+            let mut history = Deeds::new();
+            history.bank(&Word::Say(vec![("c", Some(600))]), 2);
+            history.bank(&Word::Reconnect, 3);
+            history.bank(&Word::Say(vec![("b", Some(500))]), 4);
+            let account = history.setup.account;
+            let own = if sorted == "b" { 500 } else { 600 };
+            let food = history.categories[0];
+            let purchase = history.setup.counted(account, own)[0];
+            history.setup.categorize(purchase, food);
+            history.bank(&Word::Say(vec![("b", Some(600))]), 5);
+            assert_eq!(history.setup.category(account, 600), Some(food));
+            if again {
+                let written = entries(&history.setup.path).len();
+                history.sort(1, 0);
+                assert_eq!(entries(&history.setup.path).len(), written);
+            }
+
+            let (connection, feed, from) = history.feeds[corrected].clone();
+            history
+                .setup
+                .correct(connection, &feed, from, None)
+                .unwrap();
+
+            let reports = history.reports().into_iter();
+            let shown: BTreeMap<_, _> = reports
+                .filter(|((.., name), _)| name != "alone")
+                .map(|((.., name), (_, category, counted))| (name, (category, counted)))
+                .collect();
+            let expected = ["b", "c"].map(|name| {
+                let category = (name == sorted).then_some(food);
+                (name.to_owned(), (category, true))
+            });
+            assert_eq!(
+                shown,
+                BTreeMap::from(expected),
+                "{sorted}, {again}, {corrected}"
+            );
         }
     }
 }
