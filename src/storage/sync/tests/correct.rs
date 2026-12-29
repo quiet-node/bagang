@@ -3,6 +3,7 @@
 use super::*;
 use crate::storage::journal::Journal;
 use crate::storage::rules::Setter;
+use proptest::{strategy::ValueTree, test_runner::TestRunner};
 
 use crate::storage::sync::correct::{BankAccount, Corrected};
 
@@ -3040,6 +3041,63 @@ fn the_way_back_of_a_correction_keeps_the_category_of_each_purchase() {
             assert_eq!((shown(), setup.total()), ([Some(food), Some(rent)], 1000));
         }
     }
+}
+
+/// One purchase has Food in one account and, after a correction of the older connection, Rent in another one. It shows Rent after the way back, also when the bank gave it a new identifier and the report with Rent ends: for one purchase the category set last counts. [`a_transaction_shows_the_category_set_last_when_a_purchase_with_another_one_comes_back`] is the same from the other side.
+#[test]
+fn a_purchase_shows_the_category_set_last_when_the_report_it_was_set_on_comes_back() {
+    for renamed in [false, true] {
+        let (setup, second) = connected_again(&[500]);
+        setup.continue_account(setup.account, second, AGAIN);
+        let send = |sent: &str, withdrawn: &[&str], minute: i64| {
+            let sent = vec![sent_by(AGAIN, sent, 500)];
+            let changes = update(sent, vec![], withdrawn, &format!("d{minute}"));
+            setup.send(second, "item-2", changes, minute);
+        };
+        send("again-0", &[], 2);
+        let [food, rent] = ["Food", "Rent"].map(|name| add_spending_category(&setup.path, name));
+        let shown = |account| setup.category_of(setup.counted(account, 500)[0]);
+        setup.categorize(setup.counted(setup.account, 500)[0], food);
+        let (_, apart) = setup
+            .correct(setup.connection, FIRST_FEED, setup.account, None)
+            .unwrap();
+        setup.categorize(setup.counted(apart, 500)[0], rent);
+        if renamed {
+            send("again-1", &["again-0"], 3);
+        }
+        assert_eq!(
+            [shown(setup.account), shown(apart)],
+            [Some(food), Some(rent)]
+        );
+
+        setup
+            .correct(setup.connection, FIRST_FEED, apart, Some(setup.account))
+            .unwrap();
+
+        assert_eq!(setup.total(), 500);
+        assert_eq!(shown(setup.account), Some(rent), "renamed: {renamed}");
+    }
+}
+
+/// The history of [`the_way_back_of_a_correction_keeps_the_category_of_each_purchase`], checked by what the random histories check.
+#[test]
+fn a_random_history_finds_a_category_that_the_way_back_replaces() {
+    let mut runner = TestRunner::deterministic();
+    let mut picks =
+        std::iter::repeat_with(|| any::<Index>().new_tree(&mut runner).unwrap().current());
+    let [first, second] = [0, 1].map(|place| picks.find(|pick| pick.index(2) == place).unwrap());
+    let steps = [
+        StoryStep::Move(1, Some(0)),
+        StoryStep::Classify(first, 0),
+        StoryStep::WithdrawOrSendAgain(first),
+        StoryStep::Rename(second),
+        StoryStep::WithdrawOrSendAgain(first),
+        StoryStep::Classify(second, 1),
+        StoryStep::Move(1, None),
+        StoryStep::CorrectBack,
+    ];
+
+    Story::new(2, false).play(&steps).unwrap();
 }
 
 /// Two copies of a purchase that are two transactions, as the bank connected again with its account wrongly answered as a new one, and what sorts them.
@@ -8654,7 +8712,7 @@ impl Story {
         Ok(())
     }
 
-    /// Checks that a step that is no undo loses no category: a purchase that has one shows one, when it showed one before, as in `shown`, or when a correction moved a purchase to or from its transaction. A purchase that a correction moved shows no category of its own that a later one replaced; a category of a shared call can be that of another purchase and is not checked. `before` holds the transactions before a correction, and nothing for another step. Only an undo leaves a transaction without a category although a purchase there has one (ADR-0003 decision 5).
+    /// Checks that a step that is no undo loses no category: a purchase that has one shows one, when it showed one before, as in `shown`, or when a correction moved a purchase to or from its transaction. A purchase that a correction moved shows no category of its own that a later one replaced; it also shows no category of a withdrawn purchase there when a live one has its own, unless the withdrawn one had that own category before. A category of a shared call can be that of another purchase and is not checked. `before` holds the transactions before a correction, and nothing for another step. Only an undo leaves a transaction without a category although a purchase there has one (ADR-0003 decision 5).
     fn keeps(
         &self,
         shown: &Shown,
@@ -8666,6 +8724,34 @@ impl Story {
             (left != id).then_some([*left, *id])
         });
         let moved: BTreeSet<i64> = left.flatten().collect();
+        for id in &moved {
+            let own = |lives: bool| {
+                let there = now.iter().filter(move |(_, at)| **at == (*id, lives));
+                there.filter_map(|(source, _)| self.set.get(source))
+            };
+            let Some(shows) = self
+                .showing(*id)
+                .filter(|shows| !self.shared.contains(&shows.0))
+            else {
+                continue;
+            };
+            // One purchase shows the category set last, also when the report it was set on has ended.
+            let later = |withdrawn: &Vec<Setting>| {
+                let mut sets = withdrawn
+                    .iter()
+                    .skip_while(|set| !own(true).any(|own| own.last() == Some(*set)));
+                sets.any(|set| *set == shows)
+            };
+            prop_assert!(
+                !own(false).any(|own| own.contains(&shows))
+                    || own(true).all(|own| own.is_empty())
+                    || own(true).any(|own| own.contains(&shows))
+                    || own(false).any(later),
+                "transaction {} shows {:?} of a withdrawn purchase, and a live one there has its own",
+                id,
+                shows
+            );
+        }
         for (source, (id, live)) in &now {
             let showed = shown.get(source).is_some_and(|(_, shown)| shown.is_some());
             let has = self.set.get(source).is_some_and(|set| !set.is_empty());
