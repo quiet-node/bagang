@@ -1698,6 +1698,37 @@ async fn the_removal_question_names_the_bank_as_plaid_named_it_for_this_connecti
     assert_eq!(asked().await, before);
 }
 
+/// Plaid gave no readable name when the bank was connected, so the question names the bank by its accounts.
+#[tokio::test]
+async fn a_name_with_nothing_to_read_at_the_connect_does_not_hide_the_name_of_an_account() {
+    for given in ["", "  ", "\u{200b}", "\u{3164}", "..."] {
+        let setup = setup();
+        let session = setup.answering().await;
+        let accounts = fixture("accounts_get.json").replace("Placeholder Bank", given);
+        let fake = serve(vec![Reply::ok(accounts)]).await;
+        let answers = ["account-checking-1", "account-card-1"].map(|account| answer(account, None));
+        let connected = setup
+            .answer(&bank_of(&fake), session, answers.to_vec())
+            .await
+            .unwrap();
+        rusqlite::Connection::open(&setup.path)
+            .unwrap()
+            .execute("UPDATE accounts SET institution = 'Zebra Bank'", [])
+            .unwrap();
+        let check = CheckRemovalRequest {
+            connection: connected.connection,
+        };
+        let asked = check_remove_connection(&setup.database, Caller::Owner, check)
+            .await
+            .unwrap();
+        assert_eq!(
+            asked.institution.as_deref(),
+            Some("Zebra Bank"),
+            "{given:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_answer_of_a_correction_names_another_account_that_reported_the_same_purchase() {
     let setup = setup();

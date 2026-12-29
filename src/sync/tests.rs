@@ -1557,11 +1557,22 @@ async fn the_removal_question_names_the_bank_as_the_last_sync_read_it() {
     let asked = || asked_bank(&setup.database, setup.connection);
     assert_eq!(asked().await.as_deref(), Some("Zebra Bank"));
 
+    // Kept as received, like every bank text.
+    let long = "Long Bank ".repeat(1_000);
     for (minute, sent, expected) in [
         (0, "New Bank".into(), "New Bank"),
         (1, "Newer Bank".into(), "Newer Bank"),
         (2, serde_json::Value::Null, "Newer Bank"),
         (3, "".into(), "Newer Bank"),
+        (4, "   ".into(), "Newer Bank"),
+        (5, "\u{200b}".into(), "Newer Bank"),
+        (6, "\u{3164}".into(), "Newer Bank"),
+        (7, "\u{7}...".into(), "Newer Bank"),
+        (8, 7.into(), "Newer Bank"),
+        (9, serde_json::json!({"en": "Other Bank"}), "Newer Bank"),
+        (10, long.as_str().into(), &long),
+        (11, "さくら銀行".into(), "さくら銀行"),
+        (12, "بنك".into(), "بنك"),
     ] {
         setup
             .poll_once(
@@ -1610,6 +1621,39 @@ async fn a_connection_of_v0_0_3_is_named_by_its_accounts_until_the_first_sync_af
         asked_bank(&database, connection).await.as_deref(),
         Some("New Bank")
     );
+}
+
+/// The name only serves the question before a removal, so no form of it stops the rest of the state from being stored.
+#[tokio::test]
+async fn a_bank_name_in_an_unknown_form_leaves_the_rest_of_the_state_readable() {
+    let healthy = fixture("item_get_healthy.json");
+    let given = r#""institution_name": "Placeholder Bank""#;
+    assert!(healthy.contains(given));
+    for form in [
+        r#""no_name": true"#,
+        r#""institution_name": null"#,
+        r#""institution_name": {"en": "Other Bank"}"#,
+        r#""institution_name": ["Other Bank"]"#,
+        r#""institution_name": 7"#,
+        r#""institution_name": "One Bank", "institution_name": "Other Bank""#,
+        r#""institution_name": "\ud800""#,
+    ] {
+        let setup = setup();
+        let state = healthy.replace(given, form).replace(
+            r#""consent_expiration_time": null"#,
+            r#""consent_expiration_time": "2025-12-15T00:00:00Z""#,
+        );
+        setup
+            .poll_once(vec![page("first_loading.json"), Reply::ok(state)], 0)
+            .await;
+        let consent = consent_in_status(&setup, 0).await.0;
+        assert_eq!(consent, "2025-12-15T00:00:00Z", "{form}");
+        assert_eq!(
+            asked_bank(&setup.database, setup.connection).await,
+            None,
+            "{form}"
+        );
+    }
 }
 
 #[tokio::test]
