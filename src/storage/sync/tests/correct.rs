@@ -3,6 +3,7 @@
 use super::*;
 use crate::storage::journal::Journal;
 use crate::storage::rules::Setter;
+use proptest::{strategy::ValueTree, test_runner::TestRunner};
 
 use crate::storage::sync::correct::{BankAccount, Corrected, REPORTS_READ};
 
@@ -8188,6 +8189,26 @@ impl Story {
             .collect()
     }
 
+    /// Whether every difference to `apart`, the same history with a call for each purchase, is the fault of #574: the undo of another category forgot where the category of one call for several came from. An undo came before, and a transaction shows the category of the one call, which is the last one set on a report there, and in `apart` the one set last on another report there. So it takes two live reports on one transaction, which a single connection never has.
+    fn forgets_an_origin(&self, apart: &Self) -> bool {
+        let (sources, shown, right) = (self.sources(), self.shown(), apart.shown());
+        let forgets = |(source, last): (&Source, Option<i64>)| {
+            let on = sources[source].0;
+            let there = sources.iter().filter(|(_, at)| **at == (on, true));
+            let sets = there.filter_map(|(other, _)| self.set.get(other)?.last());
+            let sets: BTreeSet<Setting> = sets.copied().collect();
+            self.showing(on)
+                .is_some_and(|shows| self.shared.contains(&shows.0) && sets.contains(&shows))
+                && sets.last().is_some_and(|set| Some(set.1.0) == last)
+        };
+        !self.undone.is_empty()
+            && shown.len() == right.len()
+            && shown.iter().zip(&right).all(|(one, other)| {
+                let ((source, (facts, shows)), (same, (equal, last))) = (one, other);
+                (source, facts) == (same, equal) && (shows == last || forgets((source, *last)))
+            })
+    }
+
     /// The number and the total of the purchases of each account.
     fn totals(&self) -> BTreeMap<AccountId, (usize, i64)> {
         let mut totals = BTreeMap::<_, (usize, i64)>::new();
@@ -9180,14 +9201,105 @@ proptest! {
     fn one_call_leaves_the_same_as_a_call_for_each(
         steps in one_category_for_all(),
     ) {
-        let mut together = Story::new(1, false);
-        let mut apart = Story { apart: true, ..Story::new(1, false) };
-        for step in &steps {
-            together.play(std::slice::from_ref(step))?;
-            apart.play(std::slice::from_ref(step))?;
-            prop_assert_eq!(together.shown(), apart.shown());
-            prop_assert_eq!(together.totals(), apart.totals());
+        one_call_and_a_call_for_each(&steps)?;
+    }
+}
+
+/// Takes the steps with one call that sorts several purchases, and with a call for each, and checks that both leave the same. The history ends early, and this returns true, at the fault of #574 (see [`Story::forgets_an_origin`]).
+fn one_call_and_a_call_for_each(steps: &[StoryStep]) -> Result<bool, TestCaseError> {
+    let mut together = Story::new(1, false);
+    let mut apart = Story {
+        apart: true,
+        ..Story::new(1, false)
+    };
+    for step in steps {
+        together.play(std::slice::from_ref(step))?;
+        apart.play(std::slice::from_ref(step))?;
+        prop_assert_eq!(together.totals(), apart.totals());
+        if together.shown() != apart.shown() && together.forgets_an_origin(&apart) {
+            return Ok(true);
         }
+        prop_assert_eq!(together.shown(), apart.shown());
+    }
+    Ok(false)
+}
+
+/// The index that is the place `place` among `count`.
+fn pick(place: usize, count: usize) -> Index {
+    let mut runner = TestRunner::deterministic();
+    let mut picks =
+        std::iter::repeat_with(|| any::<Index>().new_tree(&mut runner).unwrap().current());
+    picks.find(|pick| pick.index(count) == place).unwrap()
+}
+
+/// The history of #574. Without its undo both ways leave the same to the end.
+#[test]
+fn a_history_ends_at_a_forgotten_origin_only_after_an_undo() {
+    let first = pick(0, 1_000);
+    let mut steps = vec![
+        StoryStep::ClassifyAll(2),
+        StoryStep::Move(0, Some(1)),
+        StoryStep::Move(0, None),
+        StoryStep::Move(0, Some(1)),
+        StoryStep::Classify(first, 0),
+        StoryStep::Move(1, None),
+        StoryStep::TakeBack(first),
+        StoryStep::Classify(first, 0),
+        StoryStep::Move(0, Some(1)),
+    ];
+    assert!(one_call_and_a_call_for_each(&steps).unwrap());
+
+    steps.remove(6);
+    assert!(!one_call_and_a_call_for_each(&steps).unwrap());
+}
+
+/// The same difference is planted between the two ways. It is the fault of #574 only after an undo and on a transaction that two connections report.
+#[test]
+fn a_forgotten_origin_needs_an_undo_and_two_connections() {
+    for (joined, undone, accepted) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let mut stories = [false, true].map(|apart| Story {
+            apart,
+            ..Story::new(1, false)
+        });
+        for story in &mut stories {
+            story.play(&[StoryStep::ClassifyAll(2)]).unwrap();
+            let older = (story.feeds[0].0.0, "old-0".to_owned());
+            let on = story.sources()[&older].0;
+            let (food, gifts) = (story.categories[0], story.categories[2]);
+            let agent = Actor::Agent(story.agent);
+            let (set, _) = story
+                .setup
+                .by(agent, Operation::Correct, move |journal| {
+                    journal.correct_transaction(TransactionId(on), gifts, food)
+                })
+                .unwrap();
+            let set = (set.unwrap(), food);
+            story.set.get_mut(&older).unwrap().push(set);
+            if joined {
+                story.play(&[StoryStep::Move(0, Some(1))]).unwrap();
+            }
+            if undone {
+                story.undone.insert(BatchId(0));
+            }
+        }
+        let [together, apart] = stories;
+        assert_eq!(together.shown(), apart.shown());
+        let older = (together.feeds[0].0.0, "old-0".to_owned());
+        let on = together.sources()[&older].0;
+        let call = together.shared.first().unwrap().0;
+        let planted =
+            "UPDATE transactions SET category_id = ?2, category_set_by_batch_id = ?3 WHERE id = ?1";
+        let conn = together.setup.raw();
+        let gifts = together.categories[2].0;
+        conn.execute(planted, [on, gifts, call]).unwrap();
+        assert_ne!(together.shown(), apart.shown());
+
+        let case = (joined, undone);
+        assert_eq!(together.forgets_an_origin(&apart), accepted, "{case:?}");
     }
 }
 
@@ -9650,17 +9762,23 @@ fn corrections_after_two_undos_give_each_copy_its_own_category() {
     assert_eq!(copies.setup.total(), 1000);
 }
 
-/// An entry with the category that a transaction shows already changes nothing, and the check of a correction finds it. After an undo it does so only when the category was set on this transaction alone.
+/// An entry with the category that a transaction shows already, from the same transaction as before, changes nothing, and the check of a correction finds it, also when a correction had brought the category. After an undo it does so only when the category was set on this transaction alone.
 #[test]
 fn the_check_of_a_correction_finds_a_category_that_was_there_already() {
-    for (alone, undone, found) in [
-        (false, false, 1),
-        (true, false, 1),
-        (true, true, 1),
-        (false, true, 0),
+    for (alone, brought, undone, found) in [
+        (false, false, false, 1),
+        (false, true, false, 1),
+        (true, false, false, 1),
+        (true, false, true, 1),
+        (false, false, true, 0),
     ] {
         let copies = Copies::sorted(Sorted::AtOnce);
-        let account = copies.setup.account;
+        let mut account = copies.setup.account;
+        if brought {
+            copies.older(account, Some(copies.wrong));
+            copies.older(copies.wrong, None);
+            account = copies.wrong;
+        }
         if alone {
             copies.set(account, copies.fuel).unwrap();
         }
@@ -9670,6 +9788,10 @@ fn the_check_of_a_correction_finds_a_category_that_was_there_already() {
         }
         let row = copies.setup.counted(account, 500)[0];
         let conn = copies.setup.raw();
+        let last = "SELECT json_extract(new_value, '$.carried_from') FROM journal_entries
+             WHERE field = 'category' AND transaction_id = ?1 ORDER BY id DESC LIMIT 1";
+        let from: Option<i64> = conn.query_row(last, [row.0], |row| row.get(0)).unwrap();
+        assert_eq!(from.is_some_and(|from| from != row.0), brought);
         let batch = "INSERT INTO batches (created_at, actor, operation) VALUES (0, 'owner', 'correct_account')";
         conn.execute(batch, []).unwrap();
         let batch = BatchId(conn.last_insert_rowid());
@@ -9680,6 +9802,7 @@ fn the_check_of_a_correction_finds_a_category_that_was_there_already() {
 
         let empty = copies.setup.empty_categories(batch);
 
-        assert_eq!(empty, [found, 0], "alone: {alone}, undone: {undone}");
+        let case = (alone, brought, undone);
+        assert_eq!(empty, [found, 0], "{case:?}");
     }
 }
