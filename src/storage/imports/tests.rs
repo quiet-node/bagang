@@ -2143,7 +2143,8 @@ fn a_pending_transaction_one_update_adds_and_removes_is_not_kept_by_its_posted_v
     );
     assert_eq!(
         (applied.added, applied.removed, applied.replaced_pending),
-        (1, 0, 0)
+        (1, 0, 1),
+        "the posted version is linked to the pending one it replaced"
     );
     assert_eq!(setup.counted(), (1, 400));
     assert_eq!(
