@@ -1070,6 +1070,7 @@ async fn a_repair_is_stored_with_the_time_plaid_answered_not_the_time_it_was_ask
 
 #[tokio::test]
 async fn a_repair_of_a_connection_removed_meanwhile_ends_with_no_batch() {
+    let (captured, _guard) = capture();
     let setup = setup();
     let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
     let session = setup.repairing(connection, LATER).await;
@@ -1089,6 +1090,8 @@ async fn a_repair_of_a_connection_removed_meanwhile_ends_with_no_batch() {
     watcher.stop().await;
     assert_eq!(batches(&setup.path).len(), before);
     assert_eq!(repair_times(&setup.path, connection), (None, None));
+    let logged = captured.text();
+    assert!(logged.contains("removed while it was repaired"), "{logged}");
 }
 
 #[tokio::test]
@@ -1131,9 +1134,12 @@ async fn a_repair_of_a_removed_connection_never_ends_another_sign_in_of_the_same
     setup.replace_sign_in();
     ending.await;
     assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
-    // The line is written only when the repair was ended for its removed connection.
+    // The sign-in under the identifier was not ended, so no line says that the repair ended.
     let logged = captured.text();
-    assert!(logged.contains("removed while it was repaired"), "{logged}");
+    assert!(
+        !logged.contains("removed while it was repaired"),
+        "{logged}"
+    );
 }
 
 #[tokio::test]
@@ -1368,42 +1374,147 @@ async fn a_sign_in_ended_because_plaid_s_answer_could_not_be_read_is_not_logged_
 
 #[tokio::test]
 async fn an_exchanged_connection_is_never_stored_in_another_sign_in_of_the_same_identifier() {
-    let setup = setup();
-    fail_sign_in_answers(&setup.path);
-    let fake = serve(vec![connected(), exchanged(), removed(), removed()]).await;
-    let watcher = setup.watcher(&fake);
-    setup.stored(LATER).await;
-    watcher.resume().await;
-    calls(&fake, 2).await;
-    // Let a few steps fail to store the exchanged connection, then put another sign-in under its identifier, as a restore does.
-    tokio::time::sleep(EVERY * 5).await;
-    setup.replace_sign_in();
-    stop_failing_sign_in_answers(&setup.path);
-    calls(&fake, 3).await;
-    watcher.stop().await;
-    assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
-    assert_eq!(paths(fake)[2], "/item/remove");
+    for removal in [removed(), invalid_access_token()] {
+        let (captured, _guard) = capture();
+        let setup = setup();
+        fail_sign_in_answers(&setup.path);
+        let fake = serve(vec![connected(), exchanged(), removal, removed()]).await;
+        let watcher = setup.watcher(&fake);
+        setup.stored(LATER).await;
+        watcher.resume().await;
+        calls(&fake, 2).await;
+        // Let a few steps fail to store the exchanged connection, then put another sign-in under its identifier, as a restore does.
+        tokio::time::sleep(EVERY * 5).await;
+        setup.replace_sign_in();
+        stop_failing_sign_in_answers(&setup.path);
+        calls(&fake, 3).await;
+        watcher.stop().await;
+        assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
+        assert_eq!(paths(fake)[2], "/item/remove");
+        let logged = captured.text();
+        assert!(logged.contains("never stored"), "{logged}");
+        assert!(!logged.contains("sign-in ended"), "{logged}");
+        assert!(!logged.contains("sentinel"), "{logged}");
+    }
 }
 
 #[tokio::test]
-async fn a_connect_that_ends_never_ends_another_sign_in_of_the_same_identifier() {
+async fn a_connect_ends_only_its_own_sign_in_and_logs_an_end_only_then() {
     let slow = Duration::from_millis(500);
-    let refused = Reply::status(400, fixture("error_invalid_public_token.json"));
-    for (expires_at, replies) in [
-        (EXPIRED, vec![waiting().after(slow)]),
-        (LATER, vec![connected(), refused.after(slow)]),
+    // What happens to the sign-in while Plaid answers, and the state that then leaves it in.
+    for (meanwhile, left) in [
+        (None, None),
+        (Some("replaced"), Some("waiting")),
+        (Some("cancelled"), Some("cancelled")),
     ] {
-        let setup = setup();
-        let asked = replies.len();
-        let fake = serve(replies).await;
-        let watcher = setup.watcher(&fake);
-        setup.stored(expires_at).await;
-        watcher.resume().await;
-        calls(&fake, asked).await;
-        setup.replace_sign_in();
-        watcher.stop().await;
-        assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
+        let refused = Reply::status(400, fixture("error_invalid_public_token.json"));
+        let limit = at_trial_limit();
+        // The state the engine ends it in, the line that says so, and the notice that is written however it ended.
+        for (expires_at, replies, ended, end, notice) in [
+            (
+                EXPIRED,
+                vec![waiting().after(slow)],
+                "expired",
+                "a bank sign-in expired",
+                None,
+            ),
+            (
+                EXPIRED,
+                vec![Reply::status(500, "{}").after(slow)],
+                "expired",
+                "so the sign-in ended",
+                Some("Plaid may still hold a connection"),
+            ),
+            (
+                LATER,
+                vec![connected(), refused.after(slow)],
+                "expired",
+                "The sign-in ended with no connection",
+                Some("cannot remove a connection Plaid may have made"),
+            ),
+            (
+                LATER,
+                vec![connected(), limit.after(slow)],
+                "cancelled",
+                "The sign-in ended, and the exchange",
+                Some("connection limit of Plaid's Trial plan"),
+            ),
+        ] {
+            let (captured, _guard) = capture();
+            let setup = setup();
+            let asked = replies.len();
+            let fake = serve(replies).await;
+            let watcher = setup.watcher(&fake);
+            let session = setup.stored(expires_at).await;
+            watcher.resume().await;
+            calls(&fake, asked).await;
+            match meanwhile {
+                Some("replaced") => setup.replace_sign_in(),
+                Some(_) => setup.cancel(&session).await,
+                None => {}
+            }
+            watcher.stop().await;
+            let state = left.unwrap_or(ended);
+            assert_eq!(sign_ins(&setup.path), [(state.to_owned(), false)]);
+            let logged = captured.text();
+            assert_eq!(logged.contains(end), meanwhile.is_none(), "{end}: {logged}");
+            if let Some(notice) = notice {
+                assert!(logged.contains(notice), "{notice}: {logged}");
+            }
+            assert!(!logged.contains("sentinel"), "{logged}");
+        }
     }
+}
+
+#[tokio::test]
+async fn a_sign_in_replaced_at_a_connected_bank_is_not_logged_as_refused() {
+    let (captured, _guard) = capture();
+    let setup = setup();
+    setup.connected_bank().await;
+    let fake = serve(vec![
+        connected().after(Duration::from_millis(500)),
+        healthy(),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    setup.stored_as(SECOND_LINK_TOKEN, LATER).await;
+    watcher.resume().await;
+    calls(&fake, 1).await;
+    setup.replace_sign_in();
+    watcher.stop().await;
+    assert_eq!(
+        sign_ins(&setup.path),
+        [
+            ("finished".to_owned(), false),
+            ("waiting".to_owned(), false)
+        ]
+    );
+    let logged = captured.text();
+    assert!(!logged.contains("was refused"), "{logged}");
+    assert!(logged.contains("never exchanged"), "{logged}");
+    assert!(!logged.contains("sentinel"), "{logged}");
+}
+
+#[tokio::test]
+async fn a_sign_in_replaced_before_a_step_is_not_logged_as_ended() {
+    let (captured, _guard) = capture();
+    let setup = setup();
+    let fake = serve(vec![Reply::status(500, "{}")]).await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(EXPIRED).await;
+    setup.replace_sign_in();
+    watcher.watch(session);
+    calls(&fake, 1).await;
+    tokio::time::sleep(EVERY * 5).await;
+    watcher.stop().await;
+    assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
+    let logged = captured.text();
+    assert!(!logged.contains("the sign-in ended"), "{logged}");
+    assert!(
+        logged.contains("Plaid may still hold a connection"),
+        "{logged}"
+    );
+    assert!(!logged.contains("sentinel"), "{logged}");
 }
 
 #[tokio::test]
