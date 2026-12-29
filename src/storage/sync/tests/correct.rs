@@ -8520,16 +8520,32 @@ impl Story {
 
     /// Checks that a correction and its immediate way back change nothing: each source reports a purchase of the same account, amount and day, which shows the same category. `before` and `shown` hold what was there before the correction, and `hiding` the sources whose category can change.
     ///
-    /// Two equal purchases of one day cannot be told apart, so a source can be on one transaction with another one of them than before (ADR-0006 decision 14). Such a purchase can show a category that a source now on its transaction had before the correction, and no category is gone. For the same reason a withdrawn purchase can be on another transaction than before: it takes its own category along, and the purchase it leaves, which only showed that one, shows none.
+    /// Two equal purchases of one day cannot be told apart, so a source can be on one transaction with another one of them than before (ADR-0006 decision 14). Such a purchase can show a category that a source now on its transaction had before the correction, and no category is gone.
+    ///
+    /// For the same reason another one of two equal purchases of a connection can be the one it reports afterwards. The one that is withdrawn then takes its own category along, and the purchase that is left shows none: a known fault (#447), which is accepted only in a history with a file, because nobody can import one today (#324).
     fn comes_back(
         &self,
         before: &BTreeMap<Source, (i64, bool)>,
         shown: &Shown,
         hiding: &Shown,
     ) -> Result<(), TestCaseError> {
-        let (sources, back) = (self.sources(), self.shown());
-        let beside = |sources: &BTreeMap<Source, (i64, bool)>, source: &Source| {
-            let there = sources.iter().filter(|(_, at)| **at == sources[source]);
+        let (sources, mut back) = (self.sources(), self.shown());
+        let mut at = sources.clone();
+        let mut swapped = BTreeSet::new();
+        for (gone, (facts, _)) in shown.iter().filter(|(source, _)| !sources[*source].1) {
+            let equal = |(came, (now, _)): &(&Source, &((AccountId, i64, String), Option<i64>))| {
+                came.0 == gone.0 && !shown.contains_key(*came) && now == facts
+            };
+            if let Some(came) = back.iter().find(equal).map(|(came, _)| came.clone())
+                && let Some(there) = back.remove(&came)
+            {
+                back.insert(gone.clone(), there);
+                at.insert(gone.clone(), sources[&came]);
+                swapped.insert(gone.clone());
+            }
+        }
+        let beside = |sources: &BTreeMap<Source, (i64, bool)>, at: (i64, bool)| {
+            let there = sources.iter().filter(|(_, other)| **other == at);
             there
                 .map(|(other, _)| other.clone())
                 .collect::<BTreeSet<_>>()
@@ -8539,31 +8555,37 @@ impl Story {
             let Some((_, showed)) = shown.get(source) else {
                 continue;
             };
-            // A category belongs to the purchase it was set on, also when the bank withdrew that one: it is where that purchase is now.
-            let (was, is) = (before[source].0, sources[source].0);
-            let left_with_its_own = |(other, at): (&Source, &(i64, bool))| {
+            let (was, is) = (before[source], at[source]);
+            let took_its_own = |(other, left): (&Source, &(i64, bool))| {
+                let (there, live) = sources[other];
                 let own = self.set.get(other).and_then(|set| set.last());
-                let there = sources[other].0;
-                *at == (was, false)
-                    && there != is
+                left.0 == was.0
+                    && !live
+                    && there != is.0
                     && own.is_some_and(|own| Some(own.1.0) == *showed)
                     && own.copied() == self.showing(there)
             };
-            if shows.is_none()
-                && !self.own(is).iter().any(|own| Some(own.0) == *showed)
-                && before.iter().any(left_with_its_own)
+            if !self.files.is_empty()
+                && shows.is_none()
+                && !self.own(is.0).iter().any(|own| Some(own.0) == *showed)
+                && before.iter().any(took_its_own)
             {
                 *shows = *showed;
                 continue;
             }
-            let others = beside(&sources, source);
-            if others != beside(before, source) {
+            prop_assert!(
+                shows == showed || !self.files.is_empty() || !swapped.contains(source),
+                "{:?} showed {:?}, and the equal purchase in its place shows {:?}",
+                source,
+                showed,
+                shows
+            );
+            let others = beside(&sources, is);
+            if others != beside(before, was) {
                 let brought = others
                     .iter()
                     .any(|other| shown.get(other).is_some_and(|(_, showed)| showed == shows))
-                    || shows.is_some_and(|shows| {
-                        self.own(sources[source].0).contains(&CategoryId(shows))
-                    });
+                    || shows.is_some_and(|shows| self.own(is.0).contains(&CategoryId(shows)));
                 prop_assert!(
                     shows.is_none() || shows == showed || brought,
                     "{:?} shows {:?}, which nothing there had before the correction",
@@ -9470,4 +9492,38 @@ fn a_withdrawn_purchase_takes_its_category_along_on_the_way_back_to_another_tran
     let rows = transactions(&setup.path).into_iter();
     let mut kept = rows.filter(|row| row.account == wrong && row.category == Some(food));
     assert!(kept.next().is_some_and(|row| !row.counted));
+}
+
+/// One of two equal purchases has Food and is withdrawn, and the check is told that it was the reported one before. That is the fault of #447, which passes only in a history with a file. Without Food nothing is lost.
+#[test]
+fn the_check_of_the_way_back_accepts_a_lost_category_only_in_a_history_with_a_file() {
+    for (sorted, file, accepted) in [
+        (false, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let mut story = Story::new(2, false);
+        let connection = story.feeds[story.feeds.len() - 1].0.0;
+        let [gone, stays] = ["again-0", "again-1"].map(|name| (connection, name.to_owned()));
+        let food = sorted.then_some(story.categories[0].0);
+        if let Some(food) = food {
+            let (on, _) = story.sources()[&gone];
+            story.setup.categorize(TransactionId(on), food);
+            let set = story.showing(on).unwrap();
+            story.set.entry(gone.clone()).or_default().push(set);
+        }
+        story.sync(vec![], vec![], &["again-0"]);
+        if file {
+            story.files.push(false);
+        }
+        let (sources, mut before, mut shown) = (story.sources(), story.sources(), story.shown());
+        before.insert(gone.clone(), sources[&stays]);
+        before.insert(stays.clone(), sources[&gone]);
+        let (facts, _) = shown.remove(&stays).unwrap();
+        shown.insert(gone, (facts, food));
+
+        let checked = story.comes_back(&before, &shown, &Shown::new());
+
+        assert_eq!(checked.is_ok(), accepted, "{sorted}, {file}: {checked:?}");
+    }
 }
