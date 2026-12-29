@@ -281,6 +281,8 @@ impl Reader<'_> {
     /// The closed accounts of `institution` whose last four digits are `last_four`, in the order made. A missing institution or last four matches nothing.
     pub(crate) fn closed_matches(
         &self,
+        _id: SignInId,
+        _environment: Environment,
         institution: Option<&str>,
         last_four: Option<&str>,
     ) -> Result<Vec<super::Account>, StorageError> {

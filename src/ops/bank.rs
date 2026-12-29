@@ -636,12 +636,15 @@ async fn questions(
             matches: Vec::new(),
         })
         .collect();
+    let environment = client.environment();
     let asked = database
         .read(move |reader| {
             asked
                 .into_iter()
                 .map(|mut question| {
                     question.matches = reader.closed_matches(
+                        id,
+                        environment,
                         question.institution.as_deref(),
                         question.last_four.as_deref(),
                     )?;

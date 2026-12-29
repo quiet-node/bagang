@@ -5,7 +5,7 @@ use super::{
 use crate::plaid::Environment;
 use crate::secret::Secret;
 use crate::storage::testing::{
-    StoredBatch, add_connection, batches, entries, repair_times, stored_token,
+    StoredBatch, add_connection, batches, entries, journal_feed, repair_times, stored_token,
 };
 use crate::storage::{
     AccountId, ConnectionId, DATABASE_FILE, Database, Opened, StorageError, open,
@@ -616,10 +616,13 @@ fn closed_matches_are_closed_accounts_of_the_same_institution_and_last_four() {
             [],
         )
         .unwrap();
+    let id = setup.answering();
     let matches = |institution: Option<&'static str>, last_four: Option<&'static str>| {
         setup
             .database
-            .read(move |reader| reader.closed_matches(institution, last_four))
+            .read(move |reader| {
+                reader.closed_matches(id, Environment::Sandbox, institution, last_four)
+            })
             .blocking_recv()
             .unwrap()
             .unwrap()
@@ -634,6 +637,228 @@ fn closed_matches_are_closed_accounts_of_the_same_institution_and_last_four() {
     assert_eq!(matches(None, Some("0000")), []);
     assert_eq!(matches(Some("Placeholder Bank"), None), []);
     assert_eq!(matches(Some("Unknown Bank"), Some("0000")), []);
+}
+
+impl Setup {
+    /// A removed connection of `environment` at the bank that Plaid identifies by `institution`, or gave no identifier for.
+    fn removed_connection(&self, environment: &str, institution: Option<&str>) -> ConnectionId {
+        let conn = self.raw();
+        conn.execute(
+            "INSERT INTO batches (created_at, actor, operation) VALUES (0, 'owner', 'connect_bank')",
+            [],
+        )
+        .unwrap();
+        let batch = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, provider_institution)
+             VALUES (?1, ?2, 'sentinel-old-token', ?3, ?4)",
+            rusqlite::params![environment, format!("item-{batch}"), batch, institution],
+        )
+        .unwrap();
+        let connection = ConnectionId(conn.last_insert_rowid());
+        conn.execute(
+            "UPDATE provider_connections SET removed_at = 1 WHERE id = ?1",
+            [connection.0],
+        )
+        .unwrap();
+        connection
+    }
+
+    /// A closed account ending in 0000 of a bank called `name`, which a removed Sandbox connection at `institution` reported.
+    fn closed_at(&self, name: &str, institution: Option<&str>) -> AccountId {
+        let connection = self.removed_connection("sandbox", institution);
+        let account = self.closed_account(name, "0000", Some((connection, "old-account")));
+        journal_feed(&self.path, account, connection, "old-account");
+        account
+    }
+
+    /// An answering connect in the Sandbox at the bank that Plaid identifies by `institution`, or gives no identifier for.
+    fn answering_at(&self, institution: Option<&str>) -> SignInId {
+        let id = self.answering();
+        if let Some(institution) = institution {
+            self.database
+                .name_held_institution(
+                    id,
+                    Environment::Sandbox,
+                    held().provider_item,
+                    institution.to_owned(),
+                )
+                .blocking_recv()
+                .unwrap()
+                .unwrap();
+        }
+        id
+    }
+
+    /// The closed accounts offered for an account ending in 0000 that the connect `id` found at a bank called `name`.
+    fn offered(&self, id: SignInId, name: Option<&str>) -> Vec<AccountId> {
+        let name = name.map(str::to_owned);
+        self.database
+            .read(move |reader| {
+                reader.closed_matches(id, Environment::Sandbox, name.as_deref(), Some("0000"))
+            })
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|account| account.id)
+            .collect()
+    }
+
+    /// Finishes the connect `id` with one account ending in 0000 at a bank called `name`, which the owner says is `closed`.
+    fn name_closed(
+        &self,
+        id: SignInId,
+        name: Option<&str>,
+        closed: AccountId,
+    ) -> Result<Connected, StorageError> {
+        let account = NewAccount {
+            institution: name.map(str::to_owned),
+            ..plaid_account("account-checking-1", Some("0000"), Some(closed))
+        };
+        self.finish(id, vec![account])
+    }
+
+    /// Asserts that a connect at `institution`, called `name`, is offered `closed` and joins it when the owner names it.
+    fn assert_joins(&self, institution: Option<&str>, name: Option<&str>, closed: AccountId) {
+        let label = format!("{institution:?} {name:?}");
+        let id = self.answering_at(institution);
+        assert_eq!(self.offered(id, name), [closed], "{label}");
+        let connected = self.name_closed(id, name, closed).unwrap();
+        assert_eq!(connected.accounts, [closed], "{label}");
+    }
+
+    /// Asserts that a connect at `institution`, called `name`, is offered nothing, and that an answer naming `closed` is refused and saves nothing.
+    fn assert_never_joins(&self, institution: Option<&str>, name: Option<&str>, closed: AccountId) {
+        let label = format!("{institution:?} {name:?}");
+        let id = self.answering_at(institution);
+        assert_eq!(self.offered(id, name), [], "{label}");
+        let before = (batches(&self.path), entries(&self.path));
+        let refused = self.name_closed(id, name, closed);
+        assert!(
+            matches!(refused, Err(StorageError::SignInAnswersInvalid)),
+            "{label}"
+        );
+        assert_eq!(
+            (batches(&self.path), entries(&self.path)),
+            before,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn a_closed_account_of_another_bank_with_the_same_name_and_digits_is_never_joined() {
+    let setup = setup();
+    let closed = setup.closed_at("Placeholder Bank", Some("bank-a"));
+    setup.assert_never_joins(Some("bank-b"), Some("Placeholder Bank"), closed);
+}
+
+#[test]
+fn a_closed_account_of_the_same_bank_with_the_same_name_and_digits_is_joined() {
+    let setup = setup();
+    let closed = setup.closed_at("Placeholder Bank", Some("bank-a"));
+    setup.assert_joins(Some("bank-a"), Some("Placeholder Bank"), closed);
+}
+
+#[test]
+fn the_identifier_decides_when_both_are_known_and_the_name_says_something_else_or_nothing() {
+    for (then, now) in [
+        ("Placeholder Bank", Some("Renamed Bank")),
+        ("Placeholder Bank", Some("")),
+        ("Placeholder Bank", None),
+        ("", None),
+    ] {
+        let setup = setup();
+        let closed = setup.closed_at(then, Some("bank-a"));
+        setup.assert_joins(Some("bank-a"), now, closed);
+    }
+}
+
+#[test]
+fn the_name_decides_when_an_identifier_is_missing() {
+    for (then, now) in [(Some("bank-a"), None), (None, Some("bank-a")), (None, None)] {
+        let same = setup();
+        let closed = same.closed_at("Placeholder Bank", then);
+        same.assert_joins(now, Some("Placeholder Bank"), closed);
+        let other = setup();
+        let closed = other.closed_at("Placeholder Bank", then);
+        other.assert_never_joins(now, Some("Other Bank"), closed);
+    }
+}
+
+#[test]
+fn the_name_decides_for_a_closed_account_that_never_had_a_connection() {
+    let same = setup();
+    let closed = same.closed_account("Placeholder Bank", "0000", None);
+    same.assert_joins(Some("bank-a"), Some("Placeholder Bank"), closed);
+    let other = setup();
+    let closed = other.closed_account("Placeholder Bank", "0000", None);
+    other.assert_never_joins(Some("bank-a"), Some("Other Bank"), closed);
+}
+
+#[test]
+fn a_name_with_nothing_to_read_joins_nothing_when_an_identifier_is_missing() {
+    for name in ["", "  ", "\u{200b}", "..."] {
+        for (then, now) in [(Some("bank-a"), None), (None, Some("bank-a")), (None, None)] {
+            let setup = setup();
+            let closed = setup.closed_at(name, then);
+            setup.assert_never_joins(now, Some(name), closed);
+        }
+        let setup = setup();
+        let closed = setup.closed_account(name, "0000", None);
+        setup.assert_never_joins(Some("bank-a"), Some(name), closed);
+    }
+}
+
+/// A correction takes the connection from the account it leaves, so only the journal says which bank reported it.
+#[test]
+fn a_closed_account_that_lost_its_connection_is_still_of_the_bank_that_reported_it() {
+    let closed_without_connection = |setup: &Setup| {
+        let connection = setup.removed_connection("sandbox", Some("bank-a"));
+        let closed = setup.closed_account("Placeholder Bank", "0000", None);
+        journal_feed(&setup.path, closed, connection, "old-account");
+        closed
+    };
+    let other = setup();
+    let closed = closed_without_connection(&other);
+    other.assert_never_joins(Some("bank-b"), Some("Placeholder Bank"), closed);
+    let same = setup();
+    let closed = closed_without_connection(&same);
+    same.assert_joins(Some("bank-a"), Some("Renamed Bank"), closed);
+}
+
+#[test]
+fn a_closed_account_that_two_banks_reported_is_joined_to_neither() {
+    for institution in ["bank-a", "bank-b"] {
+        let setup = setup();
+        let closed = setup.closed_at("Placeholder Bank", Some("bank-a"));
+        let later = setup.removed_connection("sandbox", Some("bank-b"));
+        setup
+            .raw()
+            .execute(
+                "UPDATE accounts SET provider_connection_id = ?1 WHERE id = ?2",
+                [later.0, closed.0],
+            )
+            .unwrap();
+        journal_feed(&setup.path, closed, later, "old-account");
+        setup.assert_never_joins(Some(institution), Some("Placeholder Bank"), closed);
+    }
+}
+
+#[test]
+fn a_closed_account_of_another_plaid_environment_is_never_joined() {
+    for institution in [Some("bank-a"), None] {
+        let setup = setup();
+        let connection = setup.removed_connection("production", institution);
+        let closed = setup.closed_account(
+            "Placeholder Bank",
+            "0000",
+            Some((connection, "old-account")),
+        );
+        journal_feed(&setup.path, closed, connection, "old-account");
+        setup.assert_never_joins(institution, Some("Placeholder Bank"), closed);
+    }
 }
 
 #[test]
