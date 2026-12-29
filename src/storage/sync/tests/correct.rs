@@ -8533,10 +8533,10 @@ impl Story {
         let mut at = sources.clone();
         let mut swapped = BTreeSet::new();
         for (gone, (facts, _)) in shown.iter().filter(|(source, _)| !sources[*source].1) {
-            let equal = |(came, (now, _)): &(&Source, &((AccountId, i64, String), Option<i64>))| {
+            let mut equal = back.iter().filter(|(came, (now, _))| {
                 came.0 == gone.0 && !shown.contains_key(*came) && now == facts
-            };
-            if let Some(came) = back.iter().find(equal).map(|(came, _)| came.clone())
+            });
+            if let Some(came) = equal.next().map(|(came, _)| came.clone())
                 && let Some(there) = back.remove(&came)
             {
                 back.insert(gone.clone(), there);
