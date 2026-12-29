@@ -209,7 +209,7 @@ impl Bank {
 }
 
 /// The bank of `connection`.
-pub(super) fn bank_of(conn: &Connection, connection: ConnectionId) -> Result<Bank, StorageError> {
+fn bank_of(conn: &Connection, connection: ConnectionId) -> Result<Bank, StorageError> {
     conn.query_row(
         "SELECT environment, provider_institution, removed_at IS NOT NULL FROM provider_connections WHERE id = ?1",
         params![connection.0],
