@@ -3,6 +3,7 @@
 mod correct;
 pub(crate) use correct::BankAccount;
 
+use super::accounts::BANK_ACCOUNT;
 use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
 use super::refusals::{self, NewRefusal, Resolution};
 use super::rules::Setter;
@@ -14,7 +15,7 @@ use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Each posted transaction of account `?1`, with amount `?2` on posted date `?3`, that is not marked as a duplicate, with its category and each live link to it, or one row without a link when no source links it live.
 pub(super) const MATCH: &str = "SELECT links.id, links.provider_connection_id, links.provider_account, links.source_identifier,
@@ -692,7 +693,39 @@ struct Held {
     facts: Facts,
 }
 
+/// A purchase the bank withdrew, as it was before, and whether a live feed reported it.
+struct Withdrawn {
+    held: Held,
+    live_feed: bool,
+}
+
+/// The transaction a name was on before the link `later`, the first one of a later name, and its facts as they are now.
+struct OwnPlace {
+    later: LinkId,
+    transaction: TransactionId,
+    provider_account: String,
+    facts: Facts,
+}
+
+/// What the bank said last of the purchases that one update can leave behind when it withdraws `withdrawn`: for each name its facts, or `None` when the bank withdrew it. It is read from the journal once for all of them, when the first one needs it, as it stood in the batch `until`.
+struct Words<'a> {
+    withdrawn: &'a [&'a str],
+    until: i64,
+    read: Option<BTreeMap<String, Option<Facts>>>,
+}
+
+impl<'a> Words<'a> {
+    fn of(withdrawn: &'a [&'a str], until: i64) -> Self {
+        Self {
+            withdrawn,
+            until,
+            read: None,
+        }
+    }
+}
+
 /// A provider link: the feed it names and the identifier it holds.
+#[derive(Clone)]
 struct ProviderLink {
     link: LinkId,
     connection: ConnectionId,
@@ -789,10 +822,13 @@ impl Journal<'_> {
         }
         let withdrawn = changes.removed.iter();
         let withdrawn = withdrawn.map(|removed| removed.transaction_id.as_str());
-        for identifier in self.later_names_first(connection, withdrawn)? {
-            if let Some(purchase) = self.withdraw(connection, identifier)? {
+        let withdrawn = self.later_names_first(connection, withdrawn)?;
+        let mut words = Words::of(&withdrawn, self.batch.0);
+        for identifier in &withdrawn {
+            if let Some(ended) = self.withdraw(connection, identifier)? {
                 applied.removed += 1;
-                changed.insert(purchase);
+                changed.insert(ended.held.facts.purchase());
+                self.restate_names(connection, identifier, &ended, &mut words, &mut changed)?;
             } else {
                 self.note_withdrawal(connection, identifier)?;
             }
@@ -948,7 +984,21 @@ impl Journal<'_> {
         let same =
             held.facts.purchase() == reported.purchase() && held.facts.state == reported.state;
         changed.insert(held.facts.purchase());
-        let transaction = self.report(feed, identifier, held, reported, applied)?;
+        let restated = if returned {
+            self.restated_with(feed.connection, identifier, &held)?
+        } else {
+            Vec::new()
+        };
+        for (link, _, purchase) in &restated {
+            self.end(link.link)?;
+            changed.insert(purchase.clone());
+        }
+        let newest = self.newest_link()?;
+        let along = restated.iter().map(|(link, ..)| link.clone()).collect();
+        let transaction = self.report(feed, identifier, held, along, reported, applied)?;
+        for (link, left, _) in &restated {
+            self.carry_along(link.link, *left, transaction, newest)?;
+        }
         // A purchase that leaves an equal one is a second purchase, so the rules see it as new.
         let anew = returned || (same && transaction != left);
         Ok((transaction, anew))
@@ -1001,12 +1051,12 @@ impl Journal<'_> {
             .optional()?)
     }
 
-    /// Ends the bank's report of the purchase the connection links live under `identifier`, which the update removed, and, when a live feed reported it, every older report that goes along with it (ADR-0006 decision 11, ADR-0013 decision 13). A withdrawal by an ended feed ends only that feed's report. Returns the purchase, or `None` when no link was live.
+    /// Ends the bank's report of the purchase the connection links live under `identifier`, which the update removed, and, when a live feed reported it, every older report that goes along with it (ADR-0006 decision 11, ADR-0013 decision 13). A withdrawal by an ended feed ends only that feed's report. Returns the purchase as it was, or `None` when no link was live.
     fn withdraw(
         &mut self,
         connection: ConnectionId,
         identifier: &str,
-    ) -> Result<Option<Purchase>, StorageError> {
+    ) -> Result<Option<Withdrawn>, StorageError> {
         let Some(held) = self
             .held(connection, None, identifier)?
             .filter(|held| held.removed_at.is_none())
@@ -1027,7 +1077,281 @@ impl Journal<'_> {
         )?;
         let decided = live_feed.then_some(held.transaction);
         self.end_reports(connection, identifier, held.link, decided)?;
-        Ok(Some(held.facts.purchase()))
+        Ok(Some(Withdrawn { held, live_feed }))
+    }
+
+    /// Gives each earlier name of `identifier` that the withdrawal by an ended feed left on the transaction of `withdrawn` what the bank said of that name last: it went along with `identifier`, also to facts that the bank never reported for it (ADR-0006 decision 14). It is matched like a new report, or ends when the bank withdrew it too. An earlier name of a name that stays there goes along with that one.
+    fn restate_names(
+        &mut self,
+        connection: ConnectionId,
+        identifier: &str,
+        withdrawn: &Withdrawn,
+        words: &mut Words<'_>,
+        changed: &mut BTreeSet<Purchase>,
+    ) -> Result<(), StorageError> {
+        if withdrawn.live_feed {
+            return Ok(());
+        }
+        let held = &withdrawn.held;
+        let mut along = BTreeSet::new();
+        for (link, name) in self.names_on(connection, held.transaction)? {
+            if along.contains(&link) {
+                continue;
+            }
+            let reports = self.reports_of(connection, &name, Some(held.transaction))?;
+            along.extend(reports.iter().map(|report| report.link));
+            if !self.earlier_name(connection, &name, identifier)?
+                || !self.was_elsewhere(connection, &name, held.transaction)?
+            {
+                continue;
+            }
+            if words.read.is_none() {
+                words.read = Some(self.last_words(connection, words)?);
+            }
+            let Some(word) = words.read.as_ref().and_then(|read| read.get(&name)) else {
+                continue;
+            };
+            if word.as_ref().is_some_and(|word| {
+                word.purchase() == held.facts.purchase() && word.state == held.facts.state
+            }) {
+                continue;
+            }
+            for report in &reports {
+                self.end_with(report.link, held.link)?;
+            }
+            if let (Some(word), Some((first, older))) = (word, reports.split_first()) {
+                let newest = self.newest_link()?;
+                let applied = &mut Applied::default();
+                let transaction = self.put(first.feed(), &name, older, word, applied)?;
+                changed.insert(word.purchase());
+                self.carry_along(first.link, held.transaction, transaction, newest)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `connection` ever linked `name` to another transaction than `transaction`, or a withdrawal ever ended it, so that it can be on other facts than the bank's last word. Any other name needs no look into the journal.
+    fn was_elsewhere(
+        &self,
+        connection: ConnectionId,
+        name: &str,
+        transaction: TransactionId,
+    ) -> Result<bool, StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM transaction_links
+                 WHERE provider_connection_id = ?1 AND source_identifier = ?2
+                     AND (transaction_id <> ?3 OR ended_by_link_id IS NOT NULL)
+             )",
+            params![connection.0, name, transaction.0],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Reads what the bank said last of each name on the transactions of `words.withdrawn`. The bank says nothing more of a name once a later one is there, except that it is gone. So its last word is what the transaction it was on held just before the first link of a later name that ever shared a transaction with it, in the account that its feed belongs to now. The journal tells what changed on that transaction since, and is read once for all names, because no index finds the entries of one transaction.
+    fn last_words(
+        &self,
+        connection: ConnectionId,
+        words: &Words<'_>,
+    ) -> Result<BTreeMap<String, Option<Facts>>, StorageError> {
+        let mut own = BTreeMap::new();
+        for identifier in words.withdrawn {
+            let Some(held) = self.held(connection, None, identifier)? else {
+                continue;
+            };
+            for (_, name) in self.names_on(connection, held.transaction)? {
+                if !own.contains_key(&name)
+                    && let Some(place) = self.own_place(connection, &name)?
+                {
+                    own.insert(name, place);
+                }
+            }
+        }
+        let list = |values: Vec<i64>| json!(values).to_string();
+        let mut statement = self.tx.prepare(
+            "SELECT id, field, old_value, account_id, transaction_id, transaction_link_id,
+                 (SELECT source_identifier FROM transaction_links WHERE id = transaction_link_id),
+                 field = 'withdrawn' OR (SELECT source_identifier FROM transaction_links WHERE id = new_value)
+                     = (SELECT source_identifier FROM transaction_links WHERE id = transaction_link_id),
+                 json_extract(new_value, '$.provider_account')
+             FROM journal_entries
+             WHERE (field IS NULL AND transaction_link_id IN (SELECT value FROM json_each(?1)))
+                 OR (field IN ('account', 'amount', 'posted_date', 'authorized_date', 'description', 'state')
+                     AND transaction_id IN (SELECT value FROM json_each(?2)))
+                 OR (field IN ('ended_by', 'withdrawn') AND batch_id <= ?3 AND transaction_link_id IN (
+                     SELECT id FROM transaction_links
+                     WHERE provider_connection_id = ?4 AND source_identifier IN (SELECT value FROM json_each(?5))
+                 ))
+                 OR (field = ?6 AND json_extract(new_value, '$.provider_connection') = ?4)
+             ORDER BY id",
+        )?;
+        let mut rows = statement.query(params![
+            list(own.values().map(|place| place.later.0).collect()),
+            list(own.values().map(|place| place.transaction.0).collect()),
+            words.until,
+            connection.0,
+            json!(own.keys().collect::<Vec<_>>()).to_string(),
+            BANK_ACCOUNT,
+        ])?;
+        let mut linked: HashMap<i64, i64> = HashMap::new();
+        let mut changes: HashMap<i64, Vec<(i64, String, serde_json::Value)>> = HashMap::new();
+        let mut withdrawn: HashMap<String, i64> = HashMap::new();
+        let mut accounts: HashMap<String, i64> = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let entry: i64 = row.get(0)?;
+            match row.get::<_, Option<String>>(1)?.as_deref() {
+                None => {
+                    linked.insert(row.get(5)?, entry);
+                }
+                Some(BANK_ACCOUNT) => {
+                    accounts.insert(row.get(8)?, row.get(3)?);
+                }
+                Some("ended_by" | "withdrawn") => {
+                    if row.get::<_, Option<bool>>(7)? == Some(true) {
+                        withdrawn.insert(row.get(6)?, entry);
+                    }
+                }
+                Some(field) => {
+                    let old: Option<String> = row.get(2)?;
+                    let old = serde_json::from_str(old.as_deref().unwrap_or("null"))
+                        .map_err(|error| StorageError::Internal(Box::new(error)))?;
+                    let changed = changes.entry(row.get(4)?).or_default();
+                    changed.push((entry, field.to_owned(), old));
+                }
+            }
+        }
+        let mut read = BTreeMap::new();
+        for (name, place) in own {
+            let since = linked.get(&place.later.0).copied().unwrap_or_default();
+            if withdrawn.get(&name).is_some_and(|entry| *entry > since) {
+                read.insert(name, None);
+                continue;
+            }
+            let mut row = place.facts.row();
+            let changes = changes.get(&place.transaction.0).into_iter().flatten();
+            for (_, field, old) in changes.rev().take_while(|(entry, ..)| *entry > since) {
+                row[field] = old.clone();
+            }
+            let account = accounts.get(&place.provider_account).copied();
+            let account = account
+                .or(row["account"].as_i64())
+                .unwrap_or(place.facts.account);
+            let facts = correct::facts(&row)?;
+            read.insert(name, Some(Facts { account, ..facts }));
+        }
+        Ok(read)
+    }
+
+    /// Where `connection` had `name` before a later name of it came to a transaction it was on, or `None` when none did. `CROSS JOIN` makes SQLite start from the reports of `name`, not from every report of the connection.
+    fn own_place(
+        &self,
+        connection: ConnectionId,
+        name: &str,
+    ) -> Result<Option<OwnPlace>, StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT other.source_identifier, (
+                 SELECT min(first.id) FROM transaction_links AS first
+                 WHERE first.provider_connection_id = ?1 AND first.source_identifier = other.source_identifier
+             ) AS first
+             FROM transaction_links AS named CROSS JOIN transaction_links AS other
+                 ON other.transaction_id = named.transaction_id AND other.provider_connection_id = ?1
+             WHERE named.provider_connection_id = ?1 AND named.source_identifier = ?2 AND other.source_identifier <> ?2
+             GROUP BY other.source_identifier ORDER BY first",
+        )?;
+        let mut others = statement.query(params![connection.0, name])?;
+        while let Some(other) = others.next()? {
+            if !self.earlier_name(connection, name, &other.get::<_, String>(0)?)? {
+                continue;
+            }
+            let later = LinkId(other.get(1)?);
+            return Ok(self
+                .tx
+                .query_row(
+                    "SELECT transaction_id, provider_account, account_id, amount, posted_date, authorized_date, description, state
+                     FROM transaction_links JOIN transactions ON transactions.id = transaction_id
+                     WHERE provider_connection_id = ?1 AND source_identifier = ?2 AND transaction_links.id < ?3
+                     ORDER BY transaction_links.id DESC LIMIT 1",
+                    params![connection.0, name, later.0],
+                    |row| {
+                        Ok(OwnPlace {
+                            later,
+                            transaction: TransactionId(row.get(0)?),
+                            provider_account: row.get(1)?,
+                            facts: Facts {
+                                account: row.get(2)?,
+                                amount: row.get(3)?,
+                                posted_date: row.get(4)?,
+                                authorized_date: row.get(5)?,
+                                description: row.get(6)?,
+                                state: state(&row.get::<_, String>(7)?)?,
+                            },
+                        })
+                    },
+                )
+                .optional()?);
+        }
+        Ok(None)
+    }
+
+    /// The live links of `connection` to `transaction`, each with its identifier, the latest name first.
+    fn names_on(
+        &self,
+        connection: ConnectionId,
+        transaction: TransactionId,
+    ) -> Result<Vec<(LinkId, String)>, StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT links.id, links.source_identifier FROM transaction_links AS links
+             WHERE links.transaction_id = ?1 AND links.provider_connection_id = ?2 AND links.removed_at IS NULL
+             ORDER BY (
+                 SELECT min(first.id) FROM transaction_links AS first
+                 WHERE first.provider_connection_id = ?2 AND first.source_identifier = links.source_identifier
+             ) DESC, links.id",
+        )?;
+        let rows = statement.query_map(params![transaction.0, connection.0], |row| {
+            Ok((LinkId(row.get(0)?), row.get(1)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The live links of the names that the withdrawal of `held`, the report under `identifier`, gave back what the bank had said of them, each with its transaction. They go along with `identifier` again when the bank sends it again (ADR-0006 decision 14), except a name that the bank sent since and that is another purchase then.
+    fn restated_with(
+        &self,
+        connection: ConnectionId,
+        identifier: &str,
+        held: &Held,
+    ) -> Result<Vec<(ProviderLink, TransactionId, Purchase)>, StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT links.id, links.provider_connection_id, links.provider_account, links.source_identifier,
+                 transactions.id, account_id, amount, posted_date
+             FROM transaction_links AS ended
+             JOIN transaction_links AS links ON links.provider_connection_id = ended.provider_connection_id
+                 AND links.source_identifier = ended.source_identifier AND links.provider_account = ended.provider_account
+             JOIN transactions ON transactions.id = links.transaction_id
+             WHERE ended.ended_by_link_id = ?1 AND ended.removed_at = ?2 AND links.id > ended.id AND links.removed_at IS NULL
+             ORDER BY links.id",
+        )?;
+        let rows = statement.query_map(params![held.link.0, held.removed_at], |row| {
+            let purchase = Purchase {
+                account: row.get(5)?,
+                amount: row.get(6)?,
+                posted_date: row.get(7)?,
+            };
+            Ok((
+                ProviderLink::stored(row)?,
+                TransactionId(row.get(4)?),
+                purchase,
+            ))
+        })?;
+        let mut along = Vec::new();
+        for row in rows {
+            let (link, transaction, purchase) = row?;
+            if link.connection != connection
+                || self.earlier_name(connection, &link.identifier, identifier)?
+            {
+                along.push((link, transaction, purchase));
+            }
+        }
+        Ok(along)
     }
 
     /// Journals that the bank withdrew `identifier` itself, when the withdrawal of another name had ended its report: nothing changes, and a correction repeats only what the bank said (ADR-0006 decision 14).
@@ -1082,29 +1406,35 @@ impl Journal<'_> {
         decided: Option<TransactionId>,
     ) -> Result<(), StorageError> {
         for report in self.reports_of(connection, identifier, decided)? {
-            self.end(report.link)?;
-            self.tx.execute(
-                "UPDATE transaction_links SET ended_by_link_id = ?1 WHERE id = ?2",
-                params![withdrawn.0, report.link.0],
-            )?;
-            self.record(
-                Record::TransactionLink(report.link),
-                Some("ended_by"),
-                None,
-                Some(&json!(withdrawn.0)),
-            )?;
+            self.end_with(report.link, withdrawn)?;
         }
         Ok(())
     }
 
+    /// Ends `link`, and stores on it that the withdrawal of `withdrawn` ended it.
+    fn end_with(&mut self, link: LinkId, withdrawn: LinkId) -> Result<(), StorageError> {
+        self.end(link)?;
+        self.tx.execute(
+            "UPDATE transaction_links SET ended_by_link_id = ?1 WHERE id = ?2",
+            params![withdrawn.0, link.0],
+        )?;
+        self.record(
+            Record::TransactionLink(link),
+            Some("ended_by"),
+            None,
+            Some(&json!(withdrawn.0)),
+        )
+    }
+
     /// Applies `reported`, which `feed` sends under `identifier`, to a purchase the connection already supplied, as `held` found it, and returns the transaction that holds the purchase after it.
     ///
-    /// The transaction itself takes the new facts when no other source ever linked it, or when they name the same purchase and `feed` does not report it under another identifier. A purchase the bank removed and sends again first goes to another counted copy it matches (ADR-0006 decision 6). Otherwise it is never rewritten: this purchase leaves it, together with its older reports, and arrives as a newly reported one would (ADR-0006 decision 14), with the category of the transaction it left unless an equal purchase stays counted there. A purchase the bank removed and sends again brings back the older reports that ended with it.
+    /// The transaction itself takes the new facts when no other source ever linked it, or when they name the same purchase and `feed` does not report it under another identifier. A purchase the bank removed and sends again first goes to another counted copy it matches (ADR-0006 decision 6). Otherwise it is never rewritten: this purchase leaves it, together with its older reports, and arrives as a newly reported one would (ADR-0006 decision 14), with the category of the transaction it left unless an equal purchase stays counted there. A purchase the bank removed and sends again brings back the older reports that ended with it, and those of `along`.
     fn report(
         &mut self,
         feed: Feed<'_>,
         identifier: &str,
         held: Held,
+        along: Vec<ProviderLink>,
         reported: &Facts,
         applied: &mut Applied,
     ) -> Result<TransactionId, StorageError> {
@@ -1113,7 +1443,8 @@ impl Journal<'_> {
             held.facts.purchase() == reported.purchase() && held.facts.state == reported.state;
         let alone = !self.linked_otherwise(feed.connection, identifier, left)?;
         let (mut older, stays) = if held.removed_at.is_some() {
-            let older = self.ended_with(feed, identifier, &held)?;
+            let mut older = self.ended_with(feed, identifier, &held)?;
+            older.extend(along);
             let mut taken = self.has_live_link(feed, left)?;
             for link in &older {
                 taken |= self.has_live_link(link.feed(), left)?;
@@ -1825,6 +2156,39 @@ impl Journal<'_> {
         )?;
         if held.is_none() {
             self.set_category(to, category, set_by, Some(from))?;
+        }
+        Ok(())
+    }
+
+    /// Carries the category of `from`, once nothing reports it, to `to`, where the purchase that `link` reported on `from` is now. A category that was set on `from` while the purchase was there also replaces the one `to` holds from before, unless a report not newer than the link `newest` counts `to` already.
+    fn carry_along(
+        &mut self,
+        link: LinkId,
+        from: TransactionId,
+        to: TransactionId,
+        newest: i64,
+    ) -> Result<(), StorageError> {
+        if self.removed_then.is_some() || from == to || self.counted(from)? {
+            return Ok(());
+        }
+        let category = self.category_of(from)?;
+        let held = self.category_of(to)?;
+        if category.is_none() || held.is_none() || category == held {
+            return self.carry(from, category, to);
+        }
+        let set_there: bool = self.tx.query_row(
+            "SELECT NOT EXISTS (
+                 SELECT 1 FROM transaction_links WHERE transaction_id = ?3 AND removed_at IS NULL AND id <= ?4
+             ) AND EXISTS (
+                 SELECT 1 FROM journal_entries
+                 WHERE transaction_id = ?1 AND field = 'category'
+                     AND batch_id > (SELECT batch_id FROM journal_entries WHERE transaction_link_id = ?2 AND field IS NULL)
+             )",
+            params![from.0, link.0, to.0, newest],
+            |row| row.get(0),
+        )?;
+        if set_there {
+            self.put_category(to, held, category, Some(from))?;
         }
         Ok(())
     }

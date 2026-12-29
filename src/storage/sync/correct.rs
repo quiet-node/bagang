@@ -1,6 +1,8 @@
 //! The owner's correction of which stored account a bank's account belongs to (issue #329). A feed moves to another account, and what the feeds said of each purchase that this concerns is said again, in the order the journal holds it, so the purchases are the ones the right answer would have given from the start (ADR-0013 decision 5). Nothing is asked from the bank.
 
-use super::{Applied, ConnectionId, Facts, Feed, Held, LinkId, Purchase, TransactionId, state};
+use super::{
+    Applied, ConnectionId, Facts, Feed, Held, LinkId, Purchase, TransactionId, Words, state,
+};
 use crate::storage::accounts::{BANK_ACCOUNT, accounts_of_bank};
 use crate::storage::journal::{Journal, Operation};
 use crate::storage::rules::Setter;
@@ -777,7 +779,7 @@ fn feed_of(connection: &Value, account: &Value) -> Option<FeedKey> {
 }
 
 /// The bank facts that the journal holds as `row`, of no account: the feed decides that.
-fn facts(row: &Value) -> Result<Facts, StorageError> {
+pub(super) fn facts(row: &Value) -> Result<Facts, StorageError> {
     let text = |field: &str| row[field].as_str().map(str::to_owned);
     let (Some(amount), Some(posted_date), Some(description), Some(name)) = (
         row["amount"].as_i64(),
@@ -1082,9 +1084,12 @@ impl Journal<'_> {
             .iter()
             .filter(|(.., statement)| statement.gone)
             .map(|(.., statement)| statement.reported.1.as_str());
-        for identifier in self.later_names_first(connection, withdrawn)? {
-            if let Some(purchase) = self.withdraw(connection, identifier)? {
-                changed.insert(purchase);
+        let withdrawn = self.later_names_first(connection, withdrawn)?;
+        let mut words = Words::of(&withdrawn, sync[0].2.batch);
+        for identifier in &withdrawn {
+            if let Some(ended) = self.withdraw(connection, identifier)? {
+                changed.insert(ended.held.facts.purchase());
+                self.restate_names(connection, identifier, &ended, &mut words, &mut changed)?;
             }
         }
         for (feed, account, statement) in sync {
@@ -1380,7 +1385,7 @@ impl Journal<'_> {
     }
 
     /// The identifier of the newest link.
-    fn newest_link(&self) -> Result<i64, StorageError> {
+    pub(super) fn newest_link(&self) -> Result<i64, StorageError> {
         Ok(self.tx.query_row(
             "SELECT coalesce(max(id), 0) FROM transaction_links",
             [],
