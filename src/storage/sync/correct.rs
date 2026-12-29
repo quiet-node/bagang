@@ -1,5 +1,7 @@
 //! The owner's correction of which stored account a bank's account belongs to (issue #329). A feed moves to another account, and what the feeds said of each purchase that this concerns is said again, in the order the journal holds it, so the purchases are the ones the right answer would have given from the start (ADR-0013 decision 5). Nothing is asked from the bank.
 
+mod reports;
+
 use super::{Applied, ConnectionId, Facts, Feed, Held, LinkId, Purchase, TransactionId, state};
 use crate::storage::accounts::{BANK_ACCOUNT, Bank, accounts_of_bank};
 use crate::storage::journal::{Journal, Operation};
@@ -10,6 +12,10 @@ use crate::storage::{Account, AccountId, CategoryId, Reader, StorageError};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(test)]
+pub(super) use reports::REPORTS_READ;
+use reports::Reports;
 
 /// One account a bank reports, the stored account it belongs to, and the stored accounts it may belong to instead.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -167,7 +173,7 @@ struct Step {
     operation: String,
     time: i64,
     /// Each report whose link was made or ended, with its place before the batch.
-    before: BTreeMap<Reported, Option<i64>>,
+    before: Reports,
     /// Each ended report, with the account that held its transaction then.
     left: BTreeMap<Reported, Option<i64>>,
     /// Whether the bank itself withdrew each ended report, or another name of its purchase. Entries from before upgrade step 24 do not tell.
@@ -182,21 +188,7 @@ struct Step {
     removed: Option<ConnectionId>,
 }
 
-#[cfg(test)]
-thread_local! {
-    /// How many reports [`Step::reports`] gave on this thread.
-    pub(super) static REPORTS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
 impl Step {
-    /// Each report whose link was made or ended, in their order, with its place before the batch.
-    fn reports(&self) -> impl Iterator<Item = (&Reported, Option<i64>)> {
-        let reports = self.before.iter().map(|(reported, left)| (reported, *left));
-        #[cfg(test)]
-        let reports = reports.inspect(|_| REPORTS_READ.set(REPORTS_READ.get() + 1));
-        reports
-    }
-
     /// Whether the batch corrected an account.
     fn corrects(&self) -> bool {
         self.operation == Operation::CorrectAccount.name()
@@ -375,7 +367,7 @@ impl History {
             reports.insert(reported.clone());
             self.live.insert(reported.clone(), transaction)
         };
-        step.before.entry(reported).or_insert(before);
+        step.before.note(reported, before);
     }
 
     /// Reads the entry of a link whose name the bank withdrew after the withdrawal of another one had ended it.
@@ -466,7 +458,11 @@ impl History {
         if step.operation != Operation::ProviderSync.name() {
             return Ok(());
         }
-        let mut touched: BTreeSet<Reported> = step.before.keys().cloned().collect();
+        let mut touched: BTreeSet<Reported> = step
+            .before
+            .iter()
+            .map(|(reported, _)| reported.clone())
+            .collect();
         touched.extend(step.left.keys().cloned());
         for transaction in &step.changed {
             touched.extend(self.reports.get(transaction).into_iter().flatten().cloned());
@@ -533,14 +529,14 @@ impl History {
     fn note_categories(&mut self, step: &Step) {
         // The withdrawn report whose place a new one on each transaction takes: the last one there, in the order of the reports.
         let mut withdrawn = BTreeMap::new();
-        for (other, left) in step.reports() {
+        for (other, left) in step.before.iter() {
             if let Some(left) = left
                 && !self.live.contains_key(other)
             {
                 withdrawn.insert(left, other);
             }
         }
-        let new = step.reports().filter(|(_, left)| left.is_none());
+        let new = step.before.iter().filter(|(_, left)| left.is_none());
         for (reported, _) in new {
             let Some(now) = self.live.get(reported).copied() else {
                 continue;

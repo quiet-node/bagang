@@ -3362,7 +3362,7 @@ fn a_purchase_sent_in_the_sync_that_withdraws_another_one_has_none_of_its_catego
     assert_eq!(setup.category(wrong, 500), Some(copies.rent.0));
 }
 
-/// The first sync of a bank brings its whole history as one batch. The journal is read with one or two looks at each report of a batch, however many a batch has, for each sync that sends new purchases, also when it withdraws as many.
+/// The first sync of a bank brings its whole history as one batch. The journal reads the reports of a batch a fixed number of times, however many the batch has, also when a sync withdraws as many purchases as it sends.
 #[test]
 fn the_journal_is_read_in_proportion_to_the_reports_of_a_batch() {
     let read = [20, 200].map(|count: i64| {
