@@ -3572,6 +3572,100 @@ async fn a_connect_whose_exchange_plaid_refuses_at_the_trial_limit_ends_for_good
 }
 
 #[tokio::test]
+async fn a_late_public_token_refused_at_the_trial_limit_replaces_the_code_of_the_ended_sign_in() {
+    for ending in endings() {
+        let (captured, _guard) = capture();
+        let setup = setup();
+        let session = setup.stored(LATER).await;
+        end_at_plaid(&setup, session.clone(), ending).await;
+        let fake = serve(vec![
+            connected(),
+            at_trial_limit(),
+            // Served only if the refused exchange were tried again.
+            connected(),
+            exchanged(),
+        ])
+        .await;
+        let watcher = setup.watcher(&fake);
+        watcher.resume().await;
+        until_settled(&setup).await;
+        tokio::time::sleep(EVERY * 10).await;
+        watcher.stop().await;
+        assert_eq!(
+            paths(fake),
+            ["/link/token/get", "/item/public_token/exchange"]
+        );
+        let answer = answer(&setup, &session).await;
+        assert_eq!(answer["state"], "cancelled");
+        assert_eq!(answer["error_code"], "TRIAL_CONNECTION_LIMIT");
+        setup.asks_nothing_after_a_start().await;
+        let logged = captured.text();
+        for text in [logged, answer.to_string()] {
+            assert!(!text.contains("sentinel"), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_at_the_trial_limit_leaves_a_replaced_sign_in_as_it_is() {
+    let setup = setup();
+    let session = setup.stored(LATER).await;
+    let [_, finished_without_a_token] = endings();
+    end_at_plaid(&setup, session.clone(), finished_without_a_token).await;
+    setup.replace_sign_in();
+    let fake = serve(vec![connected(), at_trial_limit()]).await;
+    let watcher = setup.watcher(&fake);
+    watcher.watch(session.clone());
+    calls(&fake, 2).await;
+    tokio::time::sleep(EVERY * 10).await;
+    watcher.stop().await;
+    assert_eq!(
+        answer(&setup, &session).await["error_code"],
+        "NO_PUBLIC_TOKEN"
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_at_the_trial_limit_gives_no_code_to_a_sign_in_a_restore_cancelled() {
+    let setup = setup();
+    let session = setup.stored(LATER).await;
+    let saved = setup.saved().await;
+    let [_, finished_without_a_token] = endings();
+    end_at_plaid(&setup, session.clone(), finished_without_a_token).await;
+    // The backup holds the sign-in as waiting, so the restore cancels it, with no code.
+    setup.restored(&saved).await;
+    let fake = serve(vec![connected(), at_trial_limit()]).await;
+    let watcher = setup.watcher(&fake);
+    watcher.resume().await;
+    calls(&fake, 2).await;
+    tokio::time::sleep(EVERY * 10).await;
+    watcher.stop().await;
+    assert!(answer(&setup, &session).await["error_code"].is_null());
+}
+
+#[tokio::test]
+async fn a_refused_public_token_of_a_replaced_sign_in_is_not_logged_as_a_cancel() {
+    let (captured, _guard) = capture();
+    let setup = setup();
+    let session = setup.stored(LATER).await;
+    setup.replace_sign_in();
+    let fake = serve(vec![
+        connected(),
+        Reply::status(400, fixture("error_invalid_public_token.json")),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    watcher.watch(session);
+    calls(&fake, 2).await;
+    tokio::time::sleep(EVERY * 10).await;
+    watcher.stop().await;
+    let logged = captured.text();
+    assert!(logged.contains("cancelled or replaced"), "{logged}");
+    assert!(logged.contains("may still hold"), "{logged}");
+    assert!(!logged.contains("sentinel"), "{logged}");
+}
+
+#[tokio::test]
 async fn a_finished_connect_whose_exchange_plaid_rate_limits_otherwise_is_exchanged_again() {
     for body in [
         fixture("error_rate_limit.json"),
