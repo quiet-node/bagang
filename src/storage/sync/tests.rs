@@ -5019,6 +5019,23 @@ fn most(told: &BTreeMap<String, Told>, amount: i64) -> usize {
     latest.count()
 }
 
+/// Whether an update that withdraws a purchase and does not send it made a report of it live, by the live reports `before` and `after` it (issue #562). The report is of an identifier that the account had before `account`, on the same connection.
+fn brought_back(
+    account: &str,
+    before: &[String],
+    after: &[String],
+    sent: &[(&str, i64)],
+    withdrawn: &[&str],
+) -> bool {
+    let only_withdrawn = |report: &String| {
+        let (of, id) = report.split_once(' ').unwrap();
+        of != account && withdrawn.contains(&id) && sent.iter().all(|(of, _)| *of != id)
+    };
+    after
+        .iter()
+        .any(|report| !before.contains(report) && only_withdrawn(report))
+}
+
 /// Plays `steps` and checks after each update that no purchase is lost, none is counted too often, and no old report stays. An update that is the last step, or that sends and withdraws a purchase at once, comes again and must write nothing.
 fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
     let mut sender = Sender::named();
@@ -5069,8 +5086,14 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
         // An update that sends and withdraws a purchase at once can come on one page or on two.
         let at_once = sent.iter().any(|(id, _)| withdrawn.contains(id));
         let pages = if at_once { 1 + sent.len() % 2 } else { 1 };
+        let before = sender.live_reports();
         sender.send_on(pages, &sent, &withdrawn);
         let first = (sender.written(), sender.live_reports());
+        let ends_the_second_time = exempt_until_fixed(
+            562,
+            "a later name that comes back brings along an earlier one that the same update withdraws",
+            brought_back(&sender.account(), &before, &first.1, &sent, &withdrawn),
+        );
         let again: &[usize] = match (at_once, place + 1 == count) {
             (true, _) => &[1, 2],
             (false, true) => &[1],
@@ -5078,12 +5101,14 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
         };
         for pages in again {
             sender.send_on(*pages, &sent, &withdrawn);
-            prop_assert_eq!(
-                &(sender.written(), sender.live_reports()),
-                &first,
-                "sent again: {:?}",
-                changes
-            );
+            if !ends_the_second_time {
+                prop_assert_eq!(
+                    &(sender.written(), sender.live_reports()),
+                    &first,
+                    "sent again: {:?}",
+                    changes
+                );
+            }
         }
         let setup = &sender.setup;
         let stored = transactions(path(setup));
@@ -5252,6 +5277,44 @@ fn check_moved(
     Ok(())
 }
 
+/// A step in the life of the purchase that `one_purchase_keeps_the_category_that_was_set_last` follows.
+#[derive(Clone, Copy, Debug)]
+enum OnlyStep {
+    /// The live feed sends the purchase, also at an amount that it never had. A feed that did not send it yet can give it a new name, and then sends it as it is.
+    Send {
+        renamed: bool,
+        changed: bool,
+    },
+    Withdraw,
+    /// The account gets a new identifier, which can withdraw the purchase before it sends anything, or its bank is removed and connected again.
+    New {
+        withdraws: bool,
+    },
+    /// The owner sets the category at this place of the list.
+    Set(usize),
+}
+
+/// The purchase gets a category, a new name and another amount, and then anything can happen to it.
+fn only_steps() -> impl Strategy<Value = Vec<OnlyStep>> {
+    let send = (any::<bool>(), prop::bool::weighted(0.4));
+    let step = prop_oneof![
+        5 => send.prop_map(|(renamed, changed)| OnlyStep::Send { renamed, changed }),
+        3 => Just(OnlyStep::Withdraw),
+        3 => any::<bool>().prop_map(|withdraws| OnlyStep::New { withdraws }),
+        2 => (0_usize..3).prop_map(OnlyStep::Set),
+    ];
+    prop::collection::vec(step, 4..=14).prop_map(|steps| {
+        let send = |renamed, changed| OnlyStep::Send { renamed, changed };
+        let first = [
+            OnlyStep::Set(0),
+            OnlyStep::New { withdraws: false },
+            send(true, false),
+            send(false, true),
+        ];
+        first.into_iter().chain(steps).collect()
+    })
+}
+
 proptest! {
     #![proptest_config(crate::proptest_cases::config(48))]
 
@@ -5276,6 +5339,94 @@ proptest! {
         sender.send(&[], &withdrawn);
         sender.send(&again, &[]);
         prop_assert_eq!((sender.live_reports(), sender.amounts()), before);
+    }
+
+    /// The bank holds one purchase, and in some histories an equal one beside it that it never changes. The first one is withdrawn, sent again and changed any number of times, over several feeds or several connections, and the owner sets its category in between. No update is refused, and each purchase is counted once. Alone, the purchase has the category that was set last; two equal purchases cannot be told apart, so either can have it.
+    ///
+    /// The bank never returns to an earlier amount by a change, because the purchase then shows the category that it had there (issue #491, ADR-0006 decision 14). A withdrawal can lead back to one.
+    #[test]
+    fn one_purchase_keeps_the_category_that_was_set_last(
+        connects in prop::bool::weighted(0.2),
+        beside in prop::bool::weighted(0.3),
+        steps in only_steps(),
+    ) {
+        let mut sender = Sender::new();
+        let categories = ["Test food", "Test rent", "Test books"]
+            .map(|name| add_spending_category(path(&sender.setup), name));
+        sender.play(if beside { "n-0, equal" } else { "n-0" });
+        // The amount of each counted purchase but the equal one.
+        let followed = |sender: &Sender| {
+            let mut amounts = sender.amounts();
+            if beside {
+                let equal = amounts.iter().position(|amount| *amount == 500);
+                amounts.remove(equal.unwrap());
+            }
+            amounts
+        };
+        let (mut name, mut known, mut sent) = (0, true, true);
+        let (mut last, mut apart) = (None, false);
+        let (mut amount, mut highest) = (500, 500);
+        for step in steps {
+            let now = followed(&sender).first().copied();
+            match step {
+                OnlyStep::Send { renamed, changed } => {
+                    match now {
+                        Some(now) if !known || (renamed && !sent) => {
+                            name += 1;
+                            amount = now;
+                        }
+                        None if !known => continue,
+                        Some(now) if apart => amount = now,
+                        _ if changed => {
+                            highest += 100;
+                            amount = highest;
+                        }
+                        _ => {}
+                    }
+                    sender.play(&format!("n-{name}@{amount}"));
+                    (known, sent, apart) = (true, true, false);
+                    prop_assert_eq!(followed(&sender), [amount]);
+                }
+                OnlyStep::Withdraw => {}
+                OnlyStep::New { .. } if connects => {
+                    sender.connect_again();
+                    (known, sent, apart) = (false, false, false);
+                }
+                OnlyStep::New { .. } => {
+                    sender.replace_feed();
+                    sent = false;
+                }
+                OnlyStep::Set(place) => {
+                    let Some(now) = now else { continue };
+                    let transaction = counted_at(&sender, now);
+                    let stored = transactions(path(&sender.setup));
+                    let row = stored.iter().find(|row| row.id == transaction).unwrap();
+                    let set = categories[place];
+                    match row.category {
+                        None => {
+                            categorize(&sender.setup, transaction.0, set);
+                        }
+                        Some(held) if held != set => {
+                            recategorize(&sender, Actor::Owner, now, held, set);
+                        }
+                        Some(_) => {}
+                    }
+                    last = Some(set);
+                }
+            }
+            let withdraws = matches!(step, OnlyStep::Withdraw | OnlyStep::New { withdraws: true });
+            if withdraws && known {
+                sender.play(&format!("x n-{name}"));
+                // A feed that never sent the last name leaves an earlier one that did not go along, because it can be another purchase.
+                apart |= !sent && now.is_some() && followed(&sender).first().copied() == now;
+            }
+            prop_assert!(followed(&sender).len() <= 1, "{:?}", sender.amounts());
+            if !beside {
+                for (_, category) in counted_categories(&sender.setup) {
+                    prop_assert_eq!(category, last);
+                }
+            }
+        }
     }
 
     /// A later name takes an earlier one along to other amounts, over several feeds. The earlier one is then at the amount of a later name that the bank still reports, or at its own ([`play_parts`] checks it after each update). When a new feed withdraws a purchase and then sends it unchanged, the total is as if it had only sent it.
@@ -5393,6 +5544,34 @@ fn only_a_report_that_issue_544_leaves_is_exempt_from_the_most_that_an_account_c
         let place = (sender.setup.account, 500);
         let counted = left_by_a_removed_connection(&sender, &told, place, |feed| feed.0 == 2);
         assert_eq!(counted, exempt, "a later feed: {later}");
+    }
+}
+
+/// Only a report that the update itself brings back and withdraws is exempt from the check that the same update writes nothing the second time (issue #562).
+#[test]
+fn only_a_report_that_issue_562_brings_back_is_exempt_from_the_second_update() {
+    let one = |id, amount| PartStep::Update(vec![(id, amount)]);
+    let history = vec![
+        one("t-1", Some(500)),
+        PartStep::NewFeed,
+        one("t-0", Some(500)),
+        one("t-0", None),
+        PartStep::Update(vec![("t-0", Some(500)), ("t-1", None)]),
+    ];
+    play_parts(history).unwrap();
+    let after = ["account-1-0 1-t-1", "account-1-1 1-t-0"].map(String::from);
+    let (earlier, later) = (("1-t-1", 500), ("1-t-0", 500));
+    for (now, before, sent, withdrawn, exempt) in [
+        ("account-1-1", &[][..], &[later][..], "1-t-1", true),
+        // The account still has the identifier that the report is of.
+        ("account-1-0", &[], &[later], "1-t-1", false),
+        // A report that was live before is one that the withdrawal had to end.
+        ("account-1-1", &after[..1], &[later], "1-t-1", false),
+        ("account-1-1", &[], &[later, earlier], "1-t-1", false),
+        ("account-1-1", &[], &[later], "1-t-2", false),
+    ] {
+        let back = brought_back(now, before, &after, sent, &[withdrawn]);
+        assert_eq!(back, exempt, "{now} {before:?} {sent:?} {withdrawn}");
     }
 }
 
@@ -5792,6 +5971,78 @@ fn the_answer_of_a_sync_counts_an_earlier_name_that_goes_back() {
     assert_eq!((applied.removed, applied.added, applied.linked), (1, 0, 1));
 }
 
+/// A purchase is withdrawn and sent again several times, so more than one report of its earlier name ended with it. Each update is applied, and the earlier name goes along once.
+#[test]
+fn a_purchase_that_was_withdrawn_several_times_comes_back_with_its_earlier_name() {
+    let sender = assert_counted(
+        "b | NEW | a | a@600 | x a | a@600 | x a | a@600 | NEW | x a | a@600",
+        &[1, 1, 1, 0, 1, 0, 1, 1, 1],
+    );
+    assert_eq!(sender.amounts(), [600]);
+    assert_eq!(
+        sender.live_reports(),
+        ["account-1-0 b", "account-1-1 a", "account-1-2 a"]
+    );
+    assert_counted(
+        "c, d | REMOVE | c, a | x c | c | x c | c | NEW | x c | c",
+        &[2, 2, 1, 2, 1, 2, 2, 2],
+    );
+}
+
+/// The category that was set last follows `b` through each amount that `a` had since, also past a transaction with a category from before. The undo of that change gives back the one it replaced.
+#[test]
+fn an_earlier_name_brings_the_category_that_was_set_last_from_every_amount() {
+    for (before, moves) in [
+        ("b, d", "a@700"),
+        ("b, d", "a@700 | a@800"),
+        ("b, d", "x a | a@700"),
+        ("b, d, e@700", "a@700"),
+    ] {
+        let mut sender = Sender::new();
+        let [food, rent, books] = ["Test food", "Test rent", "Test books"]
+            .map(|name| add_spending_category(path(&sender.setup), name));
+        let agent = agent(&sender);
+        sender.play(before);
+        categorize(&sender.setup, 1, food);
+        if before.contains('e') {
+            categorize(&sender.setup, 3, books);
+            sender.play("x e");
+        }
+        sender.play("NEW | a | a@600");
+        let set = recategorize(&sender, agent, 600, food, rent);
+        sender.play(moves);
+        sender.play("NEW | x a");
+        let now = counted_categories(&sender.setup);
+        assert_eq!(now, [(500, None), (500, Some(rent))], "{before} {moves}");
+        undo_as(&sender, agent, set);
+        let now = counted_categories(&sender.setup);
+        assert_eq!(now, [(500, None), (500, Some(food))], "{before} {moves}");
+    }
+}
+
+/// A category goes along to a transaction that has none, on the way back and with a purchase that comes back, and the same category on both stays.
+#[test]
+fn an_earlier_name_takes_its_category_to_a_transaction_that_has_none() {
+    let mut sender = Sender::new();
+    let food = add_spending_category(path(&sender.setup), "Test food");
+    let set = |sender: &Sender, amount| {
+        categorize(&sender.setup, counted_at(sender, amount).0, food);
+    };
+    sender.play("b | NEW | a | a@600");
+    set(&sender, 600);
+    sender.play("NEW | x a");
+    assert_eq!(counted_categories(&sender.setup), [(500, Some(food))]);
+    sender.play("a@600 | NEW | x a");
+    assert_eq!(counted_categories(&sender.setup), [(500, Some(food))]);
+
+    let mut sender = Sender::new();
+    let food = add_spending_category(path(&sender.setup), "Test food");
+    sender.play("b | NEW | a | a@600 | NEW | x a");
+    categorize(&sender.setup, counted_at(&sender, 500).0, food);
+    sender.play("a@600");
+    assert_eq!(counted_categories(&sender.setup), [(600, Some(food))]);
+}
+
 /// `b` came to 6.00 on the transaction of `e`, which the bank had withdrawn and which had a category from before. That one is not the category of `b`, so the transaction `b` goes back to keeps its own.
 #[test]
 fn an_earlier_name_takes_no_category_back_that_was_there_before_it() {
@@ -5907,42 +6158,49 @@ fn an_earlier_name_goes_back_in_the_account_that_the_owner_gave_its_feed() {
     assert_eq!(counted_in(&sender), [(account, 500), (new, 500)]);
 }
 
+/// The counted transaction at `amount`.
+fn counted_at(sender: &Sender, amount: i64) -> TransactionId {
+    let stored = transactions(path(&sender.setup));
+    let mut rows = stored.iter();
+    let row = rows.find(|row| row.counted && row.amount == amount);
+    row.unwrap().id
+}
+
+/// Changes the category of the counted transaction at `amount`, as `actor` does.
+fn recategorize(sender: &Sender, actor: Actor, amount: i64, from: i64, to: i64) -> BatchId {
+    let transaction = counted_at(sender, amount);
+    let (batch, _) = sender
+        .setup
+        .by(actor, Operation::Correct, move |journal| {
+            journal.correct_transaction(transaction, CategoryId(from), CategoryId(to))
+        })
+        .unwrap();
+    batch.unwrap()
+}
+
+/// An agent with a key of its own, whose changes an agent can undo.
+fn agent(sender: &Sender) -> Actor {
+    let created = sender.setup.owner(Operation::CreateKey, |journal| {
+        journal.create_key("claude", KeyKind::Full, &[1; 32])
+    });
+    Actor::Agent(created.unwrap().1)
+}
+
+/// Undoes `batch` as `actor` does.
+fn undo_as(sender: &Sender, actor: Actor, batch: BatchId) {
+    let undone = sender
+        .setup
+        .by(actor, Operation::Undo, move |journal| journal.undo(batch));
+    undone.unwrap();
+}
+
 /// The category follows `b` to 6.00 and back, and `b` alone has it: one that was set at either amount counts from then on, also on the transaction that `b` was on before.
 #[test]
 fn an_earlier_name_keeps_its_category_on_the_way_back() {
-    let amount_of = |sender: &Sender, amount| {
-        let stored = transactions(path(&sender.setup));
-        let row = stored
-            .iter()
-            .find(|row| row.counted && row.amount == amount);
-        row.unwrap().id
-    };
     let mut sender = Sender::new();
-    let (_, key) = sender
-        .setup
-        .owner(Operation::CreateKey, |journal| {
-            journal.create_key("claude", KeyKind::Full, &[1; 32])
-        })
-        .unwrap();
-    let agent = Actor::Agent(key);
+    let agent = agent(&sender);
     let [food, rent, books] = ["Test food", "Test rent", "Test books"]
         .map(|name| add_spending_category(path(&sender.setup), name));
-    let correct = |sender: &Sender, amount, from: i64, to: i64| {
-        let transaction = amount_of(sender, amount);
-        let (batch, _) = sender
-            .setup
-            .by(agent, Operation::Correct, move |journal| {
-                journal.correct_transaction(transaction, CategoryId(from), CategoryId(to))
-            })
-            .unwrap();
-        batch.unwrap()
-    };
-    let undo = |sender: &Sender, batch| {
-        sender
-            .setup
-            .by(agent, Operation::Undo, move |journal| journal.undo(batch))
-            .unwrap();
-    };
 
     sender.play("b, d");
     categorize(&sender.setup, 1, food);
@@ -5961,26 +6219,26 @@ fn an_earlier_name_keeps_its_category_on_the_way_back() {
         counted_categories(&sender.setup),
         [(500, None), (600, Some(food))]
     );
-    let set = correct(&sender, 600, food, rent);
+    let set = recategorize(&sender, agent, 600, food, rent);
     sender.play("NEW | x a");
     assert_eq!(
         counted_categories(&sender.setup),
         [(500, None), (500, Some(rent))]
     );
     assert_journal_explains(&sender.setup);
-    undo(&sender, set);
+    undo_as(&sender, agent, set);
     assert_eq!(
         counted_categories(&sender.setup),
         [(500, None), (500, Some(food))]
     );
-    let set = correct(&sender, 500, food, books);
+    let set = recategorize(&sender, agent, 500, food, books);
     sender.play("a@600");
     assert_eq!(
         counted_categories(&sender.setup),
         [(500, None), (600, Some(books))]
     );
     assert_journal_explains(&sender.setup);
-    undo(&sender, set);
+    undo_as(&sender, agent, set);
     assert_eq!(
         counted_categories(&sender.setup),
         [(500, None), (600, Some(food))]

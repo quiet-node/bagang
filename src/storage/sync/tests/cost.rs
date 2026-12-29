@@ -45,7 +45,9 @@ fn withdrawal(size: usize, moved: bool, sorted: bool, entries: usize) -> u64 {
         .unwrap();
         conn.execute(
             "INSERT INTO journal_entries (batch_id, transaction_id, field, new_value)
-             SELECT category_set_by_batch_id, id, 'category', category_id FROM transactions",
+             SELECT category_set_by_batch_id, id, 'category',
+                 json_object('category', category_id, 'set_by', json_object('batch', category_set_by_batch_id))
+             FROM transactions",
             [],
         )
         .unwrap();
