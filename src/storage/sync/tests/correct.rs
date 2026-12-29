@@ -15,6 +15,7 @@ use crate::storage::{
 };
 
 use prop::sample::Index;
+use rusqlite::OptionalExtension;
 
 use std::collections::BTreeSet;
 
@@ -229,29 +230,35 @@ impl Setup {
 
     /// How many entries of the correction `batch` give a transaction the category it has already, and how many name the transaction itself as the one it came from.
     ///
-    /// The same category can become that of another purchase, when its batch or rule set it on another transaction too and it comes from another one than before. Any other entry with the same category changes nothing. Where it came from before is what the last entry with its batch or rule says that is no undo: an undo gives a category back and can leave that out.
-    fn empty_categories(&self, batch: BatchId) -> [i64; 2] {
-        let same = "SELECT count(*) FROM journal_entries AS entry WHERE batch_id = ?1 AND field = 'category'
-             AND json_remove(new_value, '$.carried_from') IS json(old_value)
-             AND (
-                 json_extract(new_value, '$.carried_from') IS (
-                     SELECT json_extract(earlier.new_value, '$.carried_from') FROM journal_entries AS earlier
-                     JOIN batches ON batches.id = earlier.batch_id
-                     WHERE earlier.field = 'category' AND earlier.transaction_id = entry.transaction_id
-                         AND earlier.id < entry.id AND batches.operation <> 'undo'
-                         AND json_extract(earlier.new_value, '$.set_by') = json_extract(entry.new_value, '$.set_by')
-                     ORDER BY earlier.id DESC LIMIT 1
-                 )
-                 OR NOT EXISTS (
-                     SELECT 1 FROM journal_entries AS other
-                     WHERE other.field = 'category' AND other.transaction_id <> entry.transaction_id
-                         AND json_extract(other.new_value, '$.set_by') = json_extract(entry.new_value, '$.set_by')
-                         AND json_extract(other.new_value, '$.carried_from') IS NULL
-                 )
-             )";
-        let own = "SELECT count(*) FROM journal_entries WHERE batch_id = ?1 AND json_extract(new_value, '$.carried_from') = transaction_id";
+    /// The same category can become that of another purchase, when its batch or rule set it on another transaction too and it comes from another one than before. Any other entry with the same category changes nothing.
+    fn empty_categories(&self, batch: BatchId) -> [usize; 2] {
         let raw = self.raw();
-        [same, own].map(|entries| raw.query_row(entries, [batch.0], |row| row.get(0)).unwrap())
+        let mut same = raw
+            .prepare(
+                "SELECT id, transaction_id, json_extract(new_value, '$.set_by'), json_extract(new_value, '$.carried_from'),
+                     EXISTS (
+                         SELECT 1 FROM journal_entries AS other
+                         WHERE other.field = 'category' AND other.transaction_id <> entry.transaction_id
+                             AND json_extract(other.new_value, '$.set_by') = json_extract(entry.new_value, '$.set_by')
+                             AND json_extract(other.new_value, '$.carried_from') IS NULL
+                     )
+                 FROM journal_entries AS entry WHERE batch_id = ?1 AND field = 'category'
+                     AND json_remove(new_value, '$.carried_from') IS json(old_value)",
+            )
+            .unwrap();
+        let empty = same
+            .query_map([batch.0], |row| {
+                let (id, transaction, set_by): (i64, i64, String) =
+                    (row.get(0)?, row.get(1)?, row.get(2)?);
+                let (from, elsewhere): (Option<i64>, bool) = (row.get(3)?, row.get(4)?);
+                Ok(!elsewhere || from == came_from(&raw, transaction, &set_by, id))
+            })
+            .unwrap()
+            .filter(|empty| *empty.as_ref().unwrap())
+            .count();
+        let own = "SELECT count(*) FROM journal_entries WHERE batch_id = ?1 AND json_extract(new_value, '$.carried_from') = transaction_id";
+        let own: i64 = raw.query_row(own, [batch.0], |row| row.get(0)).unwrap();
+        [empty, usize::try_from(own).unwrap()]
     }
 
     /// Each transaction that a file or more than one connection ever linked, with its account, amount and posted date.
@@ -9576,6 +9583,111 @@ fn a_correction_after_an_undo_tells_whose_category_a_withdrawn_purchase_shows() 
             _ => Some(copies.food.0),
         };
         assert_eq!(seen, [expected; 2], "undone: {undone}");
+    }
+}
+
+/// The transaction from which the category that `set_by` set came to `transaction`, as of the journal entry `before`. `None` when it was set on `transaction` itself.
+///
+/// An undo gives back what its batch replaced on the transaction, and its own entry can leave out where that came from. So the answer is the one from before that batch. Only when the batch changed nothing on the transaction does the entry of the undo tell it.
+fn came_from(
+    conn: &rusqlite::Connection,
+    transaction: i64,
+    set_by: &str,
+    mut before: i64,
+) -> Option<i64> {
+    let mut from = None;
+    let latest = "SELECT json_extract(new_value, '$.carried_from'), (
+             SELECT min(replaced.id) FROM journal_entries AS replaced JOIN batches ON batches.id = replaced.batch_id
+             WHERE undone_by_batch_id = entry.batch_id AND replaced.field = 'category' AND replaced.transaction_id = ?1
+         )
+         FROM journal_entries AS entry
+         WHERE field = 'category' AND transaction_id = ?1 AND json_extract(new_value, '$.set_by') = ?2 AND id < ?3
+         ORDER BY id DESC LIMIT 1";
+    while let Some((named, replaced)) = conn
+        .query_row(latest, (transaction, set_by, before), |row| {
+            Ok((row.get(0)?, row.get::<_, Option<i64>>(1)?))
+        })
+        .optional()
+        .unwrap()
+    {
+        from = named;
+        let Some(replaced) = replaced else { break };
+        before = replaced;
+    }
+    from
+}
+
+/// Where a category came from is what the undone batch replaced, whatever the entry of the undo says. For each way to it, only an entry that names the same transaction changes nothing.
+#[test]
+fn the_check_of_a_correction_knows_where_a_category_came_from_after_an_undo() {
+    let copies = Copies::new();
+    let accounts = [copies.setup.account, copies.wrong];
+    let [row, other] = accounts.map(|account| copies.setup.counted(account, 500)[0].0);
+    let conn = copies.setup.raw();
+    let batch = |operation: &str, undoes: Option<i64>| {
+        let begun = "INSERT INTO batches (created_at, actor, operation) VALUES (0, 'owner', ?1)";
+        conn.execute(begun, [operation]).unwrap();
+        let batch = conn.last_insert_rowid();
+        let undone = "UPDATE batches SET undone_by_batch_id = ?1 WHERE id = ?2";
+        conn.execute(undone, (batch, undoes)).unwrap();
+        batch
+    };
+    let write = |batch: i64, transaction: i64, set_by: i64, from: Option<i64>| {
+        let old = serde_json::json!({"category": 1, "set_by": {"batch": set_by}});
+        let mut new = old.clone();
+        if let Some(from) = from {
+            new["carried_from"] = serde_json::json!(from);
+        }
+        let entry =
+            "INSERT INTO journal_entries (batch_id, transaction_id, field, old_value, new_value)
+             VALUES (?1, ?2, 'category', ?3, ?4)";
+        let values = (batch, transaction, old.to_string(), new.to_string());
+        conn.execute(entry, values).unwrap();
+    };
+    for (case, came) in [
+        ("its own", None),
+        ("carried", Some(other)),
+        ("carried, then its own again", None),
+        (
+            "carried, and another one while it was replaced",
+            Some(other),
+        ),
+        ("carried, and undone three times", Some(other)),
+        ("its own, and the undo carries another one", Some(other)),
+    ] {
+        for says in [None, Some(other), Some(other + 1)] {
+            let correction = || batch("correct_account", None);
+            let food = batch("classify", None);
+            write(food, other, food, None);
+            write(food, row, food, None);
+            if case.starts_with("carried") {
+                write(correction(), row, food, Some(other));
+            }
+            if case.ends_with("again") {
+                write(correction(), row, food, None);
+            }
+            let rent = batch("correct", None);
+            let carries = case.ends_with("carries another one");
+            write(rent, if carries { other } else { row }, rent, None);
+            if case.ends_with("replaced") {
+                write(correction(), row, food, Some(other + 1));
+                write(correction(), row, rent, None);
+            }
+            let undo = batch("undo", Some(rent));
+            write(undo, row, food, came.filter(|_| carries));
+            if case.ends_with("three times") {
+                let again = batch("undo", Some(undo));
+                write(again, row, rent, None);
+                write(batch("undo", Some(again)), row, food, None);
+            }
+            let last = correction();
+            write(last, row, food, says);
+
+            let empty = copies.setup.empty_categories(BatchId(last));
+
+            let expected = usize::from(says == came);
+            assert_eq!(empty, [expected, 0], "{case}, the entry says {says:?}");
+        }
     }
 }
 
