@@ -190,7 +190,7 @@ async fn sync_and_note_consent(
     report
 }
 
-/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). Stores when Plaid last reached the bank too, so old data at Plaid is noticed even when the syncs succeed; without such a time the stored one stays (ADR-0004 decision 8). Stores Plaid's identifier for its bank too, when the connection has none, so a second sign-in there is refused (ADR-0013 decision 5). The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A connection is not read when Plaid reported it gone, even if its removal could not be saved, nor when it is removed by then, nor when the connection stored under this identifier no longer has the `provider_item` that was synced, as after a restore: each is judged on the stored connection, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
+/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). Stores when Plaid last reached the bank too, so old data at Plaid is noticed even when the syncs succeed; without such a time the stored one stays (ADR-0004 decision 8). Stores Plaid's identifier for its bank too, when the connection has none, so a second sign-in there is refused (ADR-0013 decision 5), and the name Plaid gives the bank, when it gives one, for the question before a removal. The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A connection is not read when Plaid reported it gone, even if its removal could not be saved, nor when it is removed by then, nor when the connection stored under this identifier no longer has the `provider_item` that was synced, as after a restore: each is judged on the stored connection, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
 async fn note_consent(
     database: &Database,
     client: &PlaidClient,
@@ -230,6 +230,14 @@ async fn note_consent(
             .await;
         if let Err(reason) = stored(reply) {
             tracing::warn!(op = "bank_sync", reason = %reason, "the bank of a connection could not be recorded");
+        }
+    }
+    if let Some(name) = item.institution_name {
+        let reply = database
+            .record_bank_name(connection, provider_item.clone(), name)
+            .await;
+        if let Err(reason) = stored(reply) {
+            tracing::warn!(op = "bank_sync", reason = %reason, "the name of a connection's bank could not be recorded");
         }
     }
     match item.provider_reached_at {
