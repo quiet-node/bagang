@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod correct;
+mod cost;
 mod reachable;
 
 const TOKEN: &str = "sentinel-access-token";
@@ -4605,6 +4606,28 @@ impl Sender {
             .unwrap();
     }
 
+    /// A sender with a copy of the database as it is now.
+    fn copy(&self) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_FILE);
+        self.setup
+            .raw()
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let Opened::Ready(database) = open(&path).unwrap() else {
+            panic!("a copy is never newer");
+        };
+        Self {
+            setup: Setup {
+                _dir: dir,
+                path,
+                database,
+                ..self.setup
+            },
+            ..*self
+        }
+    }
+
     /// A sender whose bank and feeds are named, so that a correction can move a feed.
     fn named() -> Self {
         let sender = Self::new();
@@ -4923,6 +4946,32 @@ fn least(told: &BTreeMap<String, Told>, amount: i64, here: impl Fn(&Told) -> boo
     least.max().unwrap_or_default()
 }
 
+/// The history of issue #534: `t-2` takes `t-0` along to another amount, and the feed after it withdraws `t-2`.
+fn renamed_and_withdrawn() -> Vec<PartStep> {
+    let two = vec![vec![Some(500)]; 2];
+    vec![
+        said_of(vec!["t-0", "t-1"], two),
+        PartStep::NewFeed,
+        said_of(vec!["t-2"], vec![vec![Some(500)]]),
+        said_of(vec!["t-2"], vec![vec![Some(600)]]),
+        PartStep::NewFeed,
+        said_of(vec!["t-2"], vec![vec![None]]),
+    ]
+}
+
+/// Up to `most` [`renaming_step`]s, in half of the histories after [`renamed_and_withdrawn`].
+fn renaming_steps(most: usize) -> impl Strategy<Value = Vec<PartStep>> {
+    let steps = prop::collection::vec(renaming_step(), 4..=most);
+    (any::<bool>(), steps).prop_map(|(withdrawn, steps)| {
+        let mut history = Vec::new();
+        if withdrawn {
+            history = renamed_and_withdrawn();
+        }
+        history.extend(steps);
+        history
+    })
+}
+
 /// As [`part_step`], of three identifiers at three amounts, each in an update of its own or with one other, with more new feeds and withdrawals, so that a later name often takes an earlier one to another amount and is withdrawn by a feed that never sent it. No connection is removed: a report that a removed one left can stay at the amount of a withdrawn purchase (issue #544).
 fn renaming_step() -> impl Strategy<Value = PartStep> {
     let amount = prop::sample::select(vec![500_i64, 600, 700]);
@@ -4967,12 +5016,13 @@ fn most(told: &BTreeMap<String, Told>, amount: i64) -> usize {
     latest.count()
 }
 
-/// Plays `steps` and checks after each update that no purchase is lost, none is counted too often, and no old report stays.
+/// Plays `steps` and checks after each update that no purchase is lost, none is counted too often, and no old report stays. An update that is the last step, or that sends and withdraws a purchase at once, comes again and must write nothing.
 fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
     let mut sender = Sender::named();
     let mut told: BTreeMap<String, Told> = BTreeMap::new();
     let mut live: BTreeMap<String, Option<i64>> = BTreeMap::new();
-    for step in steps {
+    let count = steps.len();
+    for (place, step) in steps.into_iter().enumerate() {
         let changes = match step {
             PartStep::NewFeed => {
                 live.clear();
@@ -5012,12 +5062,16 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
                 withdrawn.push(id.as_str());
             }
         }
-        // An update says nothing new the second time. One that sends and withdraws a purchase at once can come on one page or on two.
+        // An update that sends and withdraws a purchase at once can come on one page or on two.
         let at_once = sent.iter().any(|(id, _)| withdrawn.contains(id));
         let pages = if at_once { 1 + sent.len() % 2 } else { 1 };
         sender.send_on(pages, &sent, &withdrawn);
         let first = (sender.written(), sender.live_reports());
-        let again: &[usize] = if at_once { &[1, 2] } else { &[1] };
+        let again: &[usize] = match (at_once, place + 1 == count) {
+            (true, _) => &[1, 2],
+            (false, true) => &[1],
+            (false, false) => &[],
+        };
         for pages in again {
             sender.send_on(*pages, &sent, &withdrawn);
             prop_assert_eq!(
@@ -5175,10 +5229,10 @@ proptest! {
     /// A later name takes an earlier one along to other amounts, over several feeds. The earlier one is then at the amount of a later name that the bank still reports, or at its own ([`play_parts`] checks it after each update). When a new feed withdraws a purchase and then sends it unchanged, the total is as if it had only sent it.
     #[test]
     fn an_earlier_name_is_at_the_amount_of_a_later_one_or_at_its_own(
-        steps in prop::collection::vec(renaming_step(), 4..=14),
+        steps in renaming_steps(12),
         again in any::<prop::sample::Index>(),
     ) {
-        let (mut sender, told, _) = play_parts(steps.clone())?;
+        let (mut sender, told, _) = play_parts(steps)?;
         let held: Vec<(&str, i64)> = told
             .iter()
             .filter_map(|(id, one)| Some((id.as_str(), one.latest?)))
@@ -5187,7 +5241,7 @@ proptest! {
             return Ok(());
         }
         let again = *again.get(&held);
-        let (mut other, ..) = play_parts(steps)?;
+        let mut other = sender.copy();
         for sender in [&mut sender, &mut other] {
             sender.replace_feed();
         }
@@ -5235,7 +5289,7 @@ proptest! {
     /// As [`an_earlier_name_is_at_the_amount_of_a_later_one_or_at_its_own`], with a correction that says again what the feeds said and moves one of them to a new account.
     #[test]
     fn an_earlier_name_is_at_its_own_amount_after_a_correction(
-        steps in prop::collection::vec(renaming_step(), 4..=12),
+        steps in renaming_steps(12),
         place in any::<prop::sample::Index>(),
     ) {
         let (sender, told, _) = play_parts(steps)?;

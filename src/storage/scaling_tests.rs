@@ -14,7 +14,7 @@ use super::{
 };
 use crate::bank_text::BankText;
 use crate::money::Cents;
-use crate::plaid::{Changes, History, Removed, Skipped, Transaction};
+use crate::plaid::{Changes, History, Skipped, Transaction};
 use jiff::civil::Date;
 use rusqlite::{Connection, params};
 use std::sync::Arc;
@@ -462,91 +462,6 @@ fn correction_along_a_chain(size: usize, budget: u64) -> Outcome {
     })
 }
 
-/// One sync that withdraws `size` purchases of a replaced feed. Each had taken the report of the feed before it along to another amount, which goes back.
-fn withdrawal_after_a_new_feed(size: usize, budget: u64) -> Outcome {
-    withdrawn_after_a_new_feed(size, true, 0, budget)
-}
-
-/// As [`withdrawal_after_a_new_feed`], after `entries` more journal entries. Without `moved`, no purchase had another amount, so every earlier report is where the bank left it.
-fn withdrawn_after_a_new_feed(size: usize, moved: bool, entries: usize, budget: u64) -> Outcome {
-    let mut bench = Bench::new();
-    let bank = add_connection(&bench.path, "item-1", "sentinel-access-token");
-    let account = add_account(&bench.path, bank, "account-0");
-    journal_feed(&bench.path, account, bank, "account-0");
-    let sent = |feed: usize, more: i64| -> Vec<Transaction> {
-        let rows = import_rows(size).into_iter().enumerate();
-        rows.map(|(place, row)| Transaction {
-            transaction_id: format!("purchase-{feed}-{place}"),
-            account_id: format!("account-{feed}"),
-            amount: Cents::new(row.amount.count() + more),
-            date: row.posted,
-            authorized_date: None,
-            description: row.description,
-            pending: false,
-            pending_transaction_id: None,
-        })
-        .collect()
-    };
-    let changes = |added, modified, removed| Changes {
-        added,
-        modified,
-        removed,
-        skipped: Skipped::default(),
-        refused: Vec::new(),
-        cursor: String::new(),
-        history: History::Complete,
-    };
-    let apply = |conn: &mut Connection, changes: Changes| {
-        let batch = batch(Actor::Engine, Operation::ProviderSync);
-        write_batch(conn, &batch, Mode::Save, |journal| {
-            journal.apply(bank, changes.into())
-        })
-    };
-    let replace = |feed: &str| {
-        let conn = Connection::open(&bench.path).unwrap();
-        conn.execute(
-            "UPDATE accounts SET provider_account = ?1 WHERE id = ?2",
-            params![feed, account.0],
-        )
-        .unwrap();
-        journal_feed(&bench.path, account, bank, feed);
-    };
-    apply(&mut bench.conn, changes(sent(0, 0), vec![], vec![])).unwrap();
-    replace("account-1");
-    apply(&mut bench.conn, changes(sent(1, 0), vec![], vec![])).unwrap();
-    if moved {
-        let changed = changes(vec![], sent(1, 10_000_000), vec![]);
-        apply(&mut bench.conn, changed).unwrap();
-    }
-    bench
-        .conn
-        .execute(
-            "WITH RECURSIVE numbers (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < ?1)
-             INSERT INTO journal_entries (batch_id, transaction_id, field, old_value, new_value)
-             SELECT (SELECT max(id) FROM batches), 1, 'description', '\"SHOP\"', '\"SHOP\"' FROM numbers WHERE ?1 > 0",
-            [i64::try_from(entries).unwrap()],
-        )
-        .unwrap();
-    replace("account-2");
-    let removed = sent(1, 0)
-        .into_iter()
-        .map(|purchase| Removed {
-            transaction_id: purchase.transaction_id,
-        })
-        .collect();
-    let outcome = bench.count(budget, |conn| apply(conn, changes(vec![], vec![], removed)));
-    let first: i64 = bench
-        .conn
-        .query_row(
-            "SELECT count(*) FROM transaction_links WHERE removed_at IS NULL AND transaction_id <= ?1",
-            [i64::try_from(size).unwrap()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(outcome == Outcome::OverBudget || first == i64::try_from(size).unwrap());
-    outcome
-}
-
 /// Seeds `size` transactions that one import reports, nine in ten of them reported by one provider account too. Every 10th is one of two copies of a purchase that import reports, and a second import and the provider each report another of the two, so excluding the first import, which is returned, moves the provider's link.
 fn seed_shared(bench: &Bench, size: usize) -> ImportId {
     bench.seed(size, 0, false);
@@ -701,16 +616,6 @@ fn correcting_a_bank_account_along_a_chain_scales_linearly_with_its_purchases() 
 
 #[test]
 #[ignore = "advisory until stable"]
-fn withdrawing_the_purchases_of_a_replaced_feed_scales_linearly() {
-    assert_scales(
-        "withdrawal after a new feed",
-        200,
-        withdrawal_after_a_new_feed,
-    );
-}
-
-#[test]
-#[ignore = "advisory until stable"]
 fn the_import_match_query_reads_an_index_and_scans_no_transactions() {
     let bench = Bench::new();
     let plan: Vec<String> = bench
@@ -738,19 +643,6 @@ fn the_import_match_query_reads_an_index_and_scans_no_transactions() {
 }
 
 /// Every scenario runs at a small size on each default test run: the steps are counted, and a run over its budget is stopped.
-/// The journal has no index by transaction, so a look for the entries of one reads all of it.
-#[test]
-fn a_withdrawal_reads_the_journal_only_when_an_earlier_name_had_moved() {
-    let steps = |moved, entries| {
-        let Outcome::Steps(steps) = withdrawn_after_a_new_feed(3, moved, entries, u64::MAX) else {
-            panic!("no budget was set");
-        };
-        steps
-    };
-    assert_eq!(steps(false, 10), steps(false, 1_000));
-    assert!(steps(true, 10) + 1_000 < steps(true, 1_000));
-}
-
 #[test]
 fn every_scenario_counts_steps_at_a_small_size_and_stops_over_budget() {
     for (what, run) in [
@@ -761,7 +653,6 @@ fn every_scenario_counts_steps_at_a_small_size_and_stops_over_budget() {
         ("correction", correction),
         ("correction beside a file", correction_beside_a_file),
         ("correction along a chain", correction_along_a_chain),
-        ("withdrawal after a new feed", withdrawal_after_a_new_feed),
         ("exclude", exclude),
         ("include", include),
         ("include_later", include_later),
