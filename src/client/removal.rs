@@ -39,7 +39,7 @@ pub(super) async fn remove(
     .await
 }
 
-/// Runs `bagang bank remove` (ADR-0013 decision 13). It asks the server what the removal ends, writes that on `prompts`, and asks as [`confirmed`] says. Without a yes to a live connection it sends no removal, writes the refusal on `answers`, standard output, and exits 1. The removal carries what the server answered, and the server refuses it when the connection is no longer that, because an account was added or a restore put another connection in its place. A connection that does not exist, or was removed already, is answered by the server with no question.
+/// Runs `bagang bank remove` (ADR-0013 decision 13). It asks the server what the removal ends, writes that on `prompts`, and asks as [`confirmed`] says. Without a yes to a live connection it sends no removal, writes the refusal on `answers`, standard output, and exits 1. The removal carries what the server answered, and the server refuses it when the connection is no longer that, because an account was added, a sync stored a new name of the bank, or a restore put another connection in its place. A connection that does not exist, or was removed already, is answered by the server with no question.
 pub(super) async fn remove_asking(
     settings: &Settings,
     connection: ConnectionId,

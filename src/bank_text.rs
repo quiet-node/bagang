@@ -154,6 +154,11 @@ pub(crate) fn shown(c: char) -> bool {
     !c.is_control() && !invisible(c)
 }
 
+/// Whether `name`, the name of a bank, leaves a letter or a digit to read once its control and invisible characters are dropped. One that does not counts as no name.
+pub(crate) fn readable(name: &str) -> bool {
+    name.chars().any(|c| shown(c) && c.is_alphanumeric())
+}
+
 /// Whether `c` shows nothing, or breaks or reorders a line: a format character (Unicode category Cf) such as a zero-width space, a joiner, or a direction mark; a line or paragraph separator; a variation selector; the combining grapheme joiner; a Khmer inherent vowel; a Hangul filler; or a tag. Bank text and category and account names drop these and the control characters (Cc), by this one fixed rule that does not judge wording (ADR-0008 decisions 2 and 9).
 pub(crate) fn invisible(c: char) -> bool {
     matches!(

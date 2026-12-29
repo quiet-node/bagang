@@ -135,14 +135,6 @@ struct Lists<'a> {
     added: Vec<&'a RawValue>,
     #[serde(borrow, default)]
     modified: Vec<&'a RawValue>,
-    #[serde(default)]
-    removed: Vec<RemovedId>,
-}
-
-/// A transaction a page removes.
-#[derive(serde::Deserialize)]
-struct RemovedId {
-    transaction_id: String,
 }
 
 /// What the `/transactions/sync` pages of some answers kept hold, read as the client reads each transaction. It holds identifiers, so it has no `Debug` and is never printed.
@@ -152,7 +144,7 @@ pub(crate) struct Held {
     pub(crate) causes: BTreeMap<String, usize>,
     /// How many of those are marked pending.
     pub(crate) pending_refused: usize,
-    /// The identifier of each transaction that reads and is in US dollars, unless the same pages remove it, since a removal wins over an addition or a modification of the same identifier in one update (ADR-0006 decision 6).
+    /// The identifier of each transaction that reads and is in US dollars, also when the same pages remove it: it is stored as withdrawn then (ADR-0006 decision 6).
     pub(crate) read: BTreeSet<String>,
 }
 
@@ -209,7 +201,6 @@ impl Recorder {
     pub(crate) fn held_since(&self, since: usize) -> Held {
         let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
         let mut held = Held::default();
-        let mut removed = BTreeSet::new();
         for answer in answers
             .iter()
             .skip(since)
@@ -221,7 +212,6 @@ impl Recorder {
             else {
                 continue;
             };
-            removed.extend(lists.removed.into_iter().map(|gone| gone.transaction_id));
             for transaction in lists.added.iter().chain(&lists.modified) {
                 match seen(transaction.get()) {
                     Seen::Kept(id) => {
@@ -235,7 +225,6 @@ impl Recorder {
                 }
             }
         }
-        held.read.retain(|id| !removed.contains(id));
         held
     }
 
