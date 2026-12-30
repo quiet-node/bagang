@@ -637,7 +637,7 @@ impl History {
         Some(old.1)
     }
 
-    /// Notes the category `new` of `choice` that `step` gave a transaction. A category that is carried comes with everything set before it, unless a purchase there has it already. A merge counts for the purchases that have the merged category. The undo of a batch and another category for a rule set nothing: what was set is read as it stands (see [`Journal::own_category`]).
+    /// Notes the category `new` of `choice` that `step` gave a transaction. A category that is carried comes with everything set before it, unless a purchase there has it already. A merge counts for the purchases that have the merged category. The undo of a batch and another category for a rule set nothing: what was set is read as it stands (see [`Journal::own_category`]). An undo can give back a category that no purchase there has, that of another copy of the purchase. Each purchase that had the undone category then has it from directly before that one, so a later category counts, and so does the undone one when the undo is undone.
     fn set_category(
         &mut self,
         step: &Step,
@@ -646,7 +646,27 @@ impl History {
         choice: Choice,
     ) {
         let there = self.purchases(change.transaction);
-        if let Some(from) = change.from {
+        let undoes = self.undoes.contains_key(&step.batch);
+        if let Some((_, old)) = change.old.filter(|_| undoes) {
+            let undone = self.choice(change.transaction, old);
+            if there.iter().any(|reporter| self.has(reporter, choice)) {
+                return;
+            }
+            for reporter in there {
+                if let Some(sets) = self.set.get_mut(&reporter)
+                    && let Some(place) = sets.iter().position(|set| set.choice == undone)
+                {
+                    let given_back = SetCategory {
+                        transaction: choice.0,
+                        category: new.0,
+                        setter: new.1,
+                        choice,
+                        carried: false,
+                    };
+                    sets.insert(place, given_back);
+                }
+            }
+        } else if let Some(from) = change.from {
             if !there.iter().any(|reporter| self.has(reporter, choice)) {
                 let mut brought = self.behind(from, new, choice);
                 for set in &mut brought {
@@ -1058,7 +1078,7 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// Repeats what the feeds of one connection said in one sync, in the order of [`Self::apply`].
+    /// Repeats what the feeds of one connection said in one sync: the removals first, then the purchases that the connection still reports, then the others, each by feed and identifier. [`Self::apply`] can have taken the others in another order (#585).
     fn say_again(
         &mut self,
         sync: &[Said<'_>],
