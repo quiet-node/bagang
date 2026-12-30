@@ -1078,7 +1078,7 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// Repeats what the feeds of one connection said in one sync, in the order of [`Self::apply`].
+    /// Repeats what the feeds of one connection said in one sync: the removals first, then the purchases that the connection still reports, then the others, each by feed and identifier. [`Self::apply`] can have taken the others in another order (#585).
     fn say_again(
         &mut self,
         sync: &[Said<'_>],
