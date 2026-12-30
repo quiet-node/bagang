@@ -264,7 +264,7 @@ bagang restore "/full/path/of/the/backup.db"
 bagang bank repair 1
 ```
 
-You see an address, as in step 4. Open it and sign in. For a real bank, leave every account ticked, and after the repair compare each account's new purchases with your bank's app: `bagang account list` does not change when the bank stops sharing an account. When it worked, you see `"state":"finished"`. The connection is kept, so no new one is used. If it did not finish, see [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish).
+You see an address, as in step 4. Open it and sign in. For a real bank, leave every account ticked. When it worked, you see `"state":"finished"`. Then, for a real bank, compare each account's new purchases with your bank's app, because `bagang account list` does not change when the bank stops sharing an account. The connection is kept, so no new one is used. If it did not finish, see [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish).
 
 **To stop reading a bank for good.** This cannot be undone. Do not use it to connect a real bank again: see [Status](#status). Check first that `echo "$BAGANG_DATA_DIR"` still shows the practice folder: in any other window, this names your real bank. Skip it if you only try the steps:
 
