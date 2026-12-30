@@ -1,6 +1,6 @@
 name: Nightly properties
 
-# A scheduled run always uses the default branch. The run plays 10,000 cases of each property test in total, set through PROPTEST_CASES (issue #216): a property test uses that count once it reads the variable (the pull request that adds the read, #223), and the pull request run of ci.yml keeps each test's own count.
+# A scheduled run always uses the default branch. The run plays 10,000 cases in total of each property test that reads the case count, set through PROPTEST_CASES (issue #216): a property test uses that count once it reads the variable (the pull request that adds the read, #223), and the pull request run of ci.yml keeps each test's own count.
 on:
   schedule:
     - cron: "23 3 * * *"
@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     # nightly-run.sh stops its tests 20 minutes earlier, so that it can still write the report.
     timeout-minutes: 330
-    # Every job runs to its end: a failure in one never hides what another would find. The script reads the number of jobs from GitHub and divides it by SHARES into the parts of the suite: 32 jobs are 8 parts, each run 4 times with 2,500 cases and a seed of its own, which adds up to 10,000 cases of each test (issue #592). Only 6 run at once, because the 20 jobs that GitHub runs at once count for the whole account and not only for this repository.
+    # Every job runs to its end: a failure in one never hides what another would find. The script reads the number of jobs from GitHub and divides it by SHARES into the parts of the suite: 32 jobs are 8 parts, each run 4 times with 2,500 cases and a seed of its own, which adds up to 10,000 cases of each property test that reads PROPTEST_CASES (issue #592); the `check_refused_step` tests keep their fixed 48 cases. Only 6 run at once, because the 20 jobs that GitHub runs at once count for the whole account and not only for this repository.
     strategy:
       fail-fast: false
       max-parallel: 6

@@ -166,8 +166,9 @@ expect "the report holds the seed of the job" "$(body_has "PROPTEST_RNG_SEED=$(c
 INDEX_ERROR="$(cd "$work" && INDEX=0 JOBS=33 SHARES=4 PATH="$work/bin:$PATH" bash "$here/nightly-run.sh" 2>&1)"
 expect "a job count that the shares do not divide is refused" "$?" 2
 expect "the refusal says why" "$(echo "$INDEX_ERROR" | grep -c '33 jobs do not divide into 4 shares')" 1
-(cd "$work" && INDEX=0 JOBS=24 SHARES=3 PATH="$work/bin:$PATH" bash "$here/nightly-run.sh" > /dev/null 2>&1)
+INDEX_ERROR="$(cd "$work" && INDEX=0 JOBS=24 SHARES=3 PATH="$work/bin:$PATH" bash "$here/nightly-run.sh" 2>&1)"
 expect "a number of shares that does not divide 10,000 is refused" "$?" 2
+expect "that refusal names the cases" "$(echo "$INDEX_ERROR" | grep -c '10,000 cases do not divide into 3 shares')" 1
 PART=0 PARTS=1 SHARE=0 SHARES=1
 
 expect "the workflow tells the issue script how the jobs ended" "$(grep -cxF '          RESULT: ${{ needs.properties.result }}' "$workflow")" 1
@@ -214,7 +215,8 @@ job_limit="$(sed -n 's/^    timeout-minutes: //p' "$workflow" | head -n 1)"
 expect "the limit is 20 minutes below the one of the job" "$(cat "$dir/called.limit")" "$((job_limit - 20))m"
 expect "the screen shows the log while the tests run" "$(grep -c 'a::one ... ok' "$dir/called.live")" 1
 expect "the body says which part was cut off" "$(body_has 'Part 1 of 1, share 1 of 1, was cut off by its time limit.')" yes
-expect "a cut-off part with a failed test does not say that none failed" "$(body_has 'No test had failed')" no
+expect "a cut-off part says that it proves nothing" "$(body_has 'Job properties (1) of the run did not finish, so it proves nothing.')" yes
+expect "a cut-off part shows the last lines of its log" "$(body_has 'Last lines of the log:')" yes
 expect "the body names the failed test of a cut-off part" "$(body_has 'test a::three ... FAILED')" yes
 expect "the body names the test that had not ended" "$(body_has 'a::two had not ended')" yes
 expect "the body does not name a long test that ended" "$(body_has 'a::one had not ended')" no
@@ -222,7 +224,7 @@ expect "a failed test of a cut-off part is a money loss" "$([ -f "$dir/report/mo
 sed -i '/FAILED/d' "$work/cut.log"
 run_case cut-green "$work/cut.log" 0
 expect "a cut-off part with no failed test fails" "$rc" 124
-expect "a cut-off part with no failed test says so" "$(body_has 'No test had failed by then, so this is not a failing test.')" yes
+expect "a cut-off part with no failed test says that it proves nothing" "$(body_has 'so it proves nothing.')" yes
 expect "a cut-off part with no failed test lists no failing test" "$(body_has 'Failing tests')" no
 expect "a cut-off part with no failed test is no money loss" "$([ -f "$dir/report/money-loss" ] && echo yes || echo no)" no
 # Each test program is judged by itself: a plain failure whose program printed its reason is no money loss, although a later program was cut off. However many lines the failures take, the test that had not ended stays in the report.
@@ -237,20 +239,6 @@ expect "a plain failure before the cut is no money loss" "$([ -f "$dir/report/mo
 expect "a long report still names the test that had not ended" "$(body_has 'a::two had not ended')" yes
 HANG=''
 
-# A cut-off says that no test had failed only when the log shows no sign of a failure: in these an earlier program ended without its summary, or cargo reported an error.
-printf 'running 2 tests\nerror: test failed, to rerun pass `--lib`\nrunning 1 test\ntest a::two has been running for over 60 seconds\n' > "$work/crash-cut.log"
-printf 'running 2 tests\ntest a::one ... ok\nrunning 1 test\ntest a::two has been running for over 60 seconds\n' > "$work/silent-cut.log"
-printf 'running 1 test\nerror: 1 target failed\n' > "$work/error-cut.log"
-HANG=1
-for log in crash-cut silent-cut error-cut; do
-  run_case "$log" "$work/$log.log" 0
-  expect "$log: the body does not say that no test had failed" "$(body_has 'No test had failed')" no
-done
-printf 'test result: ok. 3 passed\nrunning 1 test\ntest a::two has been running for over 60 seconds\n' > "$work/clean-cut.log"
-run_case clean-cut "$work/clean-cut.log" 0
-expect "a cut-off after a program that passed says that no test had failed" "$(body_has 'No test had failed')" yes
-HANG=''
-
 # A test program that dies before its summary (for example for want of memory) leaves a failed test without a reason, so it counts as a money loss, whatever the later programs print.
 printf 'running 2 tests\ntest a::one has been running for over 60 seconds\ntest a::three ... FAILED\nerror: test failed (signal: 9, SIGKILL: kill)\nrunning 1 test\ntest a::two ... ok\ntest result: ok. 1 passed\n' > "$work/died.log"
 run_case died "$work/died.log" 101
@@ -258,7 +246,7 @@ expect "a part whose program died keeps the exit code" "$rc" 101
 expect "a failed test of a program that died is a money loss" "$([ -f "$dir/report/money-loss" ] && echo yes || echo no)" yes
 expect "the body names the failed test of a program that died" "$(body_has 'test a::three ... FAILED')" yes
 expect "the body names the test that was running when its program died" "$(body_has 'a::one had not ended')" yes
-expect "the body does not name a test of the later program" "$(body_has 'a::two')" no
+expect "the body does not list a test of the later program" "$(body_has 'a::two had not ended')" no
 
 # Two documentation tests of one file differ only after the first space of their names, so each is judged by its whole name. cargo test prints how a test is run (` - should panic`) after the name when the test ends, but not while it is running.
 printf 'running 5 tests\ntest src/x.rs - a (line 1) ... FAILED\ntest src/x.rs - b (line 9) ... ok\ntest src/x.rs - c (line 20) has been running for over 60 seconds\ntest src/x.rs - d (line 30) has been running for over 60 seconds\ntest src/x.rs - d (line 30) - compile fail ... ok\ntest a::one has been running for over 60 seconds\ntest a::one - should panic ... ok\n' > "$work/names.log"
@@ -312,8 +300,8 @@ run_case build "$work/build.log" 101
 expect "a build failure keeps the exit code" "$rc" 101
 expect "a build failure gives a complete body" "$(body_closed)" closed
 expect "a build failure is not marked" "$(has_marker)" unmarked
-expect "a build failure lists its failing output" "$(body_has 'Failing tests')" yes
-expect "a build failure does not say that no test had failed" "$(body_has 'No test had failed')" no
+expect "a build failure shows the last lines of its log" "$(body_has 'error: could not compile the package')" yes
+expect "a build failure is not called a cut-off" "$(body_has 'did not finish')" no
 
 # run_issue <name> <marker: yes|no> <issues json> <events json>: runs nightly-issue.sh in a fresh folder with the stand-in gh and sets rc, dir; the gh calls are in $dir/gh.log.
 run_issue() {
@@ -382,7 +370,7 @@ dir=$(mktemp -d "$work/issue.XXXXXX")
 RESULT=cancelled issue_in_dir
 expect "a run that did not finish says so" "$(calls 'The nightly property run did not finish at commit')" 1
 expect "a run that did not finish does not claim that no test failed" "$(calls 'not a failing test')" 0
-expect "a run that did not finish says where a failed test would show" "$(calls 'only the log of the job')" 2
+expect "a run that did not finish says that it proves nothing" "$(calls 'proves nothing about its tests')" 2
 expect "a run that did not finish does not say that it failed" "$(calls 'property run failed at commit')" 0
 expect "a run that did not finish gets no label" "$(calls 'money-loss')" 0
 # A single report lies in report/ itself.
