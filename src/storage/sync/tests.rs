@@ -4128,10 +4128,17 @@ impl BankPurchase {
     }
 }
 
+/// How often `amount` is one of `amounts`.
+fn times(amounts: &[i64], amount: i64) -> usize {
+    amounts.iter().filter(|one| **one == amount).count()
+}
+
 proptest! {
     #![proptest_config(crate::proptest_cases::config(48))]
 
     /// A bank buys, corrects, withdraws and renames equal purchases while its feed is replaced, with the identifiers kept or not. Whenever the live feed has reported every purchase, the engine counts exactly the bank's purchases, and the journal explains each link and fact.
+    ///
+    /// One more can be counted for each update that withdraws a purchase and sends an equal older one for the first time under the new feed's identifier: to the engine that is a new identifier of the withdrawn one (ADR-0006 decision 6).
     #[test]
     fn a_bank_s_purchases_are_counted_as_the_bank_holds_them_through_each_new_feed(
         keeps in any::<bool>(),
@@ -4139,6 +4146,7 @@ proptest! {
     ) {
         let setup = setup();
         let mut bank = [BankPurchase::default(); 4];
+        let mut allowed = [(500, 0), (600, 0)];
         let mut minute = 0;
         for (feed, updates) in feeds.into_iter().enumerate() {
             let account = format!("account-of-feed-{feed}");
@@ -4152,24 +4160,43 @@ proptest! {
             for steps in updates.into_iter().chain([[BankStep::Send; 4]]) {
                 let mut sent = Vec::new();
                 let mut withdrawn = Vec::new();
+                let mut ended = Vec::new();
+                let mut sent_anew = Vec::new();
                 for (number, (purchase, step)) in bank.iter_mut().zip(steps).enumerate() {
                     let name = |renamed| if keeps { format!("p{number}-{renamed}") } else { format!("f{feed}-p{number}-{renamed}") };
+                    let before = *purchase;
                     let (reports, withdraws) = purchase.take(step, name);
+                    if purchase.amount.is_none() {
+                        ended.extend(before.amount);
+                    } else if purchase.sent && !before.sent && !keeps {
+                        sent_anew.extend(before.amount);
+                    }
                     withdrawn.extend(withdraws);
                     sent.extend(reports.map(|(id, amount)| Transaction {
                         account_id: account.clone(),
                         ..posted(&id, amount, "2026-12-01", "SHOP")
                     }));
                 }
+                for (amount, more) in &mut allowed {
+                    *more += times(&ended, *amount).min(times(&sent_anew, *amount));
+                }
                 minute += 1;
                 let withdrawn: Vec<&str> = withdrawn.iter().map(String::as_str).collect();
                 setup.apply(update(sent, vec![], &withdrawn, &format!("c{minute}")), minute);
                 if bank.iter().all(|purchase| purchase.sent || purchase.amount.is_none()) {
-                    let mut held: Vec<i64> = bank.iter().filter_map(|purchase| purchase.amount).collect();
-                    held.sort_unstable();
-                    let mut counted = setup.counted_amounts();
-                    counted.sort_unstable();
-                    prop_assert_eq!(counted, held);
+                    let held: Vec<i64> = bank.iter().filter_map(|purchase| purchase.amount).collect();
+                    let counted = setup.counted_amounts();
+                    for (amount, more) in allowed {
+                        let [counted, held] = [&counted, &held].map(|all| times(all, amount));
+                        prop_assert!(
+                            (held..=held + more).contains(&counted),
+                            "{} counted at {}, the bank holds {}, and {} more are allowed",
+                            counted,
+                            amount,
+                            held,
+                            more
+                        );
+                    }
                 }
             }
         }
@@ -4892,12 +4919,11 @@ fn sent_and_withdrawn_step() -> impl Strategy<Value = PartStep> {
     ]
 }
 
-/// What the bank said about an identifier: its latest word, each amount it had with the feed that sent it, the amount it had when an equal new identifier took its place in one update, and the feeds, each as its connection and its place there.
+/// What the bank said about an identifier: its latest word, each amount it had with the feed that sent it, and the feeds, each as its connection and its place there.
 #[derive(Clone, Default)]
 struct Told {
     latest: Option<i64>,
     amounts: std::collections::BTreeSet<((usize, usize), i64)>,
-    replaced: Option<i64>,
     feeds: std::collections::BTreeSet<(usize, usize)>,
 }
 
@@ -4909,7 +4935,7 @@ impl Told {
 
 /// The least number of purchases of `amount` that the bank holds, by what it `told`: the most that one feed sent and that are two for certain. Only the identifiers count that only feeds sent for which `here` is true.
 ///
-/// An identifier of a later connection that such a feed sent with this amount can have taken a purchase of a removed connection along when it left: it has another amount now, or was withdrawn, or a feed for which `here` is false sent it too. When it is another purchase, that is the open fault #573: the total is too low then, and this accepts it. One whose place an equal new identifier took in the same update took none along. An earlier connection is always a removed one here.
+/// An identifier of a later connection that such a feed sent with this amount can have taken a purchase of a removed connection along when it left: it has another amount now, or was withdrawn, or a feed for which `here` is false sent it too. When it is another purchase, that is the open fault #573: the total is too low then, and this accepts it. One that got a new identifier counts once with it, as [`join_renamed`] says. An earlier connection is always a removed one here.
 fn least(
     told: &BTreeMap<String, Told>,
     amount: i64,
@@ -4929,7 +4955,6 @@ fn least(
         let left = told.values().filter(|one| {
             one.connection() > feed.0
                 && one.amounts.iter().any(|(feed, had)| here(feed) && *had == amount)
-                && one.replaced != Some(amount)
                 && !stays(one)
         });
         let (sent, left) = (sent.count(), left.count());
@@ -4952,20 +4977,29 @@ fn most(told: &BTreeMap<String, Told>, amount: i64) -> usize {
     latest.count()
 }
 
-/// Notes in `told` each withdrawn identifier whose place a new one took in the update that says `changes`. `live` is what the live feed reported before the update, and `new` holds the identifiers that the connection sent in it for the first time.
-fn note_replaced(
+/// Gives each new identifier that took the place of an equal withdrawn one in an update what the bank `told` of that one before, so that the two count as one purchase. `live` is what the live feed reported before the update, and `new` holds the identifiers that the connection sent in it for the first time. Of several equal ones, each can be each, so each has what was told of all.
+fn join_renamed(
     told: &mut BTreeMap<String, Told>,
     live: &BTreeMap<String, Option<i64>>,
-    new: &[String],
+    new: &std::collections::BTreeSet<String>,
 ) {
     for amount in [500, 600] {
-        let sent = new.iter().filter_map(|id| told.get(id));
-        let taken = sent.filter(|one| one.latest == Some(amount)).count();
+        let of = |id: &&String| told.get(*id).and_then(|one| one.latest);
+        let new: Vec<&String> = new.iter().filter(|id| of(id) == Some(amount)).collect();
         let left = live.iter().filter(|(_, was)| **was == Some(amount));
-        let left = left.filter(|(id, _)| told[*id].latest.is_none());
-        let left: Vec<String> = left.map(|(id, _)| id.clone()).take(taken).collect();
-        for id in left {
-            told.get_mut(&id).unwrap().replaced = Some(amount);
+        let left = left.map(|(id, _)| id).filter(|id| of(id).is_none());
+        let left: Vec<&String> = left.collect();
+        let joined = left.len().min(new.len());
+        if joined == 0 {
+            continue;
+        }
+        let before = left.iter().flat_map(|id| told[*id].amounts.clone());
+        let before: std::collections::BTreeSet<_> = before.collect();
+        for id in &left[..joined] {
+            told.get_mut(*id).unwrap().amounts.clear();
+        }
+        for id in left[joined..].iter().chain(&new[..joined]) {
+            told.get_mut(*id).unwrap().amounts.extend(&before);
         }
     }
 }
@@ -4999,12 +5033,11 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
         let mut withdrawn = Vec::new();
         let before = live.clone();
         let new = changes.iter().map(|(id, _)| id.clone());
-        let new: Vec<String> = new.filter(|id| !told.contains_key(id)).collect();
+        let new = new.filter(|id| !told.contains_key(id)).collect();
         for (id, amount) in &changes {
             if let Some(amount) = *amount {
                 let one = told.entry(id.clone()).or_default();
                 one.latest = Some(amount);
-                one.replaced = None;
                 let feed = (sender.connection, sender.feed);
                 one.amounts.insert((feed, amount));
                 one.feeds.insert(feed);
@@ -5020,7 +5053,7 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
                 withdrawn.push(id.as_str());
             }
         }
-        note_replaced(&mut told, &before, &new);
+        join_renamed(&mut told, &before, &new);
         // An update that sends and withdraws a purchase at once says nothing new the second time.
         let at_once = sent.iter().any(|(id, _)| withdrawn.contains(id));
         let pages = if at_once { 1 + sent.len() % 2 } else { 1 };
@@ -5148,12 +5181,6 @@ fn only_a_later_connection_can_have_taken_a_purchase_along() {
         latest: sent.last().map(|(_, amount)| *amount),
         amounts: sent.iter().copied().collect(),
         feeds: sent.iter().map(|(feed, _)| *feed).collect(),
-        ..Told::default()
-    };
-    let replaced = Told {
-        latest: None,
-        replaced: Some(500),
-        ..told(&[((2, 0), 500)])
     };
     // The second feed of a connection is that of another account.
     for (case, other, expected) in [
@@ -5193,7 +5220,6 @@ fn only_a_later_connection_can_have_taken_a_purchase_along() {
             told(&[((2, 0), 600), ((2, 0), 500)]),
             2,
         ),
-        ("an equal new identifier took its place", replaced, 2),
     ] {
         let sent = ["t-0", "t-1"].map(|name| (name.to_owned(), told(&[((1, 0), 500)])));
         let mut all = BTreeMap::from(sent);
@@ -5201,6 +5227,30 @@ fn only_a_later_connection_can_have_taken_a_purchase_along() {
 
         assert_eq!(least(&all, 500, |feed| feed.1 == 0), expected, "{case}");
     }
+}
+
+/// A later connection sent `a` with both amounts and gave it the new identifier `b` at 5.00, which left too. They are one purchase, so it can have taken one along, and not two.
+#[test]
+fn a_purchase_with_a_new_identifier_can_have_taken_only_one_along() {
+    let feeds = [(1, 0), (2, 0)];
+    let told = |feed, amounts: &[i64], latest| Told {
+        latest,
+        amounts: amounts.iter().map(|amount| (feed, *amount)).collect(),
+        feeds: [feed].into(),
+    };
+    let [a, b, p, q] = ["a", "b", "p", "q"].map(str::to_owned);
+    let mut all = BTreeMap::from([
+        (a.clone(), told(feeds[1], &[500, 600], None)),
+        (b.clone(), told(feeds[1], &[500], Some(500))),
+        (p, told(feeds[0], &[500], Some(500))),
+        (q, told(feeds[0], &[500], Some(500))),
+    ]);
+    let live = BTreeMap::from([(a, Some(500))]);
+    join_renamed(&mut all, &live, &[b.clone()].into());
+    assert_eq!(least(&all, 500, |_| true), 2);
+
+    all.get_mut(&b).unwrap().latest = None;
+    assert_eq!(least(&all, 500, |_| true), 1);
 }
 
 /// A new feed may send only some of the purchases, under the identifiers they had, or under new ones when it is that of a new connection. Two identifiers name two purchases for certain unless every feed that sent the one is older than every feed that sent the other. So no purchase that no later identifier can have renamed is lost, whichever feed sent it, and no report the live feed corrected or withdrew stays as it was. The reports of an identifier end together and come back together.

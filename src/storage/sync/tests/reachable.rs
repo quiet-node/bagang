@@ -484,7 +484,6 @@ impl World {
                 }
                 Word::Post(_, side, amount) => {
                     let amount = PURCHASES[purchase][amount];
-                    // An equal posted purchase under a new identifier is the same one, so it leaves nothing.
                     leave(Some((side, amount)));
                     said.insert(match before {
                         Some(old) if old.0 != side => "a purchase moves under a new identifier",
@@ -494,6 +493,12 @@ impl World {
                     });
                     bank.renamed[purchase] += 1;
                     let next = name(bank.renamed[purchase]);
+                    // An equal posted purchase under a new identifier is the same one: it leaves nothing, and what it left before counts once with what it leaves later.
+                    if before == Some((side, amount)) {
+                        for left in bank.left.iter_mut().filter(|left| left.0 == known) {
+                            left.0.clone_from(&next);
+                        }
+                    }
                     sent.push(Transaction {
                         pending_transaction_id: Some(known.clone()),
                         ..sent_by(&feed(at, side), &next, amount)
