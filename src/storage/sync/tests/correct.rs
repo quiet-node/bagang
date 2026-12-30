@@ -3447,27 +3447,75 @@ fn the_check_of_the_way_back_accepts_only_the_end_of_a_borrowed_category() {
     }
 }
 
-/// A removed bank had two purchases of 5.00, and the new connection reports one that leaves the amount twice. It comes back to the same transaction, so it takes only one of the two along (the open fault #573), not the other one too.
+/// A removed bank had two purchases of 5.00, and the new connection reports one that leaves the amount twice. Under its identifier it comes back to the same transaction, so it takes only one of the two along. Under a new identifier it can come to the other transaction and takes that purchase along too. Both are the open fault #573, and this is how much the random tests accept for it.
 #[test]
-fn a_purchase_that_leaves_twice_takes_no_second_one_along() {
-    let changed = |amount| update(vec![], vec![sent_by(AGAIN, "again-0", amount)], &[], "d2");
-    let came = || update(vec![sent_by(AGAIN, "again-0", 500)], vec![], &[], "d1");
-    let gone = || update(vec![], vec![], &["again-0"], "d2");
+fn a_purchase_takes_a_second_one_along_only_under_a_new_identifier() {
+    let named = |name: &str, amount| sent_by(AGAIN, name, amount);
+    let came = |name: &str| update(vec![named(name, 500)], vec![], &[], "d1");
+    let changed = |amount| update(vec![], vec![named("again-0", amount)], &[], "d2");
+    let gone = |name: &str| update(vec![], vec![], &[name], "d2");
+    let renamed = update(vec![named("again-1", 500)], vec![], &["again-0"], "d2");
     let ways = [
-        [came(), changed(600), changed(500), changed(600)],
-        [came(), gone(), came(), gone()],
+        (
+            vec![came("again-0"), changed(600), changed(500), changed(600)],
+            [2, 1, 2, 1],
+        ),
+        (
+            vec![
+                came("again-0"),
+                gone("again-0"),
+                came("again-0"),
+                gone("again-0"),
+            ],
+            [2, 1, 2, 1],
+        ),
+        (
+            vec![
+                came("again-0"),
+                gone("again-0"),
+                came("again-1"),
+                gone("again-1"),
+            ],
+            [2, 1, 1, 0],
+        ),
+        (
+            vec![came("again-0"), renamed, gone("again-1")],
+            [2, 1, 0, 0],
+        ),
     ];
-    for updates in ways {
+    for (updates, least) in ways {
         let (setup, second) = connected_again(&[500; 2]);
         setup.continue_account(setup.account, second, AGAIN);
-        let mut held = Vec::new();
+        for ((at, update), least) in (2..).zip(updates).zip(least) {
+            setup.send(second, "item-2", update, at);
+            let held = setup.counted(setup.account, 500).len();
+            assert!((least..=2).contains(&held), "{held} of at least {least}");
+        }
+    }
+}
+
+/// A removed bank had two purchases of 5.00. The new connection reports one while it is pending, and posts it under another identifier, as banks do. Both stay counted.
+#[test]
+fn a_pending_purchase_posted_under_another_identifier_takes_no_old_one_along() {
+    for withdrawn in [&["again-0"][..], &[]] {
+        let (setup, second) = connected_again(&[500; 2]);
+        setup.continue_account(setup.account, second, AGAIN);
+        let pending = Transaction {
+            pending: true,
+            ..sent_by(AGAIN, "again-0", 500)
+        };
+        let posted = Transaction {
+            pending_transaction_id: Some("again-0".to_owned()),
+            ..sent_by(AGAIN, "again-1", 500)
+        };
+        let updates = [
+            update(vec![pending], vec![], &[], "d1"),
+            update(vec![posted], vec![], withdrawn, "d2"),
+        ];
         for (at, update) in (2..).zip(updates) {
             setup.send(second, "item-2", update, at);
-            held.push(setup.counted(setup.account, 500).len());
+            assert_eq!(setup.counted(setup.account, 500).len(), 2);
         }
-
-        assert_eq!([held[0], held[2]], [2; 2]);
-        assert!(held[1] >= 1 && held[3] >= 1, "{held:?}");
     }
 }
 

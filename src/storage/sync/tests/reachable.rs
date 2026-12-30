@@ -756,7 +756,7 @@ impl World {
             if bank.live {
                 sure = sure.max(reports);
             } else {
-                // One that leaves again takes the same purchase along, so it counts once.
+                // An identifier that leaves again takes the same purchase along, so it counts once. A purchase under a new identifier can take another one along.
                 let taken = |other: &Bank| {
                     let left = other.left.iter().filter(|(_, posted, removed)| {
                         here(other, posted) && removed.contains(&at)
