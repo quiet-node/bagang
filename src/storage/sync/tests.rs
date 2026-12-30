@@ -4977,12 +4977,19 @@ fn most(told: &BTreeMap<String, Told>, amount: i64) -> usize {
     latest.count()
 }
 
+/// Equal purchases that one update withdrew while it sent some under new identifiers, and what the bank had told of them before.
+type Renamed = (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<((usize, usize), i64)>,
+);
+
 /// Gives each new identifier that took the place of an equal withdrawn one in an update what the bank `told` of that one before, so that the two count as one purchase. `live` is what the live feed reported before the update, and `new` holds the identifiers that the connection sent in it for the first time. Of several equal ones, each can be each, so each has what was told of all.
 fn join_renamed(
     told: &mut BTreeMap<String, Told>,
     live: &BTreeMap<String, Option<i64>>,
     new: &std::collections::BTreeSet<String>,
-) {
+) -> Vec<Renamed> {
+    let mut renamed = Vec::new();
     for amount in [500, 600] {
         let of = |id: &&String| told.get(*id).and_then(|one| one.latest);
         let new: Vec<&String> = new.iter().filter(|id| of(id) == Some(amount)).collect();
@@ -5001,7 +5008,20 @@ fn join_renamed(
         for id in left[joined..].iter().chain(&new[..joined]) {
             told.get_mut(*id).unwrap().amounts.extend(&before);
         }
+        renamed.push((left.into_iter().cloned().collect(), before));
     }
+    renamed
+}
+
+/// Notes in `told` that the bank sends `id` again. It was then not the one of its group in `renamed` that got a new identifier, so each other one can have taken a purchase along.
+fn part_renamed(told: &mut BTreeMap<String, Told>, renamed: &mut Vec<Renamed>, id: &str) {
+    renamed.retain(|(left, before)| {
+        let back = left.contains(id);
+        for other in left.iter().filter(|other| back && *other != id) {
+            told.get_mut(other).unwrap().amounts.extend(before);
+        }
+        !back
+    });
 }
 
 /// Plays `steps` and checks after each update that no purchase is lost, none is counted too often, and no old report stays.
@@ -5009,6 +5029,7 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
     let mut sender = Sender::named();
     let mut told: BTreeMap<String, Told> = BTreeMap::new();
     let mut live: BTreeMap<String, Option<i64>> = BTreeMap::new();
+    let mut renamed = Vec::new();
     for step in steps {
         let changes = match step {
             PartStep::NewFeed => {
@@ -5036,6 +5057,7 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
         let new = new.filter(|id| !told.contains_key(id)).collect();
         for (id, amount) in &changes {
             if let Some(amount) = *amount {
+                part_renamed(&mut told, &mut renamed, id);
                 let one = told.entry(id.clone()).or_default();
                 one.latest = Some(amount);
                 let feed = (sender.connection, sender.feed);
@@ -5053,7 +5075,7 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
                 withdrawn.push(id.as_str());
             }
         }
-        join_renamed(&mut told, &before, &new);
+        renamed.extend(join_renamed(&mut told, &before, &new));
         // An update that sends and withdraws a purchase at once says nothing new the second time.
         let at_once = sent.iter().any(|(id, _)| withdrawn.contains(id));
         let pages = if at_once { 1 + sent.len() % 2 } else { 1 };
@@ -5251,6 +5273,33 @@ fn a_purchase_with_a_new_identifier_can_have_taken_only_one_along() {
 
     all.get_mut(&b).unwrap().latest = None;
     assert_eq!(least(&all, 500, |_| true), 1);
+}
+
+/// A later connection sent `a` and `c` at 5.00, withdrew both and sent `b`. One of the two is `b` now, and the other one can have taken one along. When either comes back, the one still withdrawn can have.
+#[test]
+fn a_purchase_that_comes_back_was_not_the_one_with_a_new_identifier() {
+    let feeds = [(1, 0), (2, 0)];
+    let told = |feed, latest| Told {
+        latest,
+        amounts: [(feed, 500)].into(),
+        feeds: [feed].into(),
+    };
+    for back in ["a", "c"] {
+        let mut all = BTreeMap::from(["p", "q", "r"].map(|id| {
+            let one = told(feeds[0], Some(500));
+            (id.to_owned(), one)
+        }));
+        all.extend(["a", "c"].map(|id| (id.to_owned(), told(feeds[1], None))));
+        all.insert("b".to_owned(), told(feeds[1], Some(500)));
+        let live = ["a", "c"].map(|id| (id.to_owned(), Some(500))).into();
+        let mut renamed = join_renamed(&mut all, &live, &["b".to_owned()].into());
+        assert_eq!(least(&all, 500, |_| true), 2);
+
+        part_renamed(&mut all, &mut renamed, back);
+        all.get_mut(back).unwrap().latest = Some(500);
+        assert_eq!(least(&all, 500, |_| true), 2, "{back}");
+        assert!(renamed.is_empty());
+    }
 }
 
 /// A new feed may send only some of the purchases, under the identifiers they had, or under new ones when it is that of a new connection. Two identifiers name two purchases for certain unless every feed that sent the one is older than every feed that sent the other. So no purchase that no later identifier can have renamed is lost, whichever feed sent it, and no report the live feed corrected or withdrew stays as it was. The reports of an identifier end together and come back together.

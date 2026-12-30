@@ -8393,7 +8393,12 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                     let place = reported[removed % reported.len()];
                     let old = provided[place].0.clone();
                     let key = provided[place].1;
-                    let ended = older_reports(&conn, &feeds[current], &old);
+                    // A posted purchase that only gets a new identifier ends no older report.
+                    let ended = if provided[place].2 {
+                        Default::default()
+                    } else {
+                        older_reports(&conn, &feeds[current], &old)
+                    };
                     provided[place].3 = false;
                     let id = format!("p-{}", provided.len());
                     provided.push((id.clone(), key, true, true, current));

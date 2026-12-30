@@ -247,6 +247,73 @@ fn a_purchase_that_comes_back_in_the_update_does_not_take_the_place_of_a_new_ide
     assert_eq!(sender.play("x b | x r"), [1, 0]);
 }
 
+/// `a` lies on the transaction that `r` had before the bank withdrew it, and the owner sorted `a`. One update gives `a` a new identifier and sends `r` again, posted or pending, in either order of the list. The category stays with the renamed purchase, and `r`, which nobody sorted, has none.
+#[test]
+fn a_purchase_that_comes_back_leaves_the_category_to_a_new_identifier() {
+    for (pending, first) in [(false, "b"), (false, "r"), (true, "b"), (true, "r")] {
+        let mut sender = played("r | x r | a");
+        let food = add_spending_category(path(&sender.setup), "Food");
+        sender.sort(sender.agent(), "a", food);
+        let row = sender.reported("a").id;
+        let renamed = Transaction {
+            pending_transaction_id: Some("a".to_owned()),
+            ..sent_by(&sender.account(), "b", 500)
+        };
+        let back = Transaction {
+            pending,
+            ..sent_by(&sender.account(), "r", 500)
+        };
+        let mut sent = vec![renamed, back];
+        if first == "r" {
+            sent.reverse();
+        }
+        sender.tell(sent, &["a"], &[]);
+        let case = format!("pending: {pending}, first: {first}");
+        assert_eq!(sender.reported("b").id, row, "{case}");
+        let sorted = ["b", "r"].map(|id| sender.reported(id).category);
+        assert_eq!(sorted, [Some(food), None], "{case}");
+        let counted = if pending { 1 } else { 2 };
+        assert_eq!(sender.amounts().len(), counted, "{case}");
+    }
+}
+
+/// The same when a correction says the update again.
+#[test]
+fn a_correction_leaves_the_category_to_a_new_identifier_beside_a_purchase_that_comes_back() {
+    for renamed in ["x a, b, r", "x a, r, b"] {
+        let mut sender = played("p | REMOVE | r | x r | a");
+        let food = add_spending_category(path(&sender.setup), "Food");
+        sender.sort(sender.agent(), "a", food);
+        sender.play(renamed);
+        let check = |sender: &Sender| {
+            let sorted = ["b", "r"].map(|id| sender.reported(id).category);
+            assert_eq!(sorted, [Some(food), None], "{renamed}");
+            assert_eq!(sender.amounts(), [500, 500], "{renamed}");
+        };
+        check(&sender);
+        sender.correct_and_back(3, check);
+    }
+}
+
+/// One of two new identifiers takes the place of the withdrawn purchase, the first by name. The other one is a new purchase, so it comes after `r`, which has its transaction and its category again.
+#[test]
+fn a_second_new_identifier_does_not_take_the_place_of_a_purchase_that_comes_back() {
+    for renamed in ["x a, b, c, r", "x a, r, c, b", "x a, c, r, b"] {
+        let mut sender = played("r, a");
+        let [food, rent] =
+            ["Food", "Rent"].map(|name| add_spending_category(path(&sender.setup), name));
+        let agent = sender.agent();
+        sender.sort(agent, "a", food);
+        sender.sort(agent, "r", rent);
+        let rows = ["a", "r"].map(|id| sender.reported(id).id);
+        assert_eq!(sender.play("x r"), [1]);
+        assert_eq!(sender.play(renamed), [3], "{renamed}");
+        assert_eq!(["b", "r"].map(|id| sender.reported(id).id), rows);
+        let sorted = ["b", "r", "c"].map(|id| sender.reported(id).category);
+        assert_eq!(sorted, [Some(food), Some(rent), None], "{renamed}");
+    }
+}
+
 /// A refused copy stores no purchase, and a correction does not know of it, so its identifier counts as one never sent.
 #[test]
 fn an_identifier_that_was_only_refused_before_is_a_new_one() {
@@ -268,6 +335,17 @@ fn an_identifier_that_comes_back_beside_the_one_that_took_its_place_is_a_second_
             );
             assert!(sender.live_reports().is_empty());
         }
+    }
+}
+
+/// One update withdraws two purchases and sends one new identifier. One of the two was cancelled, so it takes one of the removed connection along. When the one that was taken for the renamed one comes back, the bank can hold two or three: its messages do not say whether the other one was renamed. Two are counted until that one comes back too.
+#[test]
+fn one_of_two_withdrawn_purchases_comes_back_beside_the_new_identifier() {
+    for (last, counted) in [("b | a", [3, 3, 2, 3, 3]), ("a | b", [3, 3, 2, 2, 3])] {
+        assert_counted(
+            &format!("p, q, r | REMOVE | a, b | x a, x b, c | {last}"),
+            &counted,
+        );
     }
 }
 
@@ -329,6 +407,34 @@ fn an_unequal_or_known_purchase_is_no_new_identifier_of_a_withdrawn_one() {
         let live = sender.live_reports();
         assert!(!live.contains(&"account-1-0 p".to_owned()), "{text}");
         assert!(live.iter().any(|report| report.ends_with(" b")), "{text}");
+    }
+}
+
+/// A pending purchase that posts is no new identifier of a posted one. Its category carries over by the identifier the bank names (ADR-0023 decision 28), also beside a purchase that comes back.
+#[test]
+fn a_purchase_that_posts_beside_one_that_comes_back_keeps_its_category() {
+    for first in ["b", "r"] {
+        let mut sender = played("r | x r");
+        let food = add_spending_category(path(&sender.setup), "Food");
+        let feed = sender.account();
+        let waiting = Transaction {
+            pending: true,
+            ..sent_by(&feed, "a", 500)
+        };
+        sender.tell(vec![waiting], &[], &[]);
+        sender.sort(sender.agent(), "a", food);
+        let posted = Transaction {
+            pending_transaction_id: Some("a".to_owned()),
+            ..sent_by(&feed, "b", 500)
+        };
+        let mut sent = vec![posted, sent_by(&feed, "r", 500)];
+        if first == "r" {
+            sent.reverse();
+        }
+        sender.tell(sent, &["a"], &[]);
+        let sorted = ["b", "r"].map(|id| sender.reported(id).category);
+        assert_eq!(sorted, [Some(food), None], "first: {first}");
+        assert_eq!(sender.amounts(), [500, 500]);
     }
 }
 
