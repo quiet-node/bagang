@@ -4397,6 +4397,51 @@ fn an_undo_gives_a_copy_no_later_category_of_the_other_one() {
     }
 }
 
+/// A row can show a category that no purchase on it has. A file reports the older copy too, and the two copies are one there with Rent, which was set on the newer one. The bank changes the amount of the newer one, so both reports go to another transaction, and the row of the file stays. It shows the same as the newer copy after the undo of Rent, after the undo of that undo, and after a correction of the older copy and its way back. Rent was not set on the row, and neither is the category that the undo gives back: a third report there takes the one or the other along to another account and back, as it does without an undo (issue #574).
+#[test]
+fn an_undo_gives_a_row_the_category_of_a_purchase_that_left_but_does_not_set_it_there() {
+    for (undos, shows) in [(0, "Rent"), (1, "Food"), (2, "Rent")] {
+        let copies = Copies::new();
+        let account = copies.setup.account;
+        copies.setup.import_into_any(account, &[500]);
+        copies.set(copies.wrong, copies.food);
+        let mut last = copies.set(copies.wrong, copies.rent).unwrap();
+        copies.join();
+        assert_eq!(copies.names(account), ["Rent"]);
+        assert_eq!(copies.setup.total(), 500);
+        let changed = vec![sent_by(AGAIN, "again-0", 700)];
+        let changes = update(vec![], changed, &[], "d2");
+        copies.setup.send(copies.second, "item-2", changes, 3);
+        assert_eq!(copies.names(account), ["Rent"; 2]);
+        assert_eq!(copies.setup.total(), 1_200);
+
+        for _ in 0..undos {
+            last = copies.undo(last);
+        }
+        assert_eq!(copies.names(account), [shows; 2], "{undos}");
+        assert_eq!(copies.setup.total(), 1_200, "{undos}");
+
+        let away = copies.older(account, None);
+        assert_eq!(copies.names(account), [shows; 2], "{undos}");
+        assert_eq!(copies.setup.total(), 1_700, "{undos}");
+        copies.older(away, Some(account));
+        assert_eq!(copies.names(account), [shows; 2], "{undos}");
+        assert_eq!(copies.setup.total(), 1_200, "{undos}");
+
+        let (third, _) = copies.third(Some(account));
+        assert_eq!(copies.names(account), [shows; 2], "{undos}");
+        let away = copies.setup.correct(third, THIRD, account, None);
+        let away = away.unwrap().1;
+        assert_eq!(copies.names(account), ["none", shows], "{undos}");
+        assert_eq!(copies.names(away), [shows], "{undos}");
+        assert_eq!(copies.setup.total(), 1_700, "{undos}");
+        let back = copies.setup.correct(third, THIRD, away, Some(account));
+        back.unwrap();
+        assert_eq!(copies.names(account), [shows; 2], "{undos}");
+        assert_eq!(copies.setup.total(), 1_200, "{undos}");
+    }
+}
+
 /// A merge that is undone, and another category for a rule that is undone, leave the same as if neither had been: they change the category of a choice, and not whose it is. The older copy gets Rent after that, and the newer one keeps its own Food when the two are one again.
 #[test]
 fn the_undo_of_a_merge_or_of_a_rules_other_category_changes_no_choice() {
