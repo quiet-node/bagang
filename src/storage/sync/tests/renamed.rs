@@ -1,4 +1,4 @@
-//! A purchase that only gets a new identifier: one update withdraws it and sends an equal one that the connection never sent before (ADR-0006 decision 6, issue #573). `p`, `q` and `r` are purchases of a removed connection, the others are those of the connection after it. Every purchase is one of 5.00 on one day unless a test says otherwise.
+//! A purchase that only gets a new identifier: one update withdraws it and sends an equal one that the connection never sent before (ADR-0006 decision 6, issue #573). The purchases that a history names before `REMOVE`, such as `p` and `q`, are those of a removed connection, the others are those of the connection after it. Every purchase is one of 5.00 on one day unless a test says otherwise.
 use super::*;
 use crate::storage::testing::StoredTransaction;
 

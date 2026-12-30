@@ -2554,6 +2554,20 @@ impl Setup {
             .unwrap()
     }
 
+    /// How many purchases of `amount` are counted that the feed of the provider's `account` does not report.
+    fn counted_only_elsewhere(&self, account: &str, amount: i64) -> usize {
+        let links = self.feed_links();
+        let reported = |id: i64| {
+            let mut here = links
+                .iter()
+                .filter(|(on, feed, ..)| *on == id && feed == account);
+            here.any(|(.., ended)| !ended)
+        };
+        let stored = transactions(&self.path).into_iter();
+        let counted = stored.filter(|row| row.counted && row.amount == amount);
+        counted.filter(|row| !reported(row.id.0)).count()
+    }
+
     /// The amounts of the counted transactions, in the order stored.
     fn counted_amounts(&self) -> Vec<i64> {
         transactions(&self.path)
@@ -4133,74 +4147,150 @@ fn times(amounts: &[i64], amount: i64) -> usize {
     amounts.iter().filter(|one| **one == amount).count()
 }
 
+/// Plays a bank that buys, corrects, withdraws and renames equal purchases while its feed is replaced, with the identifiers kept when `keeps`. `feeds` holds the updates of each feed, and each feed ends with one that sends the rest. Whenever the live feed has reported every purchase, the engine counts exactly the bank's purchases, and at the end the journal explains each link and fact.
+///
+/// One more can be counted for an update that withdraws a purchase and sends an equal older one for the first time under the new feed's identifier: to the engine that is a new identifier of the withdrawn one (ADR-0006 decision 6). It is allowed only while such a purchase is counted that only an earlier feed reports. Returns how many more of each amount are allowed at the end.
+fn play_bank(
+    keeps: bool,
+    feeds: Vec<Vec<[BankStep; 4]>>,
+) -> Result<[(i64, usize); 2], TestCaseError> {
+    let setup = setup();
+    let mut bank = [BankPurchase::default(); 4];
+    let mut allowed = [(500, 0), (600, 0)];
+    let mut minute = 0;
+    for (feed, updates) in feeds.into_iter().enumerate() {
+        let account = format!("account-of-feed-{feed}");
+        setup
+            .raw()
+            .execute(
+                "UPDATE accounts SET provider_account = ?1 WHERE id = ?2",
+                rusqlite::params![account, setup.account.0],
+            )
+            .unwrap();
+        for purchase in &mut bank {
+            purchase.sent = false;
+        }
+        for steps in updates.into_iter().chain([[BankStep::Send; 4]]) {
+            let mut sent = Vec::new();
+            let mut withdrawn = Vec::new();
+            let mut ended = Vec::new();
+            let mut sent_anew = Vec::new();
+            for (number, (purchase, step)) in bank.iter_mut().zip(steps).enumerate() {
+                let name = |renamed| {
+                    if keeps {
+                        format!("p{number}-{renamed}")
+                    } else {
+                        format!("f{feed}-p{number}-{renamed}")
+                    }
+                };
+                let before = *purchase;
+                let (reports, withdraws) = purchase.take(step, name);
+                if purchase.amount.is_none() {
+                    ended.extend(before.amount);
+                } else if purchase.sent && !before.sent && !keeps {
+                    sent_anew.extend(before.amount);
+                }
+                withdrawn.extend(withdraws);
+                sent.extend(reports.map(|(id, amount)| Transaction {
+                    account_id: account.clone(),
+                    ..posted(&id, amount, "2026-12-01", "SHOP")
+                }));
+            }
+            minute += 1;
+            let withdrawn: Vec<&str> = withdrawn.iter().map(String::as_str).collect();
+            setup.apply(
+                update(sent, vec![], &withdrawn, &format!("c{minute}")),
+                minute,
+            );
+            let all_sent = bank.iter().all(|one| one.sent || one.amount.is_none());
+            for (amount, more) in &mut allowed {
+                // Those the live feed has not sent yet are counted by an earlier feed alone too.
+                let unsent = bank
+                    .iter()
+                    .filter(|one| !one.sent && one.amount == Some(*amount));
+                let left = setup
+                    .counted_only_elsewhere(&account, *amount)
+                    .saturating_sub(unsent.count());
+                *more += times(&ended, *amount).min(times(&sent_anew, *amount));
+                *more = left.min(*more);
+                if all_sent {
+                    let held = bank
+                        .iter()
+                        .filter(|one| one.amount == Some(*amount))
+                        .count();
+                    let counted = times(&setup.counted_amounts(), *amount);
+                    prop_assert!(
+                        (held..=held + *more).contains(&counted),
+                        "{} counted at {}, the bank holds {}, and {} more are allowed",
+                        counted,
+                        amount,
+                        held,
+                        more
+                    );
+                }
+            }
+        }
+    }
+    assert_journal_explains(&setup);
+    Ok(allowed)
+}
+
 proptest! {
     #![proptest_config(crate::proptest_cases::config(48))]
 
-    /// A bank buys, corrects, withdraws and renames equal purchases while its feed is replaced, with the identifiers kept or not. Whenever the live feed has reported every purchase, the engine counts exactly the bank's purchases, and the journal explains each link and fact.
-    ///
-    /// One more can be counted for each update that withdraws a purchase and sends an equal older one for the first time under the new feed's identifier: to the engine that is a new identifier of the withdrawn one (ADR-0006 decision 6).
+    /// The rule of [`play_bank`] on random histories.
     #[test]
     fn a_bank_s_purchases_are_counted_as_the_bank_holds_them_through_each_new_feed(
         keeps in any::<bool>(),
         feeds in prop::collection::vec(prop::collection::vec(prop::array::uniform4(bank_step()), 1..5), 1..4),
     ) {
-        let setup = setup();
-        let mut bank = [BankPurchase::default(); 4];
-        let mut allowed = [(500, 0), (600, 0)];
-        let mut minute = 0;
-        for (feed, updates) in feeds.into_iter().enumerate() {
-            let account = format!("account-of-feed-{feed}");
-            setup
-                .raw()
-                .execute("UPDATE accounts SET provider_account = ?1 WHERE id = ?2", rusqlite::params![account, setup.account.0])
-                .unwrap();
-            for purchase in &mut bank {
-                purchase.sent = false;
-            }
-            for steps in updates.into_iter().chain([[BankStep::Send; 4]]) {
-                let mut sent = Vec::new();
-                let mut withdrawn = Vec::new();
-                let mut ended = Vec::new();
-                let mut sent_anew = Vec::new();
-                for (number, (purchase, step)) in bank.iter_mut().zip(steps).enumerate() {
-                    let name = |renamed| if keeps { format!("p{number}-{renamed}") } else { format!("f{feed}-p{number}-{renamed}") };
-                    let before = *purchase;
-                    let (reports, withdraws) = purchase.take(step, name);
-                    if purchase.amount.is_none() {
-                        ended.extend(before.amount);
-                    } else if purchase.sent && !before.sent && !keeps {
-                        sent_anew.extend(before.amount);
-                    }
-                    withdrawn.extend(withdraws);
-                    sent.extend(reports.map(|(id, amount)| Transaction {
-                        account_id: account.clone(),
-                        ..posted(&id, amount, "2026-12-01", "SHOP")
-                    }));
-                }
-                for (amount, more) in &mut allowed {
-                    *more += times(&ended, *amount).min(times(&sent_anew, *amount));
-                }
-                minute += 1;
-                let withdrawn: Vec<&str> = withdrawn.iter().map(String::as_str).collect();
-                setup.apply(update(sent, vec![], &withdrawn, &format!("c{minute}")), minute);
-                if bank.iter().all(|purchase| purchase.sent || purchase.amount.is_none()) {
-                    let held: Vec<i64> = bank.iter().filter_map(|purchase| purchase.amount).collect();
-                    let counted = setup.counted_amounts();
-                    for (amount, more) in allowed {
-                        let [counted, held] = [&counted, &held].map(|all| times(all, amount));
-                        prop_assert!(
-                            (held..=held + more).contains(&counted),
-                            "{} counted at {}, the bank holds {}, and {} more are allowed",
-                            counted,
-                            amount,
-                            held,
-                            more
-                        );
-                    }
-                }
-            }
-        }
-        assert_journal_explains(&setup);
+        play_bank(keeps, feeds)?;
+    }
+}
+
+/// One more purchase is allowed only when an update really leaves one behind that an earlier feed alone reports, and only while it is counted.
+#[test]
+fn one_more_purchase_is_allowed_only_while_an_earlier_feed_alone_reports_it() {
+    use BankStep::{Hold, Send, Set, Withdraw};
+    let two = vec![[Set(500), Set(500), Hold, Hold]];
+    let cancelled = [Withdraw, Send, Hold, Hold];
+    for (case, feeds, more) in [
+        (
+            "the other old purchase is sent while the first one is withdrawn",
+            vec![two.clone(), vec![[Send, Hold, Hold, Hold], cancelled]],
+            1,
+        ),
+        (
+            "a new purchase takes the one left behind",
+            vec![
+                two,
+                vec![
+                    [Send, Hold, Hold, Hold],
+                    cancelled,
+                    [Hold, Hold, Set(500), Hold],
+                ],
+            ],
+            0,
+        ),
+        (
+            "the older report ended before",
+            vec![
+                vec![[Set(500), Hold, Hold, Hold]],
+                vec![
+                    [Hold, Set(500), Hold, Hold],
+                    [Hold, Withdraw, Hold, Hold],
+                    [Hold, Hold, Set(500), Hold],
+                    [Send, Hold, Withdraw, Hold],
+                ],
+            ],
+            0,
+        ),
+    ] {
+        assert_eq!(
+            play_bank(false, feeds).unwrap(),
+            [(500, more), (600, 0)],
+            "{case}"
+        );
     }
 }
 
