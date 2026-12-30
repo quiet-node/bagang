@@ -4248,16 +4248,49 @@ proptest! {
     }
 }
 
-/// One more purchase is allowed only when an update really leaves one behind that an earlier feed alone reports, and only while it is counted.
+/// One more purchase is allowed only when an update really leaves one behind that an earlier feed alone reports, and only while it is counted. Each one more needs a cancelled purchase of its own.
 #[test]
 fn one_more_purchase_is_allowed_only_while_an_earlier_feed_alone_reports_it() {
-    use BankStep::{Hold, Send, Set, Withdraw};
+    use BankStep::{Hold, Rename, Send, Set, Withdraw};
     let two = vec![[Set(500), Set(500), Hold, Hold]];
+    let four = vec![[Set(500); 4]];
+    let both = [Send, Send, Hold, Hold];
     let cancelled = [Withdraw, Send, Hold, Hold];
     for (case, feeds, more) in [
         (
             "the other old purchase is sent while the first one is withdrawn",
             vec![two.clone(), vec![[Send, Hold, Hold, Hold], cancelled]],
+            1,
+        ),
+        (
+            "a second purchase is cancelled in the same way",
+            vec![
+                four.clone(),
+                vec![
+                    both,
+                    [Withdraw, Hold, Send, Hold],
+                    [Hold, Withdraw, Hold, Send],
+                ],
+            ],
+            2,
+        ),
+        (
+            "one update cancels both",
+            vec![four, vec![both, [Withdraw, Withdraw, Send, Send]]],
+            2,
+        ),
+        (
+            "new identifiers and a third feed follow without a cancelled purchase",
+            vec![
+                two.clone(),
+                vec![
+                    [Send, Hold, Hold, Hold],
+                    cancelled,
+                    [Hold, Rename, Hold, Hold],
+                    [Hold, Rename, Hold, Hold],
+                ],
+                vec![[Hold, Send, Hold, Hold], [Hold, Rename, Hold, Hold]],
+            ],
             1,
         ),
         (
