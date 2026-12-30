@@ -24,7 +24,7 @@ pub(crate) struct RefusedStep(());
 /// Until the program allows the step, the engine has known faults on such histories. Random cases would meet one now and then on a pull request that has nothing to do with it. The seed is one whose cases meet none that the rule does not name, so a failure comes from the change at hand, and a pass says nothing about those faults. A random test beside each of these checks the same rule without the step. The steps are:
 ///
 /// - A new account identifier on a live connection, until issue #375. The sync stores no transaction for it and keeps a refusal, which `a_transaction_for_an_account_this_connection_does_not_hold_is_kept_as_a_refusal_not_stored` in `src/storage/sync/tests.rs` shows. The faults are issues #534, #544, #545 and #562.
-/// - The import of a file, until issue #324. `PLAID_ONLY` in `src/ops.rs` refuses it. The fault is issue #447, and the check of the way back in `src/storage/sync/tests/correct.rs` names it.
+/// - The import of a file, which `PLAID_ONLY` in `src/ops.rs` refuses since issue #324. The fault is issue #447, and the check of the way back in `src/storage/sync/tests/correct.rs` names it.
 ///
 /// The change that allows a step puts its tests in a `proptest!` block with [`config`], and the change that allows the last one deletes this function. The macro `proptest!` is not used here because it reads the variables `PROPTEST_*` after the configuration that a test gives it.
 pub(crate) fn check_refused_step<S: Strategy>(

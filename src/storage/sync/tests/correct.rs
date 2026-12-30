@@ -3184,6 +3184,10 @@ enum LiveAndWithdrawn {
     SetOnNone,
     /// It was set on the live one too, which has another one since and was there before the correction.
     SetOnLiveToo,
+    /// The withdrawn one is that of an excluded file.
+    OfAnExcludedFile,
+    /// The withdrawn one is beside an excluded file with another category, and a file of another transaction has the one that shows.
+    BesideAnExcludedFile,
 }
 
 /// After a correction a transaction shows the category of a withdrawn purchase there, and the check of the random tests refuses it when a live one has its own. It accepts it when both were one purchase as far as one can tell, and the category that shows was set last.
@@ -3200,14 +3204,27 @@ fn the_check_of_a_moved_purchase_finds_the_category_of_a_withdrawn_one() {
         (LiveAndWithdrawn::NotMoved, true),
         (LiveAndWithdrawn::SetOnNone, true),
         (LiveAndWithdrawn::SetOnLiveToo, true),
+        (LiveAndWithdrawn::OfAnExcludedFile, true),
+        (LiveAndWithdrawn::BesideAnExcludedFile, false),
     ] {
         let mut story = Story::new(2, false);
         story.play(&[StoryStep::Move(0, Some(1))]).unwrap();
         let connection = story.feeds[1].0.0;
+        let excluded = matches!(
+            case,
+            LiveAndWithdrawn::OfAnExcludedFile | LiveAndWithdrawn::BesideAnExcludedFile
+        );
+        if excluded {
+            let account = story.feeds[1].2;
+            story.setup.import_into_any(account, &[500, 500]);
+            story.setup.exclude(ImportId(1));
+        }
         let [live, withdrawn] = ["again-0", "ended"].map(|name| (connection, name.to_owned()));
         let sources = story.sources();
         let on = sources[&live].0;
-        let mut there = sources.keys().filter(|source| sources[*source].0 == on);
+        let mut there = sources
+            .keys()
+            .filter(|source| source.0 != 0 && sources[*source].0 == on);
         let another = there.find(|source| **source != live).unwrap().clone();
         let elsewhere = sources.values().find(|(id, _)| *id != on).unwrap().0;
         let [first, other, shows] = story.categories.map(|category| {
@@ -3228,7 +3245,20 @@ fn the_check_of_a_moved_purchase_finds_the_category_of_a_withdrawn_one() {
             LiveAndWithdrawn::SetOnLiveToo => (vec![shows], vec![shows, first]),
             _ => (vec![shows], vec![first]),
         };
-        story.set.insert(withdrawn, ended);
+        let files: Vec<_> = sources.iter().filter(|(source, _)| source.0 == 0).collect();
+        assert_eq!(files.len(), if excluded { 2 } else { 0 });
+        for (file, at) in files {
+            let here = at.0 == on;
+            let of_file = if here == (case == LiveAndWithdrawn::OfAnExcludedFile) {
+                shows
+            } else {
+                other
+            };
+            story.set.insert(file.clone(), vec![of_file]);
+        }
+        if case != LiveAndWithdrawn::OfAnExcludedFile {
+            story.set.insert(withdrawn, ended);
+        }
         story.set.insert(live.clone(), lives);
         if case == LiveAndWithdrawn::AnotherHasNone {
             story.set.insert(another.clone(), vec![]);
@@ -3409,6 +3439,163 @@ fn the_check_of_the_way_back_accepts_only_the_end_of_a_borrowed_category() {
         let borrowed = matches!(ended, Ended::Borrowed | Ended::BorrowedFromWithdrawn);
         assert_eq!(checked.is_ok(), borrowed, "{ended:?}: {checked:?}");
     }
+}
+
+/// Where the category comes from that appears on a purchase in one case of [`the_check_of_the_way_back_accepts_a_new_category_only_from_a_withdrawn_report`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Appears {
+    /// The withdrawn report of another connection brings it.
+    WithTheReport,
+    /// The same, and the purchase showed another one before.
+    InsteadOfAnother,
+    /// The same, and the purchase had one of its own.
+    BesideItsOwn,
+    /// Nobody set it.
+    FromNobody,
+    /// The report had it before it got another one.
+    FromAnEarlierChoice,
+    /// The report is of the same connection.
+    OfTheSameConnection,
+    /// The report was live before the correction, and an equal purchase is reported in its place.
+    WithdrawnByTheCorrection,
+    /// The report was on this transaction before.
+    ThereBefore,
+    /// The report is on another transaction.
+    FromElsewhere,
+    /// Another purchase of the transaction was given one later.
+    WithALaterOne,
+}
+
+/// The way back gives a purchase a category that it did not show before. The check accepts that only for the open fault #584.
+#[test]
+fn the_check_of_the_way_back_accepts_a_new_category_only_from_a_withdrawn_report() {
+    for case in [
+        Appears::WithTheReport,
+        Appears::InsteadOfAnother,
+        Appears::BesideItsOwn,
+        Appears::FromNobody,
+        Appears::FromAnEarlierChoice,
+        Appears::OfTheSameConnection,
+        Appears::WithdrawnByTheCorrection,
+        Appears::ThereBefore,
+        Appears::FromElsewhere,
+        Appears::WithALaterOne,
+    ] {
+        let mut story = Story::new(2, true);
+        let [older, newer] = [0, 1].map(|place| story.feeds[place].0.0);
+        let sources = story.sources();
+        let here = (newer, "again-0".to_owned());
+        let (on, _) = sources[&here];
+        let report = if case == Appears::OfTheSameConnection {
+            (newer, "again-1".to_owned())
+        } else {
+            let mut there = sources.iter().filter(|(_, at)| at.0 == on);
+            let older = there.find(|(source, _)| source.0 == older);
+            older.unwrap().0.clone()
+        };
+        let mut others = sources
+            .keys()
+            .filter(|source| **source != here && **source != report);
+        let another = others.next().unwrap().clone();
+        let elsewhere = sources.values().find(|at| at.0 != on).unwrap().0;
+        let [food, rent, _] = story.categories.map(|category| category.0);
+        story.setup.categorize(TransactionId(on), rent);
+        let earlier = story.showing(on).unwrap();
+        story.setup.categorize(TransactionId(on), food);
+        let set = story.showing(on).unwrap();
+        let later = (BatchId(set.0.0 + 1), earlier.1);
+        // The program never moves a link. Here the case is planted.
+        let free = "DROP TRIGGER transaction_links_keep_their_facts";
+        story.setup.raw().execute(free, []).unwrap();
+        let put = |source: &Source, at: i64, live: bool| {
+            let removed = "UPDATE transaction_links SET transaction_id = ?3, removed_at = CASE WHEN ?4 THEN NULL ELSE ifnull(removed_at, ?5) END
+                 WHERE provider_connection_id = ?1 AND source_identifier = ?2";
+            let values = rusqlite::params![source.0, source.1, at, live, 1];
+            assert_eq!(story.setup.raw().execute(removed, values).unwrap(), 1);
+        };
+        for other in others {
+            put(other, elsewhere, false);
+        }
+        let swapped = case == Appears::WithdrawnByTheCorrection;
+        let there = if case == Appears::WithALaterOne {
+            on
+        } else {
+            elsewhere
+        };
+        put(&another, there, swapped);
+        let is = if case == Appears::FromElsewhere {
+            elsewhere
+        } else {
+            on
+        };
+        put(&report, is, false);
+        let of_report = match case {
+            Appears::FromNobody => vec![],
+            Appears::FromAnEarlierChoice => vec![set, (set.0, earlier.1)],
+            _ => vec![earlier, set],
+        };
+        story.set.insert(report.clone(), of_report);
+        if case == Appears::BesideItsOwn {
+            story.set.insert(here.clone(), vec![earlier]);
+        }
+        if case == Appears::WithALaterOne {
+            story.set.insert(another.clone(), vec![later]);
+        }
+        let mut before = story.sources();
+        let mut shown = story.shown();
+        if swapped {
+            let equal = shown.remove(&another).unwrap();
+            shown.insert(report.clone(), equal);
+            before.insert(another, (elsewhere, false));
+        }
+        let was = if case == Appears::ThereBefore {
+            on
+        } else {
+            elsewhere
+        };
+        before.insert(report, (was, swapped));
+        shown.get_mut(&here).unwrap().1 = (case == Appears::InsteadOfAnother).then_some(rent);
+
+        let checked = story.comes_back(&before, &shown, &Shown::new());
+
+        assert_eq!(
+            checked.is_ok(),
+            case == Appears::WithTheReport,
+            "{case:?}: {checked:?}"
+        );
+    }
+}
+
+/// The history that needs the exception for the open fault #584. The purchase shows no category before the last correction, and the one of its withdrawn report after it.
+#[test]
+fn a_category_missing_after_a_correction_appears_on_the_next_way_back() {
+    let pick = |place: usize| self::pick(place, 2);
+    let mut story = Story::new(1, true);
+    let shown = |story: &Story| -> Vec<_> {
+        let rows = transactions(&story.setup.path).into_iter();
+        let counted = rows.filter(|row| row.counted);
+        counted
+            .map(|row| (row.account == story.setup.account, row.amount, row.category))
+            .collect()
+    };
+    let food = story.categories[0].0;
+    let before = [
+        StoryStep::Correct(pick(1), pick(0), true),
+        StoryStep::Change(pick(0)),
+        StoryStep::Correct(pick(1), pick(0), false),
+        StoryStep::Rename(pick(0)),
+        StoryStep::Classify(pick(0), 0),
+    ];
+    story.play(&before).unwrap();
+    assert_eq!(shown(&story), [(true, 500, Some(food)), (false, 512, None)]);
+    story
+        .play(&[StoryStep::Correct(pick(1), pick(0), false)])
+        .unwrap();
+    assert_eq!(shown(&story), [(true, 512, None)]);
+    story
+        .play(&[StoryStep::Correct(pick(0), pick(0), true)])
+        .unwrap();
+    assert_eq!(shown(&story), [(true, 512, Some(food))]);
 }
 
 /// Two copies of a purchase that are two transactions, as the bank connected again with its account wrongly answered as a new one, and what sorts them.
@@ -8417,7 +8604,7 @@ fn files() -> impl Strategy<Value = Vec<FileSteps>> {
     prop::collection::vec((import, prop::option::of((index(), index()))), 1..=2)
 }
 
-/// The history with an import of each of the files, which the program refuses until issue #324, and with their exclusions.
+/// The history with an import of each of the files, which the program refuses since issue #324, and with their exclusions.
 fn with_files(
     mut steps: Vec<StoryStep>,
     files: Vec<FileSteps>,
@@ -9059,6 +9246,8 @@ impl Story {
     /// For the same reason another one of two equal purchases of a connection can be the one it reports afterwards. The one that is withdrawn then takes its own category along, and the purchase that is left shows none: a known fault (#447), which is accepted only in a history with a file, because nobody can import one today (#324).
     ///
     /// A category can end on a purchase when it was set on no purchase of its transaction: it showed that of another one, which was one transaction with it at some time (the limit of ADR-0006 decision 14). The purchase it was set on still has it then, or was withdrawn.
+    ///
+    /// A category can appear on a purchase that never had one of its own. The withdrawn report of another connection was on another transaction, although it is the same purchase, and the way back brings it here with the category that was set on it. That is the open fault #584: the category was missing before the correction. Nothing on the transaction was given another one later.
     fn comes_back(
         &self,
         before: &BTreeMap<Source, (i64, bool)>,
@@ -9132,6 +9321,27 @@ impl Story {
                 *shows = *showed;
                 continue;
             }
+            let missed = |set: Setting| {
+                let brings = |(other, now): (&Source, &(i64, bool))| {
+                    let own = self.set.get(other).and_then(|set| set.last());
+                    let elsewhere = |left: &(i64, bool)| !left.1 && left.0 != was.0;
+                    now.0 == is.0
+                        && other.0 != source.0
+                        && own == Some(&set)
+                        && before.get(other).is_some_and(elsewhere)
+                };
+                let mut there = sources.iter().filter(|(_, now)| now.0 == is.0);
+                self.set.get(source).is_none_or(Vec::is_empty)
+                    && sources.iter().any(brings)
+                    && there.all(|(other, _)| {
+                        let sets = self.set.get(other).into_iter().flatten();
+                        sets.map(|other| other.0).max() <= Some(set.0)
+                    })
+            };
+            if showed.is_none() && self.showing(is.0).is_some_and(missed) {
+                *shows = *showed;
+                continue;
+            }
             let others = beside(&sources, is);
             if others != beside(before, was) {
                 let brought = others
@@ -9161,7 +9371,7 @@ impl Story {
         Ok(())
     }
 
-    /// Checks that a step that is no undo loses no category: a purchase that has one shows one, when it showed one before, as in `shown`, or when a correction moved a purchase to or from its transaction. A purchase that a correction moved shows no category of its own that a later one replaced; it also shows no category of a withdrawn purchase there when a live one has its own, unless the withdrawn one had that own category before. A category of a shared call can be that of another purchase and is not checked. `before` holds the transactions before a correction, and nothing for another step. Only an undo leaves a transaction without a category although a purchase there has one (ADR-0003 decision 5).
+    /// Checks that a step that is no undo loses no category: a purchase that has one shows one, when it showed one before, as in `shown`, or when a correction moved a purchase to or from its transaction. A purchase that a correction moved shows no category of its own that a later one replaced; it also shows no category of a withdrawn purchase there when a live one has its own, unless the withdrawn one had that own category before or is the purchase of an excluded file, whose row keeps its category. A category of a shared call can be that of another purchase and is not checked. `before` holds the transactions before a correction, and nothing for another step. Only an undo leaves a transaction without a category although a purchase there has one (ADR-0003 decision 5).
     fn keeps(
         &self,
         shown: &Shown,
@@ -9191,11 +9401,17 @@ impl Story {
                     .skip_while(|set| !own(true).any(|own| own.last() == Some(*set)));
                 sets.any(|set| *set == shows)
             };
+            // The row of a file keeps its category, also while the file is excluded.
+            let of_a_file = now.iter().any(|(source, at)| {
+                let own = self.set.get(source);
+                source.0 == 0 && at.0 == *id && own.is_some_and(|own| own.contains(&shows))
+            });
             prop_assert!(
                 !own(false).any(|own| own.contains(&shows))
                     || own(true).all(|own| own.is_empty())
                     || own(true).any(|own| own.contains(&shows))
-                    || own(false).any(later),
+                    || own(false).any(later)
+                    || of_a_file,
                 "transaction {} shows {:?} of a withdrawn purchase, and a live one there has its own",
                 id,
                 shows
@@ -9718,7 +9934,7 @@ proptest! {
     }
 }
 
-/// The rule of `corrections_lose_nothing_the_owner_set` with the import of a file, which the program refuses until issue #324.
+/// The rule of `corrections_lose_nothing_the_owner_set` with the import of a file, which the program refuses since issue #324.
 #[test]
 fn corrections_beside_a_file_lose_nothing_the_owner_set() {
     let steps = prop::collection::vec(story_step(), 1..12);
@@ -9731,7 +9947,7 @@ fn corrections_beside_a_file_lose_nothing_the_owner_set() {
     );
 }
 
-/// The rule of `choices_around_a_correction_are_kept` with the import of a file, which the program refuses until issue #324.
+/// The rule of `choices_around_a_correction_are_kept` with the import of a file, which the program refuses since issue #324.
 #[test]
 fn choices_around_a_correction_beside_a_file_are_kept() {
     let steps = choices_around_a_correction();
@@ -9742,6 +9958,33 @@ fn choices_around_a_correction_beside_a_file_are_kept() {
             Story::new(purchases, continued).play(&with_files(steps, files, refused))
         },
     );
+}
+
+/// The rule of `one_call_leaves_the_same_as_a_call_for_each` with the import of a file, which the program refuses since issue #324.
+#[test]
+fn one_call_beside_a_file_leaves_the_same_as_a_call_for_each() {
+    let histories = (one_category_for_all(), files());
+    check_refused_step(&histories, |(steps, files), refused| {
+        one_call_and_a_call_for_each(&with_files(steps, files, refused))?;
+        Ok(())
+    });
+}
+
+#[test]
+fn a_history_with_files_holds_each_of_them() {
+    let histories = (choices_around_a_correction(), files());
+    check_refused_step(&histories, |(steps, files), refused| {
+        let excluded = files.iter().filter(|(_, excluded)| excluded.is_some());
+        let expected = (files.len(), excluded.count());
+        let steps = with_files(steps, files, refused);
+        let held = |file: fn(&&StoryStep) -> bool| steps.iter().filter(file).count();
+        let imports = held(|step| matches!(step, StoryStep::Import(..)));
+        prop_assert_eq!(
+            (imports, held(|step| matches!(step, StoryStep::Exclude(_)))),
+            expected
+        );
+        Ok(())
+    });
 }
 
 /// Takes the steps with one call that sorts several purchases, and with a call for each, and checks that both leave the same. The history ends early, and this returns true, at the fault of #574 (see [`Story::forgets_an_origin`]).

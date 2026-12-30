@@ -733,7 +733,7 @@ impl World {
         }
     }
 
-    /// The fewest and the most purchases of `amount` that `account` can count, from the messages alone. A live connection, and a file that is not excluded, count as often as they report it, and the one that reports the most decides. A removed connection's purchases stay, except for one that another connection reported and then withdrew, moved or changed after the removal: whether that was the same purchase, the messages do not say. When it was another one, that is the open fault #573: the total is too low then, and this accepts it.
+    /// The fewest and the most purchases of `amount` that `account` can count, from the messages alone. A live connection, and a file that is not excluded, count as often as they report it, and the one that reports the most decides. A removed connection's purchases stay, except for one that a later connection reported and then withdrew, moved or changed after the removal: whether that was the same purchase, the messages do not say. When it was another one, that is the open fault #573: the total is too low then, and this accepts it.
     fn bounds(&self, account: AccountId, amount: i64) -> (usize, usize) {
         let here =
             |bank: &Bank, posted: &Posted| bank.holders[posted.0] == account && posted.1 == amount;
@@ -761,7 +761,7 @@ impl World {
                     left.filter(|(_, posted, removed)| here(other, posted) && removed.contains(&at))
                         .count()
                 };
-                let taken: usize = self.banks.iter().map(taken).sum();
+                let taken: usize = self.banks[at + 1..].iter().map(taken).sum();
                 sure = sure.max(reports.saturating_sub(taken));
                 most = most.max(reports);
             }
@@ -1084,7 +1084,7 @@ fn corrections_after_everything_the_product_can_do_count_what_the_banks_say() {
     }
 }
 
-/// A removed connection reported a purchase of 5.00, and another connection had one and left it. The account can hold none only when that happened after the removal: the open fault #573.
+/// A removed connection reported a purchase of 5.00, and a connection had one and left it. The account can hold none only when that connection is a later one and it happened after the removal: the open fault #573.
 #[test]
 fn only_a_purchase_that_left_after_the_removal_can_have_taken_one_along() {
     let account = AccountId(1);
@@ -1100,23 +1100,28 @@ fn only_a_purchase_that_left_after_the_removal_can_have_taken_one_along() {
         returned: Vec::new(),
         renamed: [0; PURCHASES.len()],
     };
-    for (case, live, left, expected) in [
-        ("after the removal", false, Some(((0, 500), vec![0])), 0),
-        ("before the removal", false, Some(((0, 500), vec![])), 1),
-        ("not removed", true, Some(((0, 500), vec![])), 1),
-        ("another amount", false, Some(((0, 600), vec![0])), 1),
-        ("another account", false, Some(((1, 500), vec![0])), 1),
-        ("one connection", false, None, 1),
+    for (case, live, at, posted, removed, expected) in [
+        ("after the removal", false, 1, (0, 500), vec![0], 0),
+        ("before the removal", false, 1, (0, 500), vec![], 1),
+        ("not removed", true, 1, (0, 500), vec![], 1),
+        ("another amount", false, 1, (0, 600), vec![0], 1),
+        ("another account", false, 1, (1, 500), vec![0], 1),
+        ("the same connection", false, 0, (0, 500), vec![], 1),
+        ("an earlier connection", false, 1, (0, 500), vec![1], 1),
     ] {
         let mut world = World::new();
-        world.banks.push(bank(live));
-        let reported = ("0-0-0".to_owned(), Some((0, 500)));
-        world.banks[0].words.extend([reported]);
-        if let Some((posted, removed)) = left {
-            world.banks.push(bank(true));
-            let left = ("1-1-0".to_owned(), posted, removed);
-            world.banks[1].left.push(left);
+        world.banks = vec![bank(live), bank(true)];
+        // The other connection comes after the one that reported the purchase, except in the last case.
+        let reported = usize::from(case == "an earlier connection");
+        if reported == 1 {
+            world.banks.reverse();
         }
+        let word = ("0-0-0".to_owned(), Some((0, 500)));
+        world.banks[reported].words.extend([word]);
+        let left = ("1-1-0".to_owned(), posted, removed);
+        world.banks[if reported == 1 { 0 } else { at }]
+            .left
+            .push(left);
 
         assert_eq!(world.bounds(account, 500), (expected, 1), "{case}");
     }
