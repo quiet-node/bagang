@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that the macOS tests run where ADR-0026 decision 22 puts them, and that the two required checks of the project's own CI are posted as ADR-0021 decision 7 says, by comparing the workflows with one expected value.
 
-EXPECTED holds the settings of ci.yml, fail-before-pass.yml, nightly-macos.yml and release.yml, and every job of them: whole for a job that runs the macOS tests, acts on their result or posts a check that every merge needs, the name and the runner for a job on plain `ubuntu-latest`, and everything but the steps for any other job. Anything that differs from it is a problem: a key, a value, a step or a job, known or not. YAML comments do not count; every line of a `run` block does, a shell comment included. A wanted change of these parts also changes EXPECTED in the same pull request, where the reviewer sees it: a new Linux job takes one line there. The check does not protect against a change of both.
+EXPECTED holds the settings of ci.yml, fail-before-pass.yml, nightly-macos.yml and release.yml, and every job of them: whole for a job that runs the macOS tests, acts on their result or posts a check that every merge needs, the name, the runner and any other key that EXPECTED names for a job on plain `ubuntu-latest`, and everything but the steps for any other job. Anything that differs from it is a problem: a key, a value, a step or a job, known or not. YAML comments do not count; every line of a `run` block does, a shell comment included. A wanted change of these parts also changes EXPECTED in the same pull request, where the reviewer sees it: a new Linux job takes one line there. The check does not protect against a change of both.
 
 In every workflow file a key that is written twice is a problem, and so is a file that the check cannot read as a workflow. A file that takes longer than SECONDS to judge is reported too. In a workflow that EXPECTED does not hold, so is a job whose id or name can read as a check of REQUIRED. The check reads the job ids and names in the workflow files only: it does not see a check that a workflow creates through GitHub's API.
 """
@@ -64,7 +64,7 @@ ci.yml:
     fmt: {name: formatting, runs-on: ubuntu-latest}
     clippy: {name: clippy, runs-on: ubuntu-latest}
     deny: {name: cargo-deny, runs-on: ubuntu-latest}
-    coverage: {name: coverage, runs-on: ubuntu-latest}
+    coverage: {name: coverage, runs-on: ubuntu-latest, timeout-minutes: 30}
     harness-paths: {name: harness paths, runs-on: ubuntu-latest}
     loaded-reruns: {name: loaded reruns, runs-on: ubuntu-latest}
     mutants: {name: "mutation testing (advisory, ${{ matrix.shard }} of 3)", runs-on: ubuntu-latest}
@@ -322,13 +322,14 @@ release.yml:
 def compared(name, workflow):
     """Return the part of `workflow` that EXPECTED[name] covers.
 
-    A job that has steps in EXPECTED is kept whole. Any other job keeps only its name and its runner when it runs on plain `ubuntu-latest`, and everything but its steps otherwise. No job is left out.
+    A job that has steps in EXPECTED is kept whole. Any other job keeps only its name, its runner and the keys that EXPECTED names for it when it runs on plain `ubuntu-latest`, and everything but its steps otherwise. No job is left out.
     """
     jobs = {}
     for job_id, job in workflow.get("jobs", {}).items():
-        if "steps" not in EXPECTED[name]["jobs"].get(job_id, {}):
+        expected = EXPECTED[name]["jobs"].get(job_id, {})
+        if "steps" not in expected:
             if job.get("runs-on") == "ubuntu-latest":
-                job = {key: job[key] for key in ("name", "runs-on") if key in job}
+                job = {key: job[key] for key in {"name", "runs-on", *expected} if key in job}
             else:
                 job = {key: value for key, value in job.items() if key != "steps"}
         jobs[job_id] = job

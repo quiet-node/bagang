@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that test_macos_workflows.py fails on each way of breaking the macOS rules of ADR-0026 decision 22 or the required checks of ADR-0021 decision 7.
 
-The cases are edits that a person could make to a workflow file. Each one copies the workflows and the check to a temporary folder, breaks one workflow, and requires the check to exit 1 without crashing; the unbroken copy must exit 0. The sweep then takes the part of each workflow that the check compares and, at every level, adds, removes and changes one thing at a time; the check must notice each, except a new key in a job on plain Linux, of which it compares only the name and the runner.
+The cases are edits that a person could make to a workflow file. Each one copies the workflows and the check to a temporary folder, breaks one workflow, and requires the check to exit 1 without crashing; the unbroken copy must exit 0. The sweep then takes the part of each workflow that the check compares and, at every level, adds, removes and changes one thing at a time; the check must notice each, except a new key in a job on plain Linux, of which it compares only the name, the runner and the keys that its expected value names.
 """
 import json
 import os
@@ -120,6 +120,7 @@ CI_REQUIRED = "  required:\n" + CI_NAME + "    if: always()\n"
 CI_VERDICT = "          echo \"$RESULTS\" | jq -e 'all(. == \"success\")'"
 CI_VERDICT_STEP = "      - name: Fail unless every needed job succeeded\n"
 CI_LINUX_NAME = "    name: formatting\n"
+CI_COVERAGE = "    name: coverage\n    runs-on: ubuntu-latest\n    timeout-minutes: 30\n"
 DESCRIPTION_TYPES = "    types: [opened, synchronize, reopened, edited]\n"
 DESCRIPTION_NAME = "    name: ${{ (github.base_ref == 'main' || github.ref == 'refs/heads/main') && 'fail before pass' || format('fail before pass for {0}', github.base_ref || github.ref_name) }}\n"
 EXACT_IF = "        if: github.base_ref == 'main' || github.ref == 'refs/heads/main'\n"
@@ -198,6 +199,7 @@ SHARED = [
 CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, old, new in SHARED] + [(f"{name}_removed", {name: None}) for name in check.EXPECTED] + [
     ("ci_filtered_by_path", ci(CI_TYPES, CI_TYPES + "    paths: [src/**]\n")),
     ("ci_run_for_an_edit", ci(CI_TYPES, DESCRIPTION_TYPES)),
+    ("ci_coverage_limit_lowered", ci(CI_COVERAGE, CI_COVERAGE.replace("30", "20"))),
     ("ci_not_run_for_a_push_to_a_pull_request", ci(CI_TYPES, "    types: [opened, reopened]\n")),
     ("ci_required_named_alike_for_every_base", ci(CI_NAME, "    name: required\n")),
     ("ci_required_for_a_branch_named_main_in_another_case", ci(EXACT_RUN, "        run: 'true'\n")),
@@ -400,7 +402,7 @@ class MacosWorkflowChecks(unittest.TestCase):
         for name in check.EXPECTED:
             workflow = check.compared(name, check.parse((GITHUB / "workflows" / name).read_text()))
             jobs = workflow["jobs"]
-            allowed = [{**workflow, "jobs": {**jobs, job_id: {**job, "unknown": {}}}} for job_id, job in jobs.items() if job.keys() == {"name", "runs-on"}]
+            allowed = [{**workflow, "jobs": {**jobs, job_id: {**job, "unknown": {}}}} for job_id, job in jobs.items() if "steps" not in job and job.get("runs-on") == "ubuntu-latest"]
             with self.subTest(name):
                 self.assertEqual([variant for variant in variants(workflow) if not check.differences(name, variant)], allowed)
 
