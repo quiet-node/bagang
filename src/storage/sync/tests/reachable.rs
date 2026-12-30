@@ -8,6 +8,8 @@ use proptest::test_runner::TestCaseError;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
+mod one_connection;
+
 /// The amounts the bank can report for each of its purchases. Some are equal, as two real purchases can be.
 const PURCHASES: [[i64; 2]; 4] = [[500, 510], [500, 600], [500, 500], [600, 610]];
 
@@ -734,7 +736,7 @@ impl World {
         }
     }
 
-    /// The fewest and the most purchases of `amount` that `account` can count, from the messages alone. A live connection, and a file that is not excluded, count as often as they report it, and the one that reports the most decides. A removed connection's purchases stay, except for one that another connection reported and then withdrew: whether that was the same purchase, the messages do not say.
+    /// The fewest and the most purchases of `amount` that `account` can count, from the messages alone. A live connection, and a file that is not excluded, count as often as they report it, and the one that reports the most decides. A removed connection's purchases stay, except for one that a later connection reported and then withdrew, moved or changed after the removal: whether that was the same purchase, the messages do not say. When it was another one, that is the open fault #573: the total is too low then, and this accepts it.
     fn bounds(&self, account: AccountId, amount: i64) -> (usize, usize) {
         let here =
             |bank: &Bank, posted: &Posted| bank.holders[posted.0] == account && posted.1 == amount;
@@ -757,20 +759,24 @@ impl World {
             if bank.live {
                 sure = sure.max(reports);
             } else {
-                let withdrawn: usize = self
-                    .banks
-                    .iter()
-                    .enumerate()
-                    .filter(|(other, _)| *other != at)
-                    .map(|(_, other)| {
-                        other
-                            .left
-                            .iter()
-                            .filter(|(_, posted, _)| here(other, posted))
-                            .count()
-                    })
-                    .sum();
-                sure = sure.max(reports.saturating_sub(withdrawn));
+                // An identifier that leaves again takes the same purchase along, so it counts once. A purchase under a new identifier can take another one along.
+                let taken = |other: &Bank| {
+                    let left = other.left.iter().filter(|(_, posted, removed)| {
+                        here(other, posted) && removed.contains(&at)
+                    });
+                    left.map(|(name, ..)| name).collect::<BTreeSet<_>>().len()
+                };
+                let taken: usize = self.banks[at + 1..].iter().map(taken).sum();
+                let lost = exempt_until_fixed(
+                    573,
+                    "a purchase of a later connection takes one of a removed connection along when it leaves",
+                    taken > 0,
+                );
+                sure = sure.max(if lost {
+                    reports.saturating_sub(taken)
+                } else {
+                    reports
+                });
                 most = most.max(reports);
             }
         }
@@ -1092,6 +1098,60 @@ fn corrections_after_everything_the_product_can_do_count_what_the_banks_say() {
     }
 }
 
+/// A removed connection reported a purchase of 5.00, and a connection had one and left it. The account can hold none only when that connection is a later one and it happened after the removal: the open fault #573.
+#[test]
+fn only_a_purchase_that_left_after_the_removal_can_have_taken_one_along() {
+    let account = AccountId(1);
+    let bank = |live: bool| Bank {
+        id: ConnectionId(0),
+        item: String::new(),
+        named: true,
+        live,
+        holders: [account, AccountId(2)],
+        words: BTreeMap::new(),
+        left: Vec::new(),
+        withdrawn: BTreeMap::new(),
+        returned: Vec::new(),
+        renamed: [0; PURCHASES.len()],
+    };
+    for (case, live, at, posted, removed, expected) in [
+        ("after the removal", false, 1, (0, 500), vec![0], 0),
+        ("before the removal", false, 1, (0, 500), vec![], 1),
+        ("not removed", true, 1, (0, 500), vec![], 1),
+        ("another amount", false, 1, (0, 600), vec![0], 1),
+        ("another account", false, 1, (1, 500), vec![0], 1),
+        ("the same connection", false, 0, (0, 500), vec![], 1),
+        ("an earlier connection", false, 1, (0, 500), vec![1], 1),
+    ] {
+        let mut world = World::new();
+        world.banks = vec![bank(live), bank(true)];
+        // The other connection comes after the one that reported the purchase, except in the last case.
+        let reported = usize::from(case == "an earlier connection");
+        if reported == 1 {
+            world.banks.reverse();
+        }
+        let word = ("0-0-0".to_owned(), Some((0, 500)));
+        world.banks[reported].words.extend([word]);
+        let left = ("1-1-0".to_owned(), posted, removed);
+        world.banks[if reported == 1 { 0 } else { at }]
+            .left
+            .push(left);
+
+        assert_eq!(world.bounds(account, 500), (expected, 1), "{case}");
+    }
+
+    for (names, expected) in [(["1-1-0", "1-1-0"], 1), (["1-1-0", "1-1-1"], 0)] {
+        let mut world = World::new();
+        world.banks = vec![bank(false), bank(true)];
+        let words = ["0-0-0", "0-0-1"].map(|name| (name.to_owned(), Some((0, 500))));
+        world.banks[0].words.extend(words);
+        let left = names.map(|name| (name.to_owned(), (0, 500), vec![0]));
+        world.banks[1].left.extend(left);
+
+        assert_eq!(world.bounds(account, 500), (expected, 2), "{names:?}");
+    }
+}
+
 /// The one case in which a purchase counts beside the ones a removed connection reported: the new connection changed the amount of a purchase the removed one also had. The check still refuses the purchase counted with both its amounts.
 #[test]
 fn a_purchase_whose_amount_a_new_connection_changed_counts_once() {
@@ -1360,6 +1420,29 @@ fn a_new_identifier_of_a_purchase_leaves_two_of_a_removed_connection() {
         assert_eq!(wrong, None);
         assert_eq!(world.rows(), vec![(world.accounts[0].0, 500); counted]);
     }
+}
+
+/// The same, after the bank moved the purchase to the account where the removed connection reported two equal ones. The purchase then has a link of each account's feed.
+#[test]
+fn a_new_identifier_of_a_purchase_that_moved_leaves_two_of_a_removed_connection() {
+    let connect = |answers| Act::Connect {
+        named: true,
+        answers,
+        again: false,
+    };
+    let say = |words: Vec<Word>| Act::Sync(0, words);
+    let report = |purchase, side| Word::Report(purchase, side, 0, false);
+    let (world, wrong) = run(vec![
+        connect([5, 5]),
+        say(vec![report(0, 0), report(1, 1), report(2, 1)]),
+        Act::Remove(0),
+        connect([0, 0]),
+        say(vec![report(0, 0)]),
+        say(vec![report(0, 1)]),
+        say(vec![Word::Post(0, 1, 0)]),
+    ]);
+    assert_eq!(wrong, None);
+    assert_eq!(world.rows(), [(world.accounts[1].0, 500); 2]);
 }
 
 /// A purchase the bank moved between two accounts it lists side by side, one of which then becomes a new account: the purchase goes with the account that reports it now, and one it withdrew stays withdrawn.
