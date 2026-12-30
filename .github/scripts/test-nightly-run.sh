@@ -16,6 +16,7 @@ if [ "$*" = "test --locked -- --list" ]; then
   exit 0
 fi
 echo "PROPTEST_CASES=$PROPTEST_CASES args=$*" > "$CALLED"
+echo "$PROPTEST_RNG_SEED" > "$CALLED.seed"
 fail_fast=yes
 # The names after --exact, one on each line, as the script passed them.
 while [ "$1" != "--exact" ]; do
@@ -71,14 +72,14 @@ failing_log() {
   printf 'running 1 test\ntest %s ... FAILED\n\nfailures:\n\n---- %s stdout ----\n\nthread %s panicked at src/x.rs:1:1:\n%s\n\nfailures:\n    %s\n\ntest result: FAILED. 0 passed; 1 failed\n' "$1" "$1" "'$1'" "$2" "$1"
 }
 
-# run_case <name> <log file> <exit code> [seeds]: runs the script in a fresh folder with the stand-in cargo and sets rc and dir. PART, PARTS, LIST, LIST2 and SKIP set the part and what the stand-in cargo holds; HANG=1 makes it hang until the time limit. With a fourth argument the folder holds a proptest-regressions file with that seed line, as after a property failure; without it the folder is missing, as after a plain test failure.
+# run_case <name> <log file> <exit code> [seeds]: runs the script in a fresh folder with the stand-in cargo and sets rc and dir. PART, PARTS, SHARE, SHARES, LIST, LIST2 and SKIP set the part and what the stand-in cargo holds; HANG=1 makes it hang until the time limit. With a fourth argument the folder holds a proptest-regressions file with that seed line, as after a property failure; without it the folder is missing, as after a plain test failure.
 run_case() {
   dir=$(mktemp -d "$work/case.XXXXXX")
   if [ -n "$4" ]; then
     mkdir -p "$dir/proptest-regressions"
     echo "$4" > "$dir/proptest-regressions/x.txt"
   fi
-  CALLED="$dir/called" FIXTURE="$2" FIXTURE_RC="$3" PART="$PART" PARTS="$PARTS" LIST="$LIST" LIST2="$LIST2" SKIP="$SKIP" HANG="$HANG" PATH="$work/bin:$PATH" bash -c "cd '$dir' && bash '$here/nightly-run.sh'" > "$dir/called.screen" 2>&1
+  CALLED="$dir/called" FIXTURE="$2" FIXTURE_RC="$3" INDEX="$((SHARE * PARTS + PART))" JOBS="$((PARTS * SHARES))" SHARES="$SHARES" LIST="$LIST" LIST2="$LIST2" SKIP="$SKIP" HANG="$HANG" PATH="$work/bin:$PATH" bash -c "cd '$dir' && bash '$here/nightly-run.sh'" > "$dir/called.screen" 2>&1
   rc=$?
 }
 
@@ -93,7 +94,7 @@ body_has() { grep -qF -- "$1" "$dir/report/body.md" 2>/dev/null && echo yes || e
 body_closed() { [ "$(tail -n 1 "$dir/report/body.md" 2>/dev/null)" = '```' ] && echo closed || echo cut; }
 
 printf 'a::one: test\na::two: test\na::three: test\n\n3 tests, 0 benchmarks\n' > "$work/three.list"
-PART=0 PARTS=1 LIST="$work/three.list" LIST2='' SKIP='' HANG=''
+PART=0 PARTS=1 SHARE=0 SHARES=1 LIST="$work/three.list" LIST2='' SKIP='' HANG=''
 
 # A passing run exits 0, runs the suite at 10,000 cases, and writes no report body.
 printf 'test result: ok. 3 passed\n' > "$work/pass.log"
@@ -131,9 +132,42 @@ echo 'storage::tests::a_new_one' >> "$work/every.txt"
 sort -o "$work/every.txt" "$work/every.txt"
 expect "a new test runs in exactly one part" "$(in_exactly_one 8)" ''
 
-# The workflow gives the script the number of each part and of all parts, so the parts above are the ones that run. These two checks compare the strategy of the job and the lines that start the script: a part excluded or included through another key of the matrix, a number written by hand, or a failure that stops the other parts fails here. The list of parts may change in length. They do not read the other keys of the job and its steps.
-expect "the workflow runs a plain list of parts" "$(sed -n '/^    strategy:$/,/^    steps:$/p' "$workflow" | sed -E 's/\[1(, [0-9]+)+\]/[1, ...]/')" "$(printf '    strategy:\n      fail-fast: false\n      matrix:\n        part: [1, ...]\n    steps:')"
-expect "the workflow numbers the parts from GitHub" "$(grep -B 4 -F 'nightly-run.sh' "$workflow" | grep -vE '^ *#' | tail -n 4)" "$(printf '        env:\n          PART: ${{ strategy.job-index }}\n          PARTS: ${{ strategy.job-total }}\n        run: bash .github/scripts/nightly-run.sh')"
+# The whole run of the workflow: its list of jobs and its number of shares, so a change to either that leaves out a test or a case fails here.
+jobs="$(sed -n 's/^        job: \[\(.*\)\]$/\1/p' "$workflow" | tr -d ' ' | tr ',' '\n' | grep -c .)"
+shares="$(sed -n 's/^          SHARES: //p' "$workflow")"
+: > "$work/played.txt"
+: > "$work/seeds.txt"
+if [ "$jobs" -gt 0 ] && [ -n "$shares" ]; then
+  SHARES=$shares PARTS=$((jobs / shares))
+  for index in $(seq 0 $((jobs - 1))); do
+    PART=$((index % PARTS)) SHARE=$((index / PARTS))
+    run_case whole "$work/pass.log" 0
+    [ "$rc" -eq 0 ] || echo "job $index exits $rc"
+    cases="$(sed -n 's/^PROPTEST_CASES=\([0-9]*\) .*/\1/p' "$dir/called")"
+    sort -u "$dir/called.names" | sed "s/\$/\t$cases/" >> "$work/played.txt"
+    cat "$dir/called.seed" >> "$work/seeds.txt"
+  done
+fi
+awk -F '\t' '{ cases[$1] += $2 } END { for (name in cases) print name "\t" cases[name] }' "$work/played.txt" | LC_ALL=C sort > "$work/totals.txt"
+expect "the jobs of the workflow play every test with 10,000 cases" "$(sed 's/$/\t10000/' "$work/every.txt" | LC_ALL=C sort | diff - "$work/totals.txt" | grep '^[<>]')" ''
+expect "every job has a seed of its own" "$(grep -xE '[0-9]+' "$work/seeds.txt" | sort -u | wc -l)" "$jobs"
+expect "the workflow runs a plain list of jobs, at most 6 at once" "$(sed -n '/^    strategy:$/,/^    steps:$/p' "$workflow" | sed -E 's/\[1(, [0-9]+)+\]/[1, ...]/')" "$(printf '    strategy:\n      fail-fast: false\n      max-parallel: 6\n      matrix:\n        job: [1, ...]\n    steps:')"
+expect "the workflow numbers the jobs from GitHub" "$(grep -B 5 -F 'nightly-run.sh' "$workflow" | grep -vE '^ *#' | tail -n 5)" "$(printf '        env:\n          INDEX: ${{ strategy.job-index }}\n          JOBS: ${{ strategy.job-total }}\n          SHARES: 4\n        run: bash .github/scripts/nightly-run.sh')"
+
+# A job prints which share of which part it is, and the seed that plays it again.
+PART=2 PARTS=3 SHARE=1 SHARES=4 LIST="$work/three.list" LIST2=''
+run_case seeded "$work/pass.log" 0
+seed="$(cat "$dir/called.seed")"
+expect "a job prints its share and its seed" "$(grep -cxF "Part 3 of 3, share 2 of 4: PROPTEST_CASES=2500 PROPTEST_RNG_SEED=$seed" "$dir/called.screen")" 1
+failing_log a::two 'assertion failed' > "$work/seeded.log"
+run_case seeded "$work/seeded.log" 101
+expect "the report holds the seed of the job" "$(body_has "PROPTEST_RNG_SEED=$(cat "$dir/called.seed") PROPTEST_CASES=2500")" yes
+# A job count that the shares do not divide would leave a part out.
+INDEX_ERROR="$(cd "$work" && INDEX=0 JOBS=33 SHARES=4 PATH="$work/bin:$PATH" bash "$here/nightly-run.sh" 2>&1)"
+expect "a job count that the shares do not divide is refused" "$?" 2
+expect "the refusal says why" "$(echo "$INDEX_ERROR" | grep -c '33 jobs do not divide into 4 shares')" 1
+PART=0 PARTS=1 SHARE=0 SHARES=1
+
 # A failed part is reported, and so is one that the time limit of its job stopped: its result is cancelled, but the run is not. A run that a person cancels is not reported.
 expect "the workflow reports failed and cut-off parts only" "$(grep -A 9 '^  report:$' "$workflow" | grep '^    if: ')" "    if: \${{ !cancelled() && (needs.properties.result == 'failure' || needs.properties.result == 'cancelled') }}"
 # The report of each part has its own artifact. The report job fetches several into a folder each, and a single one into report/ itself, so no part's report or money-loss file replaces another's.
@@ -151,14 +185,14 @@ expect "neighbours go to different parts" "$(tr '\n' ' ' < "$dir/called.names")"
 PARTS=17 PART=0
 run_case empty "$work/pass.log" 0
 expect "a part with no test fails" "$rc" 1
-expect "the report names the part with no test" "$(body_has 'Part 1 of 17 holds no test.')" yes
+expect "the report names the part with no test" "$(body_has 'Part 1 of 17, share 1 of 1, holds no test.')" yes
 expect "a part with no test runs nothing" "$([ -f "$dir/called" ] && echo ran || echo nothing)" nothing
 
 # A passing part that ran fewer tests than it holds fails.
 PART=0 PARTS=1 LIST="$work/three.list" SKIP=a::two
 run_case skipped "$work/pass.log" 0
 expect "a part that left a test out fails" "$rc" 1
-expect "the report says that a test was left out" "$(body_has 'Part 1 of 1 holds 3 tests and ran 2.')" yes
+expect "the report says that a test was left out" "$(body_has 'Part 1 of 1, share 1 of 1, holds 3 tests and ran 2.')" yes
 SKIP=''
 
 # A failure in one test program does not stop the later ones of the part.
@@ -176,7 +210,8 @@ expect "a part that is cut off fails" "$rc" 124
 job_limit="$(sed -n 's/^    timeout-minutes: //p' "$workflow" | head -n 1)"
 expect "the limit is 20 minutes below the one of the job" "$(cat "$dir/called.limit")" "$((job_limit - 20))m"
 expect "the screen shows the log while the tests run" "$(grep -c 'a::one ... ok' "$dir/called.live")" 1
-expect "the body says which part was cut off" "$(body_has 'Part 1 of 1 was cut off by its time limit.')" yes
+expect "the body says which part was cut off" "$(body_has 'Part 1 of 1, share 1 of 1, was cut off by its time limit.')" yes
+expect "a cut-off part with a failed test does not say that none failed" "$(body_has 'No test had failed')" no
 expect "the body names the failed test of a cut-off part" "$(body_has 'test a::three ... FAILED')" yes
 expect "the body names the test that had not ended" "$(body_has 'a::two had not ended')" yes
 expect "the body does not name a long test that ended" "$(body_has 'a::one had not ended')" no
@@ -184,6 +219,8 @@ expect "a failed test of a cut-off part is a money loss" "$([ -f "$dir/report/mo
 sed -i '/FAILED/d' "$work/cut.log"
 run_case cut-green "$work/cut.log" 0
 expect "a cut-off part with no failed test fails" "$rc" 124
+expect "a cut-off part with no failed test says so" "$(body_has 'No test had failed by then, so this is not a failing test.')" yes
+expect "a cut-off part with no failed test lists no failing test" "$(body_has 'Failing tests')" no
 expect "a cut-off part with no failed test is no money loss" "$([ -f "$dir/report/money-loss" ] && echo yes || echo no)" no
 # Each test program is judged by itself: a plain failure whose program printed its reason is no money loss, although a later program was cut off. However many lines the failures take, the test that had not ended stays in the report.
 {
@@ -285,7 +322,8 @@ expect "a failed property opens a labeled issue" "$(calls 'issue create.*--label
 expect "a new issue has the exact title" "$(calls 'issue create .*--title Nightly property run failed --body-file')" 1
 expect "a new issue says no agent acts on it" "$(calls 'No agent acts on this issue until the owner adopts it')" 1
 expect "a new issue holds the report of every part" "$(calls '^body of part [05]$')" 2
-expect "a new issue mentions parts without a report" "$(calls 'A part that ended before it wrote a report')" 1
+expect "a new issue mentions parts without a report" "$(calls 'A job that wrote no report')" 1
+expect "a failed run says that it failed" "$(calls 'The nightly property run failed at commit')" 1
 run_issue new-plain no "$none" "$nothing"
 expect "a plain failure opens an unlabeled issue" "$(calls 'issue create')" 1
 expect "a plain failure opens no labeled issue" "$(calls 'money-loss')" 0
@@ -320,7 +358,13 @@ echo "$none" > "$work/none.json"
 issue_in_dir
 expect "a run without a report exits 0" "$rc" 0
 expect "a run without a report opens an issue" "$(calls 'issue create')" 1
-expect "the issue mentions parts without a report" "$(calls 'A part that ended before it wrote a report')" 1
+expect "the issue mentions parts without a report" "$(calls 'A job that wrote no report')" 1
+dir=$(mktemp -d "$work/issue.XXXXXX")
+RESULT=cancelled issue_in_dir
+expect "a run that did not finish says so" "$(calls 'The nightly property run did not finish at commit')" 1
+expect "a run that did not finish says that no test failed" "$(calls 'No job reported a failing test')" 1
+expect "a run that did not finish does not say that it failed" "$(calls 'property run failed at commit')" 0
+expect "a run that did not finish gets no label" "$(calls 'money-loss')" 0
 # A single report lies in report/ itself.
 dir=$(mktemp -d "$work/issue.XXXXXX")
 mkdir -p "$dir/report"
