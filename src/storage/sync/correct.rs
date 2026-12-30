@@ -1,5 +1,6 @@
 //! The owner's correction of which stored account a bank's account belongs to (issue #329). A feed moves to another account, and what the feeds said of each purchase that this concerns is said again, in the order the journal holds it, so the purchases are the ones the right answer would have given from the start (ADR-0013 decision 5). Nothing is asked from the bank.
 
+mod replaced;
 mod reports;
 
 use super::{Applied, ConnectionId, Facts, Feed, Held, LinkId, Purchase, TransactionId, state};
@@ -13,6 +14,9 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+pub(super) use replaced::REPLACED_READ;
+use replaced::Replaced;
 #[cfg(test)]
 pub(super) use reports::REPORTS_READ;
 use reports::Reports;
@@ -99,14 +103,6 @@ struct Recategorized {
     new: Category,
 }
 
-/// A category that a batch took from a transaction, by what had set it there, with the choice behind it.
-struct Replaced {
-    transaction: i64,
-    /// The choice behind the category that the transaction got instead, if it got one.
-    new: Option<Choice>,
-    old: (Setter, Choice),
-}
-
 /// What a feed said of a purchase in one sync: its bank facts, that it is gone, or both.
 struct Statement {
     /// The time of the sync, which tells the reports that ended together.
@@ -155,7 +151,7 @@ struct History {
     /// The choice behind each category that a transaction shows or showed, by the transaction and what set the category there.
     choices: BTreeMap<(i64, Setter), Choice>,
     /// The categories that each batch replaced.
-    replaced: BTreeMap<i64, Vec<Replaced>>,
+    replaced: BTreeMap<i64, Replaced>,
     /// The batch that each undo took back.
     undoes: BTreeMap<i64, i64>,
     /// What was said last under each of a connection's identifiers, and the feed that said it.
@@ -559,12 +555,9 @@ impl History {
             let transaction = change.transaction;
             let choice = change.new.map(|(_, new)| self.whose(step, change, new));
             if let Some((_, old)) = change.old {
-                let replaced = Replaced {
-                    transaction,
-                    new: choice,
-                    old: (old, self.choice(transaction, old)),
-                };
-                self.replaced.entry(step.batch).or_default().push(replaced);
+                let old = (old, self.choice(transaction, old));
+                let replaced = self.replaced.entry(step.batch).or_default();
+                replaced.note(transaction, choice, old);
             }
             let Some((new, choice)) = change.new.zip(choice) else {
                 // The undo of an exclusion takes back what the exclusion carried, with everything that came along. What was set stays, as an undo can itself be undone.
@@ -620,24 +613,20 @@ impl History {
             .old
             .map(|(_, old)| self.choice(change.transaction, old));
         // One batch can replace several categories by one choice, or by none, each on its own transaction.
-        let mut old = self
-            .replaced
-            .get(&undone)?
-            .iter()
-            .filter(|replaced| replaced.new == shown)
-            .min_by_key(|replaced| replaced.transaction != change.transaction)?
-            .old;
+        let replaced = self.replaced.get(&undone)?;
+        let mut old = replaced
+            .on(change.transaction, shown)
+            .or_else(|| replaced.first(shown))?;
         while old.0 != setter {
             let Setter::Batch(batch) = old.0 else {
                 return None;
             };
-            let mut before = self.replaced.get(&batch.0)?.iter();
-            old = before.find(|replaced| replaced.new == Some(old.1))?.old;
+            old = self.replaced.get(&batch.0)?.first(Some(old.1))?;
         }
         Some(old.1)
     }
 
-    /// Notes the category `new` of `choice` that `step` gave a transaction. A category that is carried comes with everything set before it, unless a purchase there has it already. A merge counts for the purchases that have the merged category. The undo of a batch and another category for a rule set nothing: what was set is read as it stands (see [`Journal::own_category`]). An undo can give back a category that no purchase there has, that of another copy of the purchase. Each purchase that had the undone category then has it from directly before that one, so a later category counts, and so does the undone one when the undo is undone.
+    /// Notes the category `new` of `choice` that `step` gave a transaction. A category that is carried comes with everything set before it, unless a purchase there has it already. A merge counts for the purchases that have the merged category. Another category for a rule sets nothing: what was set is read as it stands (see [`Journal::own_category`]). Neither does an undo that gives a category back in place of the undone one, when a purchase there has the category it gives back. When none has it, it is that of another copy of the purchase, and each purchase that had the undone category then has it from directly before that one, so a later category counts, and so does the undone one when the undo is undone.
     fn set_category(
         &mut self,
         step: &Step,
