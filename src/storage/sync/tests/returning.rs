@@ -95,6 +95,27 @@ impl Places {
         (row.amount, row.category)
     }
 
+    /// The owner says that the account of the bank is a new one, and takes that back. `check` runs before, between and after.
+    fn correct_and_back(&mut self, check: impl Fn(&Self)) {
+        // The other account of the bank reported in this one too, so a new one is another one.
+        self.say(vec![sent_by(SAVINGS, "t-3", 900)], &[]);
+        self.say(vec![from_first_feed("t-3", 900)], &[]);
+        self.say(vec![], &["t-3"]);
+        check(self);
+        let (connection, first) = (self.setup.connection, self.setup.account);
+        let correct = |from, to| {
+            let corrected = self.setup.owner(Operation::CorrectAccount, move |journal| {
+                journal.correct_account(connection, FIRST_FEED, from, to)
+            });
+            corrected.unwrap().1.account
+        };
+        let moved = correct(first, None);
+        assert_ne!(moved, first, "the purchases move");
+        check(self);
+        assert_eq!(correct(moved, Some(first)), first);
+        check(self);
+    }
+
     /// Checks that `t-1` has Food at `other`, that `t-2` has no category at `amount` and waits for one, and that nothing else is counted.
     fn check(&self, other: i64, amount: i64) {
         assert_eq!(self.shows("t-1"), (other, Some(self.food)));
@@ -209,6 +230,62 @@ fn two_purchases_that_come_back_at_once_take_no_category_from_those_in_their_pla
     ]);
 }
 
+/// Three purchases had the place one after the other, and the owner sorted the last one into Rent. The bank sends all of them again in one update, in any order, and changes some. The one that had the place last has it again, with its category.
+#[test]
+fn the_purchase_that_had_the_place_last_keeps_its_category_in_whatever_order_all_come_back() {
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for order in orders {
+        for last in [500, 800] {
+            let mut places = Places::before(false);
+            for name in ["t-2", "t-3"] {
+                places.say(vec![from_first_feed(name, 500)], &[]);
+                if name == "t-3" {
+                    places.sort(name, places.rent);
+                }
+                places.say(vec![], &[name]);
+            }
+            let back = order.map(|at| match at {
+                0 => from_first_feed("t-1", 600),
+                1 => sent_by(SAVINGS, "t-2", 700),
+                _ => from_first_feed("t-3", last),
+            });
+            places.say(back.into(), &[]);
+            let shown = ["t-1", "t-2", "t-3"].map(|name| places.shows(name));
+            let rent = Some(places.rent);
+            assert_eq!(shown, [(600, None), (700, None), (last, rent)], "{order:?}");
+        }
+    }
+}
+
+/// A new purchase in the same update does not take the place of one that comes back.
+#[test]
+fn a_purchase_that_comes_back_has_its_place_before_a_new_one_in_the_same_update() {
+    for new_first in [false, true] {
+        let mut places = Places::before(false);
+        places.say(vec![from_first_feed("t-1", 500)], &[]);
+        places.sort("t-1", places.food);
+        places.say(vec![], &["t-1"]);
+        let mut sent = vec![from_first_feed("t-1", 500), from_first_feed("t-2", 500)];
+        if new_first {
+            sent.reverse();
+        }
+        places.say(sent, &[]);
+        let shown = ["t-1", "t-2"].map(|name| places.shows(name));
+        assert_eq!(
+            shown,
+            [(500, Some(places.food)), (500, None)],
+            "{new_first}"
+        );
+    }
+}
+
 /// The purchase that comes back is new to the owner's rules, as one that comes back unchanged beside an equal one is.
 #[test]
 fn a_purchase_that_comes_back_beside_the_one_in_its_place_takes_the_rule_it_matches() {
@@ -233,19 +310,38 @@ fn a_purchase_that_comes_back_beside_the_one_in_its_place_waits_when_no_rule_fit
 fn a_correction_leaves_the_categories_of_a_purchase_and_of_the_one_in_its_place_as_they_are() {
     let mut places = Places::new(true, from_first_feed("t-1", 600));
     places.say(vec![from_first_feed("t-2", 500)], &[]);
-    let (connection, first) = (places.setup.connection, places.setup.account);
-    let correct = |from, to| {
-        let corrected = places
-            .setup
-            .owner(Operation::CorrectAccount, move |journal| {
-                journal.correct_account(connection, FIRST_FEED, from, to)
+    places.correct_and_back(|places| places.check(600, 500));
+}
+
+/// The same after one update that brings back both and sends a new one, in either order.
+#[test]
+fn a_correction_leaves_the_categories_of_purchases_that_came_back_in_one_update_as_they_are() {
+    for reversed in [false, true] {
+        for last in [500, 800] {
+            let mut places = Places::before(false);
+            places.say(vec![from_first_feed("t-2", 500)], &[]);
+            places.sort("t-2", places.rent);
+            places.say(vec![], &["t-2"]);
+            let mut back = vec![
+                from_first_feed("t-1", 600),
+                from_first_feed("t-2", last),
+                from_first_feed("t-4", 500),
+            ];
+            if reversed {
+                back.reverse();
+            }
+            places.say(back, &[]);
+            places.correct_and_back(|places| {
+                let shown = ["t-1", "t-2", "t-4"].map(|name| places.shows(name));
+                let rent = Some(places.rent);
+                assert_eq!(
+                    shown,
+                    [(600, None), (last, rent), (500, None)],
+                    "{reversed}"
+                );
             });
-        corrected.unwrap().1.account
-    };
-    let moved = correct(first, None);
-    places.check(600, 500);
-    correct(moved, Some(first));
-    places.check(600, 500);
+        }
+    }
 }
 
 /// Two reports of one purchase, one by each feed. The bank changes it under its older name and never withdrew it.
@@ -306,7 +402,7 @@ fn a_purchase_that_comes_back_to_the_copy_of_another_file_leaves_its_category_on
     );
 }
 
-/// The bank withdrew two equal purchases, and a file then reports one of them: it counts the first one, whose category the owner takes back. The second one comes back to that copy, and nothing is counted any more where it was, so its category comes along.
+/// The bank withdrew two equal purchases, and a file then reports one of them: it counts the first one, and the agent that sorted that one undoes it. The second one comes back to that copy, and nothing is counted any more where it was, so its category comes along.
 #[test]
 fn a_purchase_that_comes_back_to_the_copy_of_a_file_takes_its_category_from_a_place_where_nothing_is_counted()
  {
