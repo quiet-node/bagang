@@ -3186,6 +3186,8 @@ enum LiveAndWithdrawn {
     SetOnLiveToo,
     /// The withdrawn one is that of an excluded file.
     OfAnExcludedFile,
+    /// The same, and the file has another category since.
+    ReplacedOnAnExcludedFile,
     /// The withdrawn one is beside an excluded file with another category, and a file of another transaction has the one that shows.
     BesideAnExcludedFile,
 }
@@ -3205,6 +3207,7 @@ fn the_check_of_a_moved_purchase_finds_the_category_of_a_withdrawn_one() {
         (LiveAndWithdrawn::SetOnNone, true),
         (LiveAndWithdrawn::SetOnLiveToo, true),
         (LiveAndWithdrawn::OfAnExcludedFile, true),
+        (LiveAndWithdrawn::ReplacedOnAnExcludedFile, false),
         (LiveAndWithdrawn::BesideAnExcludedFile, false),
     ] {
         let mut story = Story::new(2, false);
@@ -3212,7 +3215,9 @@ fn the_check_of_a_moved_purchase_finds_the_category_of_a_withdrawn_one() {
         let connection = story.feeds[1].0.0;
         let excluded = matches!(
             case,
-            LiveAndWithdrawn::OfAnExcludedFile | LiveAndWithdrawn::BesideAnExcludedFile
+            LiveAndWithdrawn::OfAnExcludedFile
+                | LiveAndWithdrawn::ReplacedOnAnExcludedFile
+                | LiveAndWithdrawn::BesideAnExcludedFile
         );
         if excluded {
             let account = story.feeds[1].2;
@@ -3249,12 +3254,13 @@ fn the_check_of_a_moved_purchase_finds_the_category_of_a_withdrawn_one() {
         assert_eq!(files.len(), if excluded { 2 } else { 0 });
         for (file, at) in files {
             let here = at.0 == on;
-            let of_file = if here == (case == LiveAndWithdrawn::OfAnExcludedFile) {
-                shows
-            } else {
-                other
+            let of_file = match case {
+                LiveAndWithdrawn::ReplacedOnAnExcludedFile if here => vec![shows, other],
+                LiveAndWithdrawn::OfAnExcludedFile if here => vec![shows],
+                LiveAndWithdrawn::BesideAnExcludedFile if !here => vec![shows],
+                _ => vec![other],
             };
-            story.set.insert(file.clone(), vec![of_file]);
+            story.set.insert(file.clone(), of_file);
         }
         if case != LiveAndWithdrawn::OfAnExcludedFile {
             story.set.insert(withdrawn, ended);
@@ -3441,6 +3447,30 @@ fn the_check_of_the_way_back_accepts_only_the_end_of_a_borrowed_category() {
     }
 }
 
+/// A removed bank had two purchases of 5.00, and the new connection reports one that leaves the amount twice. It comes back to the same transaction, so it takes only one of the two along (the open fault #573), not the other one too.
+#[test]
+fn a_purchase_that_leaves_twice_takes_no_second_one_along() {
+    let changed = |amount| update(vec![], vec![sent_by(AGAIN, "again-0", amount)], &[], "d2");
+    let came = || update(vec![sent_by(AGAIN, "again-0", 500)], vec![], &[], "d1");
+    let gone = || update(vec![], vec![], &["again-0"], "d2");
+    let ways = [
+        [came(), changed(600), changed(500), changed(600)],
+        [came(), gone(), came(), gone()],
+    ];
+    for updates in ways {
+        let (setup, second) = connected_again(&[500; 2]);
+        setup.continue_account(setup.account, second, AGAIN);
+        let mut held = Vec::new();
+        for (at, update) in (2..).zip(updates) {
+            setup.send(second, "item-2", update, at);
+            held.push(setup.counted(setup.account, 500).len());
+        }
+
+        assert_eq!([held[0], held[2]], [2; 2]);
+        assert!(held[1] >= 1 && held[3] >= 1, "{held:?}");
+    }
+}
+
 /// Where the category comes from that appears on a purchase in one case of [`the_check_of_the_way_back_accepts_a_new_category_only_from_a_withdrawn_report`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Appears {
@@ -3458,8 +3488,12 @@ enum Appears {
     OfTheSameConnection,
     /// The report was live before the correction, and an equal purchase is reported in its place.
     WithdrawnByTheCorrection,
-    /// The report was on this transaction before.
-    ThereBefore,
+    /// The report is that of an excluded file.
+    OfAnExcludedFile,
+    /// The report was with the purchase before, and both came here.
+    WithItBefore,
+    /// The report was here before, and the purchase came to it.
+    HereBefore,
     /// The report is on another transaction.
     FromElsewhere,
     /// Another purchase of the transaction was given one later.
@@ -3477,25 +3511,36 @@ fn the_check_of_the_way_back_accepts_a_new_category_only_from_a_withdrawn_report
         Appears::FromAnEarlierChoice,
         Appears::OfTheSameConnection,
         Appears::WithdrawnByTheCorrection,
-        Appears::ThereBefore,
+        Appears::OfAnExcludedFile,
+        Appears::WithItBefore,
+        Appears::HereBefore,
         Appears::FromElsewhere,
         Appears::WithALaterOne,
     ] {
         let mut story = Story::new(2, true);
         let [older, newer] = [0, 1].map(|place| story.feeds[place].0.0);
+        if case == Appears::OfAnExcludedFile {
+            let account = story.feeds[1].2;
+            story.setup.import_into_any(account, &[500, 500]);
+            story.setup.exclude(ImportId(1));
+        }
         let sources = story.sources();
         let here = (newer, "again-0".to_owned());
         let (on, _) = sources[&here];
         let report = if case == Appears::OfTheSameConnection {
             (newer, "again-1".to_owned())
         } else {
+            let of = if case == Appears::OfAnExcludedFile {
+                0
+            } else {
+                older
+            };
             let mut there = sources.iter().filter(|(_, at)| at.0 == on);
-            let older = there.find(|(source, _)| source.0 == older);
-            older.unwrap().0.clone()
+            there.find(|(source, _)| source.0 == of).unwrap().0.clone()
         };
         let mut others = sources
             .keys()
-            .filter(|source| **source != here && **source != report);
+            .filter(|source| source.0 != 0 && **source != here && **source != report);
         let another = others.next().unwrap().clone();
         let elsewhere = sources.values().find(|at| at.0 != on).unwrap().0;
         let [food, rent, _] = story.categories.map(|category| category.0);
@@ -3528,7 +3573,9 @@ fn the_check_of_the_way_back_accepts_a_new_category_only_from_a_withdrawn_report
         } else {
             on
         };
-        put(&report, is, false);
+        if case != Appears::OfAnExcludedFile {
+            put(&report, is, false);
+        }
         let of_report = match case {
             Appears::FromNobody => vec![],
             Appears::FromAnEarlierChoice => vec![set, (set.0, earlier.1)],
@@ -3548,7 +3595,10 @@ fn the_check_of_the_way_back_accepts_a_new_category_only_from_a_withdrawn_report
             shown.insert(report.clone(), equal);
             before.insert(another, (elsewhere, false));
         }
-        let was = if case == Appears::ThereBefore {
+        if matches!(case, Appears::WithItBefore | Appears::HereBefore) {
+            before.insert(here.clone(), (elsewhere, true));
+        }
+        let was = if case == Appears::HereBefore {
             on
         } else {
             elsewhere
@@ -9324,9 +9374,10 @@ impl Story {
             let missed = |set: Setting| {
                 let brings = |(other, now): (&Source, &(i64, bool))| {
                     let own = self.set.get(other).and_then(|set| set.last());
-                    let elsewhere = |left: &(i64, bool)| !left.1 && left.0 != was.0;
+                    let elsewhere =
+                        |left: &(i64, bool)| !left.1 && left.0 != was.0 && left.0 != is.0;
                     now.0 == is.0
-                        && other.0 != source.0
+                        && ![0, source.0].contains(&other.0)
                         && own == Some(&set)
                         && before.get(other).is_some_and(elsewhere)
                 };
@@ -9404,7 +9455,7 @@ impl Story {
             // The row of a file keeps its category, also while the file is excluded.
             let of_a_file = now.iter().any(|(source, at)| {
                 let own = self.set.get(source);
-                source.0 == 0 && at.0 == *id && own.is_some_and(|own| own.contains(&shows))
+                source.0 == 0 && at.0 == *id && own.and_then(|own| own.last()) == Some(&shows)
             });
             prop_assert!(
                 !own(false).any(|own| own.contains(&shows))

@@ -756,13 +756,24 @@ impl World {
             if bank.live {
                 sure = sure.max(reports);
             } else {
+                // One that leaves again takes the same purchase along, so it counts once.
                 let taken = |other: &Bank| {
-                    let left = other.left.iter();
-                    left.filter(|(_, posted, removed)| here(other, posted) && removed.contains(&at))
-                        .count()
+                    let left = other.left.iter().filter(|(_, posted, removed)| {
+                        here(other, posted) && removed.contains(&at)
+                    });
+                    left.map(|(name, ..)| name).collect::<BTreeSet<_>>().len()
                 };
                 let taken: usize = self.banks[at + 1..].iter().map(taken).sum();
-                sure = sure.max(reports.saturating_sub(taken));
+                let lost = exempt_until_fixed(
+                    573,
+                    "a purchase of a later connection takes one of a removed connection along when it leaves",
+                    taken > 0,
+                );
+                sure = sure.max(if lost {
+                    reports.saturating_sub(taken)
+                } else {
+                    reports
+                });
                 most = most.max(reports);
             }
         }
@@ -1124,6 +1135,17 @@ fn only_a_purchase_that_left_after_the_removal_can_have_taken_one_along() {
             .push(left);
 
         assert_eq!(world.bounds(account, 500), (expected, 1), "{case}");
+    }
+
+    for (names, expected) in [(["1-1-0", "1-1-0"], 1), (["1-1-0", "1-1-1"], 0)] {
+        let mut world = World::new();
+        world.banks = vec![bank(false), bank(true)];
+        let words = ["0-0-0", "0-0-1"].map(|name| (name.to_owned(), Some((0, 500))));
+        world.banks[0].words.extend(words);
+        let left = names.map(|name| (name.to_owned(), (0, 500), vec![0]));
+        world.banks[1].left.extend(left);
+
+        assert_eq!(world.bounds(account, 500), (expected, 2), "{names:?}");
     }
 }
 

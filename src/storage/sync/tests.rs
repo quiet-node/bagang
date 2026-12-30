@@ -12,6 +12,7 @@ use crate::storage::{
     AccountId, Actor, BatchId, CategoryId, DATABASE_FILE, Database, Format, ImportId, ImportedRow,
     Journal, KeyKind, Mode, NewBatch, Opened, Operation, StorageError, open,
 };
+use crate::testing::exempt_until_fixed;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use proptest::prelude::*;
@@ -4903,26 +4904,38 @@ impl Told {
     }
 }
 
-/// The least number of purchases of `amount` that the bank holds, by what it `told`: the most that one feed sent and that are two for certain. Only the identifiers for which `here` is true count.
+/// The least number of purchases of `amount` that the bank holds, by what it `told`: the most that one feed sent and that are two for certain. Only the identifiers count that only feeds sent for which `here` is true.
 ///
-/// An identifier of a later connection that had this amount can have taken a purchase of a removed connection along, when it left the amount or when `here` is false for it. When it is another purchase, that is the open fault #573: the total is too low then, and this accepts it. An earlier connection is always a removed one here.
-fn least(told: &BTreeMap<String, Told>, amount: i64, here: impl Fn(&Told) -> bool) -> usize {
+/// An identifier of a later connection that such a feed sent with this amount can have taken a purchase of a removed connection along when it left: it has another amount now, or was withdrawn, or another feed sent it too. When it is another purchase, that is the open fault #573: the total is too low then, and this accepts it. An earlier connection is always a removed one here.
+fn least(
+    told: &BTreeMap<String, Told>,
+    amount: i64,
+    here: impl Fn(&(usize, usize)) -> bool,
+) -> usize {
     let renamed = |one: &Told| {
         told.values().any(|other| {
             other.connection() == one.connection() && other.feeds.first() > one.feeds.last()
         })
     };
+    let stays = |one: &Told| one.latest == Some(amount) && one.feeds.iter().all(&here);
     let feeds = told.values().flat_map(|one| &one.feeds);
     let least = feeds.map(|feed| {
-        let sent = told.values().filter(|one| {
-            one.latest == Some(amount) && here(one) && one.feeds.contains(feed) && !renamed(one)
-        });
+        let sent = told
+            .values()
+            .filter(|one| stays(one) && one.feeds.contains(feed) && !renamed(one));
         let left = told.values().filter(|one| {
             one.connection() > feed.0
                 && one.amounts.contains(&amount)
-                && !(one.latest == Some(amount) && here(one))
+                && one.feeds.iter().any(&here)
+                && !stays(one)
         });
-        sent.count().saturating_sub(left.count())
+        let (sent, left) = (sent.count(), left.count());
+        let taken = exempt_until_fixed(
+            573,
+            "a purchase of a later connection takes one of a removed connection along when it leaves",
+            left > 0,
+        );
+        if taken { sent.saturating_sub(left) } else { sent }
     });
     least.max().unwrap_or_default()
 }
@@ -5104,27 +5117,46 @@ fn a_history_of_new_identifiers_keeps_each_new_identifier() {
 /// A connection sent two purchases of 5.00, and another identifier had that amount and left it. The bank can hold one less only when that identifier is of a later connection: the open fault #573.
 #[test]
 fn only_a_later_connection_can_have_taken_a_purchase_along() {
-    let told = |connection: usize, amounts: &[i64], latest: i64| Told {
+    let told = |feeds: &[(usize, usize)], amounts: &[i64], latest: i64| Told {
         latest: Some(latest),
         amounts: amounts.iter().copied().collect(),
-        feeds: [(connection, 0)].into(),
+        feeds: feeds.iter().copied().collect(),
     };
+    // The second feed of a connection is that of another account.
     for (case, other, expected) in [
-        ("it left the amount", told(2, &[500, 600], 600), 1),
-        ("it is of the same connection", told(1, &[500, 600], 600), 2),
+        ("it left the amount", told(&[(2, 0)], &[500, 600], 600), 1),
         (
-            "it is of an earlier connection",
-            told(0, &[500, 600], 600),
+            "it left the account",
+            told(&[(2, 0), (2, 1)], &[500], 500),
+            1,
+        ),
+        (
+            "it is of the same connection",
+            told(&[(1, 0)], &[500, 600], 600),
             2,
         ),
-        ("it never had the amount", told(2, &[600], 600), 2),
-        ("it has the amount still", told(2, &[500, 600], 500), 2),
+        (
+            "it is of an earlier connection",
+            told(&[(0, 0)], &[500, 600], 600),
+            2,
+        ),
+        ("it never had the amount", told(&[(2, 0)], &[600], 600), 2),
+        (
+            "it never was in the account",
+            told(&[(2, 1)], &[500, 600], 600),
+            2,
+        ),
+        (
+            "it has the amount still",
+            told(&[(2, 0)], &[500, 600], 500),
+            2,
+        ),
     ] {
-        let sent = ["t-0", "t-1"].map(|name| (name.to_owned(), told(1, &[500], 500)));
+        let sent = ["t-0", "t-1"].map(|name| (name.to_owned(), told(&[(1, 0)], &[500], 500)));
         let mut all = BTreeMap::from(sent);
         all.insert("t-2".to_owned(), other);
 
-        assert_eq!(least(&all, 500, |_| true), expected, "{case}");
+        assert_eq!(least(&all, 500, |feed| feed.1 == 0), expected, "{case}");
     }
 }
 
@@ -5208,7 +5240,7 @@ fn check_moved_feed(
             .filter(|transaction| transaction.counted && transaction.account == holder)
             .count();
         let ours = |feed: &(usize, usize)| (*feed == moved) == here;
-        let least = least(&told, 500, |one| one.feeds.iter().all(ours));
+        let least = least(&told, 500, ours);
         let sent = told.iter().filter(|(_, one)| one.feeds.iter().any(ours));
         let most = most(
             &sent.map(|(id, one)| (id.clone(), one.clone())).collect(),
