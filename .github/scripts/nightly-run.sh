@@ -72,6 +72,8 @@ if grep -q 'minimal failing input' report/test.log || grep -q 'FAILED$' report/n
   touch report/money-loss
 fi
 # Each step reads a file, never a pipe that closes early, so a large log cannot make a step fail under pipefail.
+# Test output goes into an indented block: a line of it can end a fenced block, but not an indented one. A carriage return counts as a line end, so it becomes one before the indent.
+quote() { tr '\r' '\n' | sed 's/^/    /'; }
 grep -E '^---- |panicked at|Test failed|minimal failing input|^failures:|^    [A-Za-z0-9_:]+$' report/test.log > report/failed.txt || true
 {
   echo "$reason"
@@ -81,39 +83,31 @@ grep -E '^---- |panicked at|Test failed|minimal failing input|^failures:|^    [A
   if [ -s report/no-summary.txt ]; then
     echo "Tests of a test program that ended before it printed its summary, so a failure here has no reason:"
     echo
-    echo '```text'
-    cat report/no-summary.txt
-    echo '```'
+    quote < report/no-summary.txt
     echo
   fi
   if [ "$rc" -eq 124 ]; then
-    echo "Job properties ($((INDEX + 1))) of the run did not finish, so it proves nothing."
+    echo "Job properties ($((INDEX + 1))) of the run did not finish: it proves nothing about the tests that had not ended."
     echo
   fi
   if [ -s report/failed.txt ]; then
     echo "Failing tests and their minimal failing steps:"
     echo
-    echo '```text'
-    head -n 80 report/failed.txt
-    echo '```'
+    head -n 80 report/failed.txt | quote
     echo
   fi
   echo "Last lines of the log:"
   echo
-  echo '```text'
-  tail -n 15 report/test.log
-  echo '```'
+  tail -n 15 report/test.log | quote
   echo
   echo "Seeds that proptest saved (each \`cc\` line replays one failure):"
   echo
-  echo '```text'
   if [ -d proptest-regressions ]; then
     find proptest-regressions -type f > report/seed-files.txt
     while IFS= read -r file; do
       echo "# $file"
       grep -E '^cc ' "$file" || true
-    done < report/seed-files.txt
+    done < report/seed-files.txt | quote
   fi
-  echo '```'
 } > report/body.md
 exit "$rc"
