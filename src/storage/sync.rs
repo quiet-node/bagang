@@ -802,18 +802,18 @@ impl Journal<'_> {
             }
         }
         let mut unknown = Vec::new();
-        // A purchase the connection still reports goes first, so no new identifier takes its transaction and category (ADR-0006 decision 14).
-        let mut held = Vec::new();
-        let mut others = Vec::new();
+        // A purchase the connection still reports goes first, then one that comes back, so no new identifier takes its transaction and category (ADR-0006 decision 14). Of those that come back to one transaction, the one withdrawn last had it last, so it goes first.
+        let (mut held, mut returned, mut new) = (Vec::new(), Vec::new(), Vec::new());
         for transaction in changes.added.iter().chain(&changes.modified) {
-            let known = self.held(connection, None, &transaction.transaction_id)?;
-            if known.is_some_and(|known| known.removed_at.is_none()) {
-                held.push(transaction);
-            } else {
-                others.push(transaction);
+            match self.held(connection, None, &transaction.transaction_id)? {
+                Some(known) if known.removed_at.is_none() => held.push(transaction),
+                Some(known) => returned.push(((known.removed_at, known.link.0), transaction)),
+                None => new.push(transaction),
             }
         }
-        for transaction in held.into_iter().chain(others) {
+        returned.sort_by_key(|(withdrawn, _)| Reverse(*withdrawn));
+        let returned = returned.into_iter().map(|(_, transaction)| transaction);
+        for transaction in held.into_iter().chain(returned).chain(new) {
             let Some(&account) = accounts.get(&transaction.account_id) else {
                 applied.unknown_account += 1;
                 unknown.push(transaction);
