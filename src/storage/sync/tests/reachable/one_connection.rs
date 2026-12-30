@@ -72,6 +72,8 @@ fn deed() -> impl Strategy<Value = Deed> {
 struct Once {
     world: World,
     categories: [i64; 3],
+    /// The stored account that each of the bank's two accounts belongs to, as the owner said last.
+    holders: [AccountId; 2],
     said: BTreeMap<String, Purchase>,
     /// How often each purchase got a new identifier.
     renamed: [usize; 4],
@@ -87,9 +89,11 @@ impl Once {
         });
         let path = &world.setup.path;
         let categories = ["Food", "Rent", "Fun"].map(|name| add_spending_category(path, name));
+        let holders = world.banks[0].holders;
         Self {
             world,
             categories,
+            holders,
             said: BTreeMap::new(),
             renamed: [0; 4],
         }
@@ -106,11 +110,36 @@ impl Once {
                 }
             }
             Deed::Correct(side, to) => {
-                let from = self.world.banks[0].holders[side];
                 let to = self.world.accounts.get(to).copied();
-                self.world.give(0, side, to.filter(|to| *to != from));
+                self.correct(side, to.filter(|to| *to != self.holders[side]));
             }
         }
+    }
+
+    /// The owner says that the bank's account `side` belongs to the stored account `to`, or to a new one. It is refused only when the other account of the bank belongs to `to`: the two are two at the bank (ADR-0006 decision 14).
+    fn correct(&mut self, side: usize, to: Option<AccountId>) {
+        let from = self.holders[side];
+        let (connection, name) = (self.world.banks[0].id, feed(0, side));
+        let setup = &self.world.setup;
+        let given = setup.owner(Operation::CorrectAccount, move |journal| {
+            journal.correct_account(connection, &name, from, to)
+        });
+        if to == Some(self.holders[1 - side]) {
+            let refused = matches!(given, Err(StorageError::AccountReportedAlready));
+            assert!(refused, "one account for both of the bank: {given:?}");
+            return;
+        }
+        let account = given.unwrap().1.account;
+        let accounts = &mut self.world.accounts;
+        if let Some(to) = to {
+            assert_eq!(account, to, "the account that the owner named");
+        } else if accounts.contains(&account) {
+            // It stays where it is an account of its own already.
+            assert_eq!(account, from, "a new account");
+        } else {
+            accounts.push(account);
+        }
+        self.holders[side] = account;
     }
 
     /// Sends one update, which says one thing of each purchase.
@@ -211,7 +240,7 @@ impl Once {
     /// Compares what is counted, and the lines of the overview, with what the bank and the owner said last.
     fn check(&self) -> Result<(), TestCaseError> {
         let setup = &self.world.setup;
-        let holders = self.world.banks[0].holders;
+        let holders = self.holders;
         let mut expected: Vec<(i64, i64, &str)> = self
             .posted()
             .map(|(_, one)| (holders[one.facts.side].0, one.facts.amount, one.facts.day))
@@ -372,7 +401,7 @@ fn a_purchase_whose_place_is_taken_is_gone_in_the_other_account_without_a_catego
     once.act(Deed::Update(second));
     let back = vec![Said::Both(1, there), Said::Report(0, here)];
     once.act(Deed::Update(back));
-    let account = once.world.banks[0].holders[1];
+    let account = once.holders[1];
     let mut stored = transactions(&once.world.setup.path).into_iter();
     let gone = stored.find(|row| row.account == account).unwrap();
     assert_eq!((gone.counted, gone.category), (false, None));
@@ -439,6 +468,27 @@ fn a_posted_purchase_has_the_category_of_its_place_before_that_of_the_pending_on
         let expected = once.categories[usize::from(sorted)];
         assert_eq!(once.held()["1-1"].category, Some(expected));
     }
+}
+
+/// Both accounts of the bank belonged to one stored account, one after the other, and each reported a purchase in it. So when the owner says that the one it belongs to now is a new one, it leaves.
+#[test]
+fn a_bank_account_leaves_the_one_that_the_other_reported_in_for_a_new_one() {
+    let mut once = Once::new();
+    let [first, second] = once.holders;
+    for side in [1, 0] {
+        let sent = Said::Report(1, bought(side, 500, "2026-12-01"));
+        once.act(Deed::Update(vec![sent]));
+    }
+    once.correct(0, None);
+    once.correct(1, Some(first));
+    let sent = Said::Report(2, bought(1, 600, "2026-12-01"));
+    once.act(Deed::Update(vec![sent]));
+    once.correct(1, Some(second));
+    once.correct(0, Some(first));
+    once.check().unwrap();
+    once.correct(0, None);
+    assert!(![first, second].contains(&once.holders[0]), "a new one");
+    once.check().unwrap();
 }
 
 /// The message of the check after `fault` in the database of two equal purchases.
