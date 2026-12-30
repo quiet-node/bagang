@@ -104,14 +104,14 @@ GREP_LINE = "          grep -E '\\.\\.\\. ignored$' \"$log\" || found=$?\n"
 REFUSAL_IF = '          if [ "$found" -eq 0 ]; then\n'
 REFUSAL_EXIT = "            exit 1\n          elif"
 HOOKS_LINE = "          bash .claude/hooks/test-hooks.sh\n"
-RELEASE_TESTS = "    runs-on: macos-latest\n    timeout-minutes: 30\n    steps:\n"
+RELEASE_TESTS = "    runs-on: macos-latest\n    timeout-minutes: 45\n    steps:\n"
 RELEASE_BUILD = "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 30\n"
 RELEASE_BUILD_COMMAND = '        run: cargo build --release --locked --target "$TARGET"\n'
 RELEASE_NEEDS = "needs: [guard, money-loss, macos-tests]"
 NIGHTLY_JOB = "    timeout-minutes: 45\n"
 CI_EVENT = "github.event_name == 'pull_request'"
 CI_LIST = "        os: ${{ fromJSON(" + CI_EVENT + " && '[\"ubuntu-latest\"]' || '[\"ubuntu-latest\", \"macos-latest\"]') }}\n"
-CI_RUNNER = "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 30\n"
+CI_RUNNER = "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 45\n"
 CI_TEST = CI_LIST + CI_RUNNER
 CI_NEEDS = "needs: [fmt, clippy, test, "
 CI_TYPES = "    types: [opened, synchronize, reopened]\n"

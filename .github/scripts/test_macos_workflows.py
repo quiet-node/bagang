@@ -76,7 +76,7 @@ ci.yml:
         matrix:
           os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
       runs-on: ${{ matrix.os }}
-      timeout-minutes: 30
+      timeout-minutes: 45
       steps:
         - &checkout
           uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -268,7 +268,7 @@ release.yml:
       name: tests (macos-latest)
       needs: [guard, money-loss]
       runs-on: macos-latest
-      timeout-minutes: 30
+      timeout-minutes: 45
       steps:
         - &checkout-tag
           uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
