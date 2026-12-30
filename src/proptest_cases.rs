@@ -1,10 +1,10 @@
-//! The case count of every property test: `PROPTEST_CASES` when set, else the test's own default.
+//! The case count of every property test that uses [`config`]: `PROPTEST_CASES` when set, else the test's own default. [`check_refused_step`] has a fixed count.
 
 use proptest::strategy::Strategy;
 use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestCaseResult, TestRunner};
 use std::ffi::OsStr;
 
-/// The name of the environment variable that overrides every test's case count.
+/// The name of the environment variable that overrides the case count of each test that uses [`config`].
 const VARIABLE: &str = "PROPTEST_CASES";
 
 /// The seed of [`check_refused_step`].
@@ -15,14 +15,21 @@ pub(crate) fn config(default: u32) -> Config {
     Config::with_cases(cases(default, std::env::var_os(VARIABLE).as_deref()))
 }
 
-/// Checks `rule` on 48 values of `histories`, which hold a step that the program refuses. Every run gets the same 48: no environment variable and no saved case changes them, also in the nightly run (ADR-0026, "Required tests").
+/// The permission to put a step into a history that the program refuses. Only [`check_refused_step`] gives it, so a random test with a step that asks for it does not compile. The random tests of files that need no exception play an import without it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RefusedStep(());
+
+/// Checks `rule` on 48 values of `histories`, to which it adds a step that the program refuses. Every run gets the same 48, also the nightly one, and no saved case changes them (ADR-0026, "Required tests"). A strategy gives the size of each collection itself: proptest reads `PROPTEST_MAX_DEFAULT_SIZE_RANGE` for a collection without one, and that would change the values.
 ///
-/// The step is a new account identifier on a live connection. The sync stores nothing for it, which `a_transaction_for_an_account_this_connection_does_not_hold_is_kept_as_a_refusal_not_stored` in `src/storage/sync/tests.rs` shows, and issue #375 is the change that allows it. Until then the engine has known faults on such histories: issues #534, #544, #545 and #562. Random cases would meet one now and then on a pull request that has nothing to do with it. The seed is one whose cases meet none, so a failure comes from the change at hand, and a pass says nothing about those faults. A random test beside each of these checks the same rule without the step.
+/// Until the program allows the step, the engine has known faults on such histories. Random cases would meet one now and then on a pull request that has nothing to do with it. The seed is one whose cases meet none that the rule does not name, so a failure comes from the change at hand, and a pass says nothing about those faults. A random test beside each check of a rule of the engine checks the same rule without the step. The steps are:
 ///
-/// The change that allows the step deletes this function and puts those tests in a `proptest!` block with [`config`]. The macro `proptest!` is not used here because it reads the variables `PROPTEST_*` after the configuration that a test gives it.
+/// - A new account identifier on a live connection, until issue #375. The sync stores no transaction for it and keeps a refusal, which `a_transaction_for_an_account_this_connection_does_not_hold_is_kept_as_a_refusal_not_stored` in `src/storage/sync/tests.rs` shows. The faults are issues #534, #544, #545 and #562.
+/// - The import of a file, which `PLAID_ONLY` in `src/ops.rs` refuses since issue #324. The fault is issue #447, and the check of the way back in `src/storage/sync/tests/correct.rs` names it.
+///
+/// The change that allows a step puts its tests in a `proptest!` block with [`config`], and the change that allows the last one deletes this function. The macro `proptest!` is not used here because it reads the variables `PROPTEST_*` after the configuration that a test gives it.
 pub(crate) fn check_refused_step<S: Strategy>(
     histories: &S,
-    rule: impl Fn(S::Value) -> TestCaseResult,
+    rule: impl Fn(S::Value, RefusedStep) -> TestCaseResult,
 ) {
     let config = Config {
         cases: 48,
@@ -31,6 +38,7 @@ pub(crate) fn check_refused_step<S: Strategy>(
         failure_persistence: None,
         ..Config::default()
     };
+    let rule = |history| rule(history, RefusedStep(()));
     if let Err(error) = TestRunner::new(config).run(histories, rule) {
         panic!("{error}");
     }

@@ -82,7 +82,7 @@ fn a_child_given_three_cases_runs_three() {
 #[test]
 fn the_refused_step_gets_the_same_cases_in_every_run() {
     let values = RefCell::new(Vec::new());
-    check_refused_step(&any::<u32>(), |value| {
+    check_refused_step(&any::<u32>(), |value, _| {
         values.borrow_mut().push(value);
         Ok(())
     });
@@ -111,7 +111,7 @@ fn no_variable_changes_the_cases_of_the_refused_step() {
 #[test]
 #[should_panic(expected = "the rule is broken")]
 fn a_broken_rule_of_the_refused_step_fails() {
-    check_refused_step(&any::<u32>(), |_| {
+    check_refused_step(&any::<u32>(), |_, _| {
         Err(TestCaseError::fail("the rule is broken"))
     });
 }
