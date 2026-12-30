@@ -482,7 +482,8 @@ impl World {
                 }
                 Word::Post(_, side, amount) => {
                     let amount = PURCHASES[purchase][amount];
-                    leave(None);
+                    // An equal posted purchase under a new identifier is the same one, so it leaves nothing.
+                    leave(Some((side, amount)));
                     said.insert(match before {
                         Some(old) if old.0 != side => "a purchase moves under a new identifier",
                         Some(_) => "a posted purchase gets a new identifier",
@@ -1332,6 +1333,32 @@ fn two_purchases_of_a_removed_connection_stay_two_when_a_new_connection_moves_on
             }
             assert_eq!(world.rows(), right);
         }
+    }
+}
+
+/// The bank gives a purchase a new identifier, and a removed connection reported it and an equal one. Both stay counted until the bank withdraws one.
+#[test]
+fn a_new_identifier_of_a_purchase_leaves_two_of_a_removed_connection() {
+    let connect = |answers| Act::Connect {
+        named: true,
+        answers,
+        again: false,
+    };
+    let say = |word| Act::Sync(0, vec![word]);
+    let acts = [
+        connect([5, 5]),
+        say(Word::Report(0, 0, 0, false)),
+        say(Word::Report(2, 0, 0, false)),
+        Act::Remove(0),
+        connect([0, 0]),
+        say(Word::Report(0, 0, 0, false)),
+        say(Word::Post(0, 0, 0)),
+        say(Word::Withdraw(0)),
+    ];
+    for (played, counted) in [(acts.len() - 1, 2), (acts.len(), 1)] {
+        let (world, wrong) = run(acts[..played].to_vec());
+        assert_eq!(wrong, None);
+        assert_eq!(world.rows(), vec![(world.accounts[0].0, 500); counted]);
     }
 }
 

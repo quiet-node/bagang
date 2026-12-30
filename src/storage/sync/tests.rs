@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 mod correct;
 mod reachable;
+mod renamed;
 mod returning;
 
 const TOKEN: &str = "sentinel-access-token";
@@ -4890,11 +4891,12 @@ fn sent_and_withdrawn_step() -> impl Strategy<Value = PartStep> {
     ]
 }
 
-/// What the bank said about an identifier: its latest word, each amount it had, and the feeds that sent it, each as its connection and its place there.
+/// What the bank said about an identifier: its latest word, each amount it had, the amount it had when an equal new identifier took its place in one update, and the feeds that sent it, each as its connection and its place there.
 #[derive(Clone, Default)]
 struct Told {
     latest: Option<i64>,
     amounts: std::collections::BTreeSet<i64>,
+    replaced: Option<i64>,
     feeds: std::collections::BTreeSet<(usize, usize)>,
 }
 
@@ -4904,7 +4906,7 @@ impl Told {
     }
 }
 
-/// The least number of purchases of `amount` that the bank holds, by what it `told`: the most that one feed sent and that are two for certain. Each identifier of a later connection that left this amount can have taken one of them along. Only the identifiers for which `here` is true count, and one for which it is false can have taken one along too.
+/// The least number of purchases of `amount` that the bank holds, by what it `told`: the most that one feed sent and that are two for certain. Each identifier of a later connection that left this amount can have taken one of them along, but not one whose place an equal new identifier took. Only the identifiers for which `here` is true count, and one for which it is false can have taken one along too.
 fn least(told: &BTreeMap<String, Told>, amount: i64, here: impl Fn(&Told) -> bool) -> usize {
     let renamed = |one: &Told| {
         told.values().any(|other| {
@@ -4919,6 +4921,7 @@ fn least(told: &BTreeMap<String, Told>, amount: i64, here: impl Fn(&Told) -> boo
         let left = told.values().filter(|one| {
             one.connection() > feed.0
                 && one.amounts.contains(&amount)
+                && one.replaced != Some(amount)
                 && !(one.latest == Some(amount) && here(one))
         });
         sent.count().saturating_sub(left.count())
@@ -4933,6 +4936,24 @@ type Played = (Sender, BTreeMap<String, Told>, BTreeMap<String, i64>);
 fn most(told: &BTreeMap<String, Told>, amount: i64) -> usize {
     let latest = told.values().filter(|one| one.latest == Some(amount));
     latest.count()
+}
+
+/// Notes in `told` each withdrawn identifier whose place a new one took in the update that says `changes`. `live` is what the live feed reported before the update, and `new` holds the identifiers that the connection sent in it for the first time.
+fn note_replaced(
+    told: &mut BTreeMap<String, Told>,
+    live: &BTreeMap<String, Option<i64>>,
+    new: &[String],
+) {
+    for amount in [500, 600] {
+        let sent = new.iter().filter_map(|id| told.get(id));
+        let taken = sent.filter(|one| one.latest == Some(amount)).count();
+        let left = live.iter().filter(|(_, was)| **was == Some(amount));
+        let left = left.filter(|(id, _)| told[*id].latest.is_none());
+        let left: Vec<String> = left.map(|(id, _)| id.clone()).take(taken).collect();
+        for id in left {
+            told.get_mut(&id).unwrap().replaced = Some(amount);
+        }
+    }
 }
 
 /// Plays `steps` and checks after each update that no purchase is lost, none is counted too often, and no old report stays.
@@ -4962,10 +4983,14 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
             .collect();
         let mut sent = Vec::new();
         let mut withdrawn = Vec::new();
+        let before = live.clone();
+        let new = changes.iter().map(|(id, _)| id.clone());
+        let new: Vec<String> = new.filter(|id| !told.contains_key(id)).collect();
         for (id, amount) in &changes {
             if let Some(amount) = *amount {
                 let one = told.entry(id.clone()).or_default();
                 one.latest = Some(amount);
+                one.replaced = None;
                 one.amounts.insert(amount);
                 one.feeds.insert((sender.connection, sender.feed));
                 live.insert(id.clone(), Some(amount));
@@ -4980,6 +5005,7 @@ fn play_parts(steps: Vec<PartStep>) -> Result<Played, TestCaseError> {
                 withdrawn.push(id.as_str());
             }
         }
+        note_replaced(&mut told, &before, &new);
         // An update that sends and withdraws a purchase at once says nothing new the second time.
         let at_once = sent.iter().any(|(id, _)| withdrawn.contains(id));
         let pages = if at_once { 1 + sent.len() % 2 } else { 1 };
