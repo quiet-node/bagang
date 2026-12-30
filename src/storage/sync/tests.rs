@@ -5869,6 +5869,22 @@ fn a_repeated_withdrawal_is_noted_only_once() {
     }
 }
 
+/// One update withdraws `a`, which is noted already, and `b`, which is not. Only `b` gets an entry.
+#[test]
+fn an_update_that_repeats_one_withdrawal_notes_only_the_other() {
+    let mut sender = Sender::new();
+    sender.play("a@500, b@600 | NEW | c@500, d@600 | x c, x d | x a | x a, x b | x b, x a");
+    let entries = entries(path(&sender.setup)).into_iter();
+    let noted: Vec<_> = entries
+        .filter(|entry| entry.field.as_deref() == Some("withdrawn"))
+        .map(|entry| entry.record)
+        .collect();
+    assert_eq!(
+        noted,
+        [("transaction_link_id", 1), ("transaction_link_id", 2)]
+    );
+}
+
 /// The account gets its first identifier back, and the bank sends `a` again, so the same report is live. When it ends along with `c` once more, the next withdrawal of `a` is a new word of the bank and is noted, and only the repeats after it are not.
 #[test]
 fn a_withdrawal_is_noted_again_after_the_report_came_back_and_ended_again() {
