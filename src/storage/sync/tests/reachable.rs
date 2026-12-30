@@ -8,6 +8,8 @@ use proptest::test_runner::TestCaseError;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
+mod one_connection;
+
 /// The amounts the bank can report for each of its purchases. Some are equal, as two real purchases can be.
 const PURCHASES: [[i64; 2]; 4] = [[500, 510], [500, 600], [500, 500], [600, 610]];
 
