@@ -1207,7 +1207,7 @@ impl Journal<'_> {
 
     /// Gives each transaction that a purchase left or came to its category, by one rule (ADR-0006 decision 14): a category belongs to the purchase it was set on, and a withdrawn purchase takes its own along too. `old` holds the transaction each purchase was on last.
     ///
-    /// - A transaction that a source reported before the correction keeps the category it shows, unless a purchase that left has that one and none that is here does.
+    /// - A transaction that a source reported before the correction keeps the category it shows, unless a purchase that left has that one and none that is here does, or only a withdrawn purchase here has it and a live one has its own.
     /// - The row of a file keeps such a category too, until the purchase that left shows it where it is now and another purchase here has its own.
     /// - Otherwise it gets the first category that a purchase here has: that of a live report before that of an ended one, that of an older feed before that of a newer one, that of a file last. When none has one, it gets none.
     /// - When a purchase here was given that category, and another one later, the later one counts.
@@ -1247,17 +1247,24 @@ impl Journal<'_> {
             let shows = |own: &SetCategory| held.2 == Some(own.choice);
             let mut reports = here.remove(&transaction).unwrap_or_default();
             reports.sort_by_key(|(lives, _)| !lives);
-            let mut owned = Vec::new();
-            for (_, reporter) in &reports {
+            let (mut owned, mut living) = (Vec::new(), 0);
+            for (lives, reporter) in &reports {
                 owned.extend(self.own_category(history, reporter)?);
+                if *lives {
+                    living = owned.len();
+                }
             }
             let owns = owned.iter().any(shows);
             let first = owned.first().copied();
+            let reported = owned.len();
             let row = self.has_file(transaction, true)?;
             if row {
                 reports.push((true, Reporter::File(transaction)));
                 owned.extend(self.own_category(history, &Reporter::File(transaction))?);
             }
+            // A live purchase here has its own category, and none has the shown one.
+            let mut others = owned[..living].iter().chain(&owned[reported..]);
+            let overtaken = living > 0 && !others.any(shows);
             let unreported = !reports.iter().any(|(lives, _)| *lives);
             // An undo finds a category that is not shown meanwhile on the transaction it was set on.
             let kept = if unreported {
@@ -1277,7 +1284,7 @@ impl Journal<'_> {
                 .any(|reported| history.live.contains_key(reported))
                 || self.has_file(transaction, false)?;
             let mut gets = match owned.first() {
-                Some(own) if !before || held.1.is_none() || leaves => own.given(),
+                Some(own) if !before || held.1.is_none() || leaves || overtaken => own.given(),
                 None if leaves || (!before && !unreported) => (transaction, None, None),
                 _ => held,
             };
