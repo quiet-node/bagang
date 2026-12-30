@@ -519,13 +519,13 @@ pub(crate) struct StoredLink {
     pub(crate) removed: bool,
 }
 
-/// Every link, in the order stored.
+/// Every link of a bank's feed, in the order stored.
 pub(crate) fn links(path: &Path) -> Vec<StoredLink> {
     let conn = Connection::open(path).unwrap();
     let mut statement = conn
         .prepare(
             "SELECT transaction_id, provider_connection_id, source_identifier, removed_at IS NOT NULL
-             FROM transaction_links ORDER BY id",
+             FROM transaction_links WHERE provider_connection_id IS NOT NULL ORDER BY id",
         )
         .unwrap();
     statement
