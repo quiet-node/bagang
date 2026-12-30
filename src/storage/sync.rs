@@ -865,7 +865,7 @@ impl Journal<'_> {
                 .as_deref()
                 .filter(|id| !id.is_empty());
             if let (false, Some(pending_id)) = (transaction.pending, pending_id) {
-                replacing.push((id, pending_id));
+                replacing.push((id, pending_id, renamed.contains_key(identifier)));
             }
         }
         let sent_and_withdrawn = sent_and_withdrawn
@@ -915,8 +915,8 @@ impl Journal<'_> {
                 },
             )?;
         }
-        for (posted, pending_id) in replacing {
-            if self.replace_pending(connection, posted, pending_id)? {
+        for (posted, pending_id, took_place) in replacing {
+            if self.replace_pending(connection, posted, pending_id, took_place)? {
                 applied.replaced_pending += 1;
             }
         }
@@ -1946,12 +1946,13 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// Links the posted transaction `posted` to the pending one this connection supplied under `pending_id`, whatever the state of that link, and carries the pending category to it when it has none, with the batch or the rule that set it (ADR-0023 decision 28). A pending transaction the engine does not hold, or one already replaced, links nothing. Returns whether a link was made.
+    /// Links the posted transaction `posted` to the pending one this connection supplied under `pending_id`, whatever the state of that link, and carries the pending category to it when it has none, with the batch or the rule that set it (ADR-0023 decision 28). When `took_place`, `posted` had the category of another purchase, the withdrawn one whose place [`Self::rename`] gave it, so the pending category replaces that one (ADR-0006 decision 6). A pending transaction the engine does not hold, or one already replaced, links nothing. Returns whether a link was made.
     fn replace_pending(
         &mut self,
         connection: ConnectionId,
         posted: TransactionId,
         pending_id: &str,
+        took_place: bool,
     ) -> Result<bool, StorageError> {
         let pending = self
             .tx
@@ -1976,10 +1977,10 @@ impl Journal<'_> {
         let Some((pending, category, set_by)) = pending else {
             return Ok(false);
         };
-        let (replaced, held_category): (Option<i64>, Option<i64>) = self.tx.query_row(
-            "SELECT replaced_pending_id, category_id FROM transactions WHERE id = ?1",
+        let replaced: Option<i64> = self.tx.query_row(
+            "SELECT replaced_pending_id FROM transactions WHERE id = ?1",
             params![posted.0],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )?;
         if replaced.is_some() {
             return Ok(false);
@@ -1994,8 +1995,10 @@ impl Journal<'_> {
             None,
             Some(&json!(pending.0)),
         )?;
-        if let (None, Some(category), Some(set_by)) = (held_category, category, set_by) {
-            self.set_category(posted, CategoryId(category), set_by, Some(pending))?;
+        let held = self.category_of(posted)?;
+        let category = category.map(CategoryId).zip(set_by);
+        if category.is_some() && (took_place || held.is_none()) {
+            self.put_category(posted, held, category, Some(pending))?;
         }
         Ok(true)
     }

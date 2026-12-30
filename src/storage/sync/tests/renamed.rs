@@ -44,6 +44,24 @@ impl Sender {
         stored.find(|row| row.id.0 == transaction).unwrap()
     }
 
+    /// The live feed sends the pending purchase `identifier`.
+    fn wait_for(&mut self, identifier: &str) {
+        let waiting = Transaction {
+            pending: true,
+            ..sent_by(&self.account(), identifier, 500)
+        };
+        self.tell(vec![waiting], &[], &[]);
+    }
+
+    /// The live feed sends `identifier`, which the bank names as the posted version of `pending`, and withdraws `withdrawn`.
+    fn post(&mut self, identifier: &str, pending: &str, withdrawn: &[&str]) {
+        let posted = Transaction {
+            pending_transaction_id: Some(pending.to_owned()),
+            ..sent_by(&self.account(), identifier, 500)
+        };
+        self.tell(vec![posted], withdrawn, &[]);
+    }
+
     /// A new agent.
     fn agent(&self) -> Actor {
         let key = self.setup.owner(Operation::CreateKey, |journal| {
@@ -410,7 +428,72 @@ fn an_unequal_or_known_purchase_is_no_new_identifier_of_a_withdrawn_one() {
     }
 }
 
-/// A pending purchase that posts is no new identifier of a posted one. Its category carries over by the identifier the bank names (ADR-0023 decision 28), also beside a purchase that comes back.
+/// One update withdraws `a` and the pending `w` and sends `b`, which the bank names as the posted version of `w`. `b` takes the place of `a`, so no total loses a purchase, and shows the category of `w`, whoever set it, also after a correction. The undo of that category leaves none, as `w` had before, and never the one that was set on `a` (ADR-0006 decision 6).
+#[test]
+fn a_posted_version_that_takes_the_place_of_another_purchase_has_the_category_of_its_pending_one() {
+    for (before, counted) in [
+        ("a", 1),
+        ("p | REMOVE | a", 1),
+        ("p, q | REMOVE | a", 2),
+        ("p, q | REMOVE | a, d", 2),
+    ] {
+        for by_owner in [false, true] {
+            let mut sender = played(before);
+            let [food, fun] =
+                ["Food", "Fun"].map(|name| add_spending_category(path(&sender.setup), name));
+            let agent = sender.agent();
+            sender.wait_for("w");
+            sender.sort(agent, "a", food);
+            let actor = if by_owner { Actor::Owner } else { agent };
+            let sorted = sender.sort(actor, "w", fun);
+            sender.post("b", "w", &["a", "w"]);
+            let check = |sender: &Sender, category| {
+                assert_eq!(sender.amounts(), vec![500; counted], "{before}");
+                assert_eq!(sender.reported("b").category, category, "{before}");
+            };
+            check(&sender, Some(fun));
+
+            let (live, feed, account) = (
+                sender.setup.connection,
+                sender.account(),
+                sender.setup.account,
+            );
+            let new = sender.correct(live, &feed, account, None);
+            assert_eq!(sender.reported("b").category, Some(fun), "{before}");
+            sender.correct(live, &feed, new, Some(account));
+            check(&sender, Some(fun));
+
+            if !by_owner {
+                let undo = |batch| {
+                    let undone = sender
+                        .setup
+                        .by(agent, Operation::Undo, move |journal| journal.undo(batch));
+                    undone.unwrap().0.unwrap()
+                };
+                let undone = undo(sorted);
+                check(&sender, None);
+                undo(undone);
+                check(&sender, Some(fun));
+            }
+        }
+    }
+}
+
+/// Such a posted version keeps the category of the transaction whose place it takes when its pending one has none, or when the connection never sent the pending one that the bank names.
+#[test]
+fn a_posted_version_without_a_category_to_carry_keeps_the_one_of_the_place_it_takes() {
+    for named in ["w", "unknown"] {
+        let mut sender = played("p, q | REMOVE | a");
+        let food = add_spending_category(path(&sender.setup), "Food");
+        sender.wait_for("w");
+        sender.sort(sender.agent(), "a", food);
+        sender.post("b", named, &["a", "w"]);
+        assert_eq!(sender.amounts(), [500, 500], "{named}");
+        assert_eq!(sender.reported("b").category, Some(food), "{named}");
+    }
+}
+
+/// A pending purchase that posts carries its category over by the identifier the bank names (ADR-0023 decision 28), also beside a purchase that comes back.
 #[test]
 fn a_purchase_that_posts_beside_one_that_comes_back_keeps_its_category() {
     for first in ["b", "r"] {
