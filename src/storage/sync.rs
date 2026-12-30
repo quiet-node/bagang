@@ -804,18 +804,21 @@ impl Journal<'_> {
         }
         self.note_withdrawals(&ended_along)?;
         let mut unknown = Vec::new();
-        // A purchase the connection still reports goes first, so no new identifier takes its transaction and category (ADR-0006 decision 14).
-        let mut held = Vec::new();
-        let mut others = Vec::new();
+        // A purchase the connection still reports goes first, then one that comes back, so no new identifier takes its transaction and category (ADR-0006 decision 14). Of those that come back to one transaction, the one withdrawn last had it last, so it goes first.
+        let (mut held, mut returned, mut new) = (Vec::new(), Vec::new(), Vec::new());
         for transaction in changes.added.iter().chain(&changes.modified) {
-            let known = self.held(connection, None, &transaction.transaction_id)?;
-            if known.is_some_and(|known| known.removed_at.is_none()) {
-                held.push(transaction);
-            } else {
-                others.push(transaction);
+            match self.held(connection, None, &transaction.transaction_id)? {
+                Some(known) if known.removed_at.is_none() => held.push(transaction),
+                Some(known) => returned.push((known.link, transaction)),
+                None => new.push(transaction),
             }
         }
-        for transaction in held.into_iter().chain(others) {
+        if returned.len() > 1 {
+            let withdrawals = self.withdrawals(connection)?;
+            returned.sort_by_key(|(link, _)| Reverse(withdrawals.get(link)));
+        }
+        let returned = returned.into_iter().map(|(_, transaction)| transaction);
+        for transaction in held.into_iter().chain(returned).chain(new) {
             let Some(&account) = accounts.get(&transaction.account_id) else {
                 applied.unknown_account += 1;
                 unknown.push(transaction);
@@ -1125,7 +1128,7 @@ impl Journal<'_> {
 
     /// Applies `reported`, which `feed` sends under `identifier`, to a purchase the connection already supplied, as `held` found it, and returns the transaction that holds the purchase after it.
     ///
-    /// The transaction itself takes the new facts when no other source ever linked it, or when they name the same purchase and `feed` does not report it under another identifier. A purchase the bank removed and sends again first goes to another counted copy it matches (ADR-0006 decision 6). Otherwise it is never rewritten: this purchase leaves it, together with its older reports, and arrives as a newly reported one would (ADR-0006 decision 14), with the category of the transaction it left unless an equal purchase stays counted there. A purchase the bank removed and sends again brings back the older reports that ended with it.
+    /// The transaction itself takes the new facts when no other source ever linked it, or when they name the same purchase and `feed` does not report it under another identifier. A purchase the bank removed and sends again first goes to another counted copy it matches (ADR-0006 decision 6). Otherwise it is never rewritten: this purchase leaves it, together with its older reports, and arrives as a newly reported one would (ADR-0006 decision 14), with the category of the transaction it left. That category is the one of another purchase, and stays, when an equal one is still counted there, or one that the connection reports there, through any of its feeds, since the bank had withdrawn this one. A purchase the bank removed and sends again brings back the older reports that ended with it.
     fn report(
         &mut self,
         feed: Feed<'_>,
@@ -1138,7 +1141,7 @@ impl Journal<'_> {
         let same =
             held.facts.purchase() == reported.purchase() && held.facts.state == reported.state;
         let alone = !self.linked_otherwise(feed.connection, identifier, left)?;
-        let (mut older, stays) = if held.removed_at.is_some() {
+        let (mut older, stays, replaced) = if held.removed_at.is_some() {
             let older = self.ended_with(feed, identifier, &held)?;
             let mut taken = self.has_live_link(feed, left)?;
             for link in &older {
@@ -1148,11 +1151,12 @@ impl Journal<'_> {
                 Some(copy) => copy != left && self.counted(copy)?,
                 None => false,
             };
-            (older, !reported_elsewhere && (alone || (same && !taken)))
+            let stays = !reported_elsewhere && (alone || (same && !taken));
+            (older, stays, self.reports_any(feed.connection, left)?)
         } else {
             let older = self.reports_of(feed.connection, identifier, Some(left))?;
             let free = held.own || !self.has_live_link(feed, left)?;
-            (older, if same { free } else { alone })
+            (older, if same { free } else { alone }, false)
         };
         if stays {
             let returned = held.removed_at.is_some();
@@ -1170,7 +1174,7 @@ impl Journal<'_> {
             applied.removed += 1;
         }
         let transaction = self.put(feed, identifier, &older, reported, applied)?;
-        if !same || !self.counted(left)? {
+        if !replaced && (!same || !self.counted(left)?) {
             let category = self.category_of(left)?;
             self.carry(left, category, transaction)?;
         }
@@ -1627,6 +1631,22 @@ impl Journal<'_> {
         Ok(changed || revived)
     }
 
+    /// Whether `connection` reports a purchase on `transaction`, through any of its feeds.
+    fn reports_any(
+        &self,
+        connection: ConnectionId,
+        transaction: TransactionId,
+    ) -> Result<bool, StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM transaction_links
+                 WHERE transaction_id = ?1 AND provider_connection_id = ?2 AND removed_at IS NULL
+             )",
+            params![transaction.0, connection.0],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Whether `transaction` has a live link to `feed`.
     fn has_live_link(
         &self,
@@ -1818,6 +1838,21 @@ impl Journal<'_> {
             self.carry(from.transaction, category, to.transaction)?;
         }
         Ok(true)
+    }
+
+    /// The journal entry that ended each ended link of `connection`, the last one when it ended more than once. The entries tell the order, because a clock can be set back (ADR-0003 decision 4). No index holds them, so this reads the whole journal.
+    fn withdrawals(&self, connection: ConnectionId) -> Result<HashMap<LinkId, i64>, StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT links.id, max(entries.id)
+             FROM journal_entries AS entries
+             CROSS JOIN transaction_links AS links ON links.id = entries.transaction_link_id
+             WHERE entries.field = 'removed_at' AND entries.new_value IS NOT NULL
+                 AND links.provider_connection_id = ?1 AND links.removed_at IS NOT NULL
+             GROUP BY links.id",
+        )?;
+        let rows =
+            statement.query_map([connection.0], |row| Ok((LinkId(row.get(0)?), row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Marks `link` removed at this update's time, and journals it.
