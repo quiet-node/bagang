@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-06
+- **Amended:** 2026-12-30, by the owner's decision in chat on that date, the orchestrating session may also create the version tag that starts a release (decision 9, Consequences, #593)
 - **Amended:** 2026-12-06, the tap's account and install command, tag ruleset, pinned actions, the Linux build runner, a schema change in the second release, the release build marked by the workflow ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
 - **Amended:** 2026-12-08, the repository is public: the attestation is no longer deferred, the tag ruleset is on with an admin bypass, and the formula needs no token (decisions 4, 9, and 10, Consequences, open items) (readiness audit, findings DEP-03 and F2)
@@ -45,7 +46,7 @@ The following was checked on 2026-12-08, for the install script.
 6. **The install script registers the service** and marks it to be kept alive, as ADR-0015 requires: a launch agent on macOS and a systemd user unit on Linux.
 7. **Nothing is updated by hand for a release.** The script finds the newest release through GitHub's list of releases, because GitHub's "latest release" skips pre-releases and every `v0.` release is one (decision 2); it reads the checksum from the release itself.
 8. **The first release is made in the first sprint,** before any bank code, so that installation and upgrade are tested on real machines early ([product requirements](../prd/product-requirements.md), section 8). The release `v0.0.2` carries a schema change, so that an upgrade of an installed engine and its database is proven.
-9. **A second ruleset protects version tags.** Only the owner creates a tag that starts a release. The ruleset is on since 2026-12-07; repository admins may bypass it, so until the separate identity for agents exists, the rule is guidance in `CLAUDE.md` for agents ([ADR-0021](0021-gates-and-harness-build-order.md) decision 16).
+9. **A second ruleset protects version tags.** The owner, or the orchestrating session, creates a tag that starts a release; any other session or agent never does, and the conditions for the orchestrating session are in [ADR-0021](0021-gates-and-harness-build-order.md) decision 16. The ruleset is on since 2026-12-07; repository admins may bypass it, so until the separate identity for agents exists, the rule is guidance in `CLAUDE.md` for agents ([ADR-0021](0021-gates-and-harness-build-order.md) decision 16).
 10. **The release workflow refuses a tag whose commit is not on the default branch.** This check holds in any case.
 11. **Every action in every workflow is pinned to a full commit hash,** and each workflow asks for the least permission it needs.
 12. **The Linux programs are built on the oldest Ubuntu runner that GitHub still lists,** so that they link against an older C library and run on more systems. On 2026-12-08 that is Ubuntu 22.04: `ubuntu-22.04` builds `x86_64-unknown-linux-gnu`, and `ubuntu-22.04-arm` builds `aarch64-unknown-linux-gnu`. Each target is built natively on a runner of its own architecture, so the built-in SQLite needs no cross toolchain; `aarch64-apple-darwin` is built on `macos-latest`. The Linux programs need glibc 2.34 or later (Results). The agent that leads the work accepts that floor on 2026-12-08, with no musl target: Debian 11 is past its support, and Ubuntu 22.04 and later meet it. The install test on a clean Linux system ([#74](https://github.com/quiet-node/bagang/issues/74)) checks it, and a system there that the floor shuts out reopens the choice.
@@ -74,7 +75,7 @@ The following was checked on 2026-12-08, for the install script.
 - A Linux system with a C library older than glibc 2.34, such as Debian 11, cannot run the Linux programs.
 - The programs are not signed by Apple. A plain download through a browser is quarantined by macOS and may be refused until the owner allows it.
 - An owner can verify a download with its checksum and its attestation.
-- A release needs the owner, because only the owner creates a version tag. The tag ruleset lets repository admins bypass it, and agents act under the owner's account, so until the separate identity for agents exists, the rule that an agent never creates a tag is guidance in `CLAUDE.md` ([ADR-0021](0021-gates-and-harness-build-order.md) decisions 16 and 21). The release workflow still refuses a tag whose commit is not on the default branch.
+- A release needs the owner or the orchestrating session, because no one else creates a version tag. The tag ruleset lets repository admins bypass it, and agents act under the owner's account, so until the separate identity for agents exists, the rule that no other session or agent creates a tag is guidance in `CLAUDE.md` ([ADR-0021](0021-gates-and-harness-build-order.md) decisions 16 and 21). The release workflow still refuses a tag whose commit is not on the default branch.
 
 ## Results
 
