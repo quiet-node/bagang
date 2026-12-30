@@ -1103,7 +1103,7 @@ impl Journal<'_> {
 
     /// Applies `reported`, which `feed` sends under `identifier`, to a purchase the connection already supplied, as `held` found it, and returns the transaction that holds the purchase after it.
     ///
-    /// The transaction itself takes the new facts when no other source ever linked it, or when they name the same purchase and `feed` does not report it under another identifier. A purchase the bank removed and sends again first goes to another counted copy it matches (ADR-0006 decision 6). Otherwise it is never rewritten: this purchase leaves it, together with its older reports, and arrives as a newly reported one would (ADR-0006 decision 14), with the category of the transaction it left. That category is the one of another purchase, and stays, when an equal one is still counted there, or one that took the place of this one while the bank had withdrawn it. A purchase the bank removed and sends again brings back the older reports that ended with it.
+    /// The transaction itself takes the new facts when no other source ever linked it, or when they name the same purchase and `feed` does not report it under another identifier. A purchase the bank removed and sends again first goes to another counted copy it matches (ADR-0006 decision 6). Otherwise it is never rewritten: this purchase leaves it, together with its older reports, and arrives as a newly reported one would (ADR-0006 decision 14), with the category of the transaction it left. That category is the one of another purchase, and stays, when an equal one is still counted there, or one that the connection reports there, through any of its feeds, since the bank had withdrawn this one. A purchase the bank removed and sends again brings back the older reports that ended with it.
     fn report(
         &mut self,
         feed: Feed<'_>,
@@ -1127,7 +1127,8 @@ impl Journal<'_> {
                 None => false,
             };
             let stays = !reported_elsewhere && (alone || (same && !taken));
-            (older, stays, same || taken)
+            let of_another = same || self.reports_any(feed.connection, left)?;
+            (older, stays, of_another)
         } else {
             let older = self.reports_of(feed.connection, identifier, Some(left))?;
             let free = held.own || !self.has_live_link(feed, left)?;
@@ -1604,6 +1605,22 @@ impl Journal<'_> {
             }
         }
         Ok(changed || revived)
+    }
+
+    /// Whether `connection` reports a purchase on `transaction`, through any of its feeds.
+    fn reports_any(
+        &self,
+        connection: ConnectionId,
+        transaction: TransactionId,
+    ) -> Result<bool, StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM transaction_links
+                 WHERE transaction_id = ?1 AND provider_connection_id = ?2 AND removed_at IS NULL
+             )",
+            params![transaction.0, connection.0],
+            |row| row.get(0),
+        )?)
     }
 
     /// Whether `transaction` has a live link to `feed`.
