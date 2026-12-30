@@ -156,6 +156,41 @@ fn a_purchase_that_comes_back_pending_takes_no_category_from_the_one_in_its_plac
     places.check(500, 500);
 }
 
+/// A pending purchase is not counted, but its category is still its own.
+#[test]
+fn a_purchase_takes_no_category_from_a_pending_one_in_its_place() {
+    let mut places = Places::before(false);
+    places.say(vec![from_first_feed("t-2", 500)], &[]);
+    let other = pending("t-1", 500, "2026-12-01", "SHOP");
+    places.say(vec![other], &["t-2"]);
+    places.sort("t-1", places.food);
+    places.counts([]);
+    places.say(vec![from_first_feed("t-2", 500)], &[]);
+    places.counts([(500, None)]);
+    assert_eq!(places.shows("t-1"), (500, Some(places.food)));
+}
+
+/// The owner sorted `t-1` itself before the bank withdrew it. The category went to the equal purchase that took the place, and stays there, also when the owner did not change it since.
+#[test]
+fn a_purchase_that_left_its_category_to_the_one_in_its_place_comes_back_without_one() {
+    for sorted_again in [false, true] {
+        let mut places = Places::before(false);
+        places.say(vec![from_first_feed("t-1", 500)], &[]);
+        places.sort("t-1", places.food);
+        places.say(vec![], &["t-1"]);
+        places.say(vec![from_first_feed("t-2", 500)], &[]);
+        places.counts([(500, Some(places.food))]);
+        let mut there = places.food;
+        if sorted_again {
+            there = places.rent;
+            places.sort("t-2", there);
+        }
+        places.say(vec![from_first_feed("t-1", 600)], &[]);
+        places.counts([(500, Some(there)), (600, None)]);
+        assert_eq!(waiting(&places.setup), [places.reported("t-1").id.0]);
+    }
+}
+
 #[test]
 fn two_purchases_that_come_back_at_once_take_no_category_from_those_in_their_places() {
     let mut places = Places::new(false, from_first_feed("t-1", 600));
@@ -269,4 +304,37 @@ fn a_purchase_that_comes_back_to_the_copy_of_another_file_leaves_its_category_on
         on.contains(&feed_link(1, FIRST_FEED, "t-2", false)),
         "{on:?}"
     );
+}
+
+/// The bank withdrew two equal purchases, and a file then reports one of them: it counts the first one, whose category the owner takes back. The second one comes back to that copy, and nothing is counted any more where it was, so its category comes along.
+#[test]
+fn a_purchase_that_comes_back_to_the_copy_of_a_file_takes_its_category_from_a_place_where_nothing_is_counted()
+ {
+    let setup = setup();
+    let sent = |id: &str| from_first_feed(id, 500);
+    setup.apply(update(vec![sent("t-1"), sent("t-2")], vec![], &[], "c1"), 0);
+    let [coffee, lunch] = ["Coffee", "Lunch"].map(|name| add_spending_category(path(&setup), name));
+    let (_, agent) = setup
+        .owner(Operation::CreateKey, |journal| {
+            journal.create_key("claude", KeyKind::Full, &[1; 32])
+        })
+        .unwrap();
+    let (first, _) = setup
+        .by(Actor::Agent(agent), Operation::Classify, move |journal| {
+            journal.classify(TransactionId(1), CategoryId(coffee), None)
+        })
+        .unwrap();
+    let first = first.unwrap();
+    categorize(&setup, 2, lunch);
+    setup.apply(update(vec![], vec![], &["t-1", "t-2"], "c2"), 1);
+    setup.import(&[500]);
+    assert_eq!(counted_categories(&setup), [(500, Some(coffee))]);
+    setup
+        .by(Actor::Agent(agent), Operation::Undo, move |journal| {
+            journal.undo(first)
+        })
+        .unwrap();
+    assert_eq!(counted_categories(&setup), [(500, None)]);
+    setup.apply(update(vec![sent("t-2")], vec![], &[], "c3"), 2);
+    assert_eq!(counted_categories(&setup), [(500, Some(lunch))]);
 }
