@@ -2,7 +2,7 @@
 use super::*;
 use crate::storage::testing::{StoredTransaction, journal_feed};
 
-/// One bank. It sent `t-1` at 5.00 and withdrew it, so `t-2`, an equal purchase, took its place. Then it withdrew `t-2` and sent `t-1` again, changed.
+/// One bank. It sent `t-1` at 5.00 and withdrew it, so `t-2`, an equal purchase, took its place. Then it withdrew `t-2` and sent `t-1` again, changed or as it was.
 struct Places {
     setup: Setup,
     food: i64,
@@ -11,8 +11,27 @@ struct Places {
 }
 
 impl Places {
-    /// The owner sorts `t-2` into Rent before the bank withdraws it when `sorted` says so. `t-1` comes back as `other` and is sorted into Food.
+    /// The owner sorts `t-2` into Rent before the bank withdraws it when `sorted` says so. `t-1` comes back as `other` and is sorted into Food. What is counted is checked after each step.
     fn new(sorted: bool, other: Transaction) -> Self {
+        let mut places = Self::before(false);
+        places.say(vec![from_first_feed("t-2", 500)], &[]);
+        places.counts([(500, None)]);
+        let shared = sorted.then_some(places.rent);
+        if let Some(rent) = shared {
+            places.sort("t-2", rent);
+            places.counts([(500, Some(rent))]);
+        }
+        let amount = other.amount.count();
+        places.say(vec![other], &["t-2"]);
+        // Until `t-2` comes back, the two can be one purchase, so the category stays (ADR-0006 decision 6).
+        places.counts([(amount, shared)]);
+        places.sort("t-1", places.food);
+        places.counts([(amount, Some(places.food))]);
+        places
+    }
+
+    /// The bank sent `t-1` and withdrew it. After that the provider gave the account a new identifier when `replaced` says so.
+    fn before(replaced: bool) -> Self {
         let setup = setup();
         journal_feed(path(&setup), setup.account, setup.connection, FIRST_FEED);
         add_account(path(&setup), setup.connection, SAVINGS);
@@ -24,14 +43,18 @@ impl Places {
             minute: 0,
         };
         places.say(vec![from_first_feed("t-1", 500)], &[]);
+        places.counts([(500, None)]);
         places.say(vec![], &["t-1"]);
-        places.say(vec![from_first_feed("t-2", 500)], &[]);
-        if sorted {
-            places.sort("t-2", rent);
+        places.counts([]);
+        if replaced {
+            places.setup.replace_feed();
         }
-        places.say(vec![other], &["t-2"]);
-        places.sort("t-1", food);
         places
+    }
+
+    /// Checks the amount and the category of every counted purchase.
+    fn counts<const N: usize>(&self, expected: [(i64, Option<i64>); N]) {
+        assert_eq!(counted_categories(&self.setup), expected);
     }
 
     /// One update sends `sent` and withdraws `withdrawn`.
@@ -77,13 +100,9 @@ impl Places {
         assert_eq!(self.shows("t-1"), (other, Some(self.food)));
         assert_eq!(self.shows("t-2"), (amount, None));
         assert_eq!(waiting(&self.setup), [self.reported("t-2").id.0]);
-        let mut amounts = [other, amount];
-        amounts.sort_unstable();
-        let categories = counted_categories(&self.setup);
-        assert_eq!(
-            categories.iter().map(|one| one.0).collect::<Vec<_>>(),
-            amounts
-        );
+        let mut expected = [(other, Some(self.food)), (amount, None)];
+        expected.sort_unstable();
+        self.counts(expected);
     }
 }
 
@@ -106,6 +125,18 @@ fn a_purchase_takes_no_category_from_the_one_in_its_place_that_moved_to_another_
     let mut places = Places::new(false, sent_by(SAVINGS, "t-1", 500));
     places.say(vec![from_first_feed("t-2", 500)], &[]);
     places.check(500, 500);
+}
+
+/// The place is asked for in the whole connection: the other purchase is reported there under the account's new identifier.
+#[test]
+fn a_purchase_takes_no_category_from_the_one_in_its_place_under_the_account_s_new_identifier() {
+    let mut places = Places::before(true);
+    places.say(vec![from_new_feed("t-2", 500)], &[]);
+    places.say(vec![sent_by(SAVINGS, "t-1", 600)], &["t-2"]);
+    places.counts([(600, None)]);
+    places.sort("t-1", places.food);
+    places.say(vec![from_new_feed("t-2", 500)], &[]);
+    places.check(600, 500);
 }
 
 #[test]
@@ -135,15 +166,12 @@ fn two_purchases_that_come_back_at_once_take_no_category_from_those_in_their_pla
     places.sort("t-3", places.rent);
     let both = [("t-2", 500), ("t-4", 700)].map(|(id, amount)| from_first_feed(id, amount));
     places.say(both.into(), &[]);
-    assert_eq!(
-        counted_categories(&places.setup),
-        [
-            (500, None),
-            (600, Some(places.food)),
-            (700, None),
-            (800, Some(places.rent))
-        ]
-    );
+    places.counts([
+        (500, None),
+        (600, Some(places.food)),
+        (700, None),
+        (800, Some(places.rent)),
+    ]);
 }
 
 /// The purchase that comes back is new to the owner's rules, as one that comes back unchanged beside an equal one is.
@@ -216,5 +244,29 @@ fn a_purchase_that_comes_back_at_another_amount_keeps_its_category_beside_the_co
     assert_eq!(
         counted_categories(&setup),
         [(500, Some(coffee)), (600, Some(coffee))]
+    );
+}
+
+/// Two purchases, and two files, of which the second one has only one of them. The one that comes back as it was goes to the copy that both files report. The first file still counts the copy it leaves, so the category stays there: the two cannot be told apart, and each category is counted once.
+#[test]
+fn a_purchase_that_comes_back_to_the_copy_of_another_file_leaves_its_category_on_the_counted_copy()
+{
+    let setup = setup();
+    let sent = |id: &str| from_first_feed(id, 500);
+    setup.import(&[500, 500]);
+    setup.apply(update(vec![sent("t-1"), sent("t-2")], vec![], &[], "c1"), 0);
+    let coffee = add_spending_category(path(&setup), "Test coffee");
+    categorize(&setup, 2, coffee);
+    setup.apply(update(vec![], vec![], &["t-1", "t-2"], "c2"), 1);
+    setup.import(&[500]);
+    setup.apply(update(vec![sent("t-2")], vec![], &[], "c3"), 2);
+    assert_eq!(
+        counted_categories(&setup),
+        [(500, None), (500, Some(coffee))]
+    );
+    let on = setup.feed_links();
+    assert!(
+        on.contains(&feed_link(1, FIRST_FEED, "t-2", false)),
+        "{on:?}"
     );
 }
