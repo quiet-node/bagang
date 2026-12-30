@@ -42,7 +42,7 @@ Every pull request gets Keel review: the section "Review rules" of Keel's README
 ## Git
 
 - An agent never pushes to the default branch and never uses a force push.
-- Only the owner creates a version tag. An agent never creates or pushes one.
+- The owner, or the orchestrating session, creates a version tag. Any other session or agent never creates or pushes one. Before the orchestrating session creates one, every check is green on exactly that commit, no `money-loss` issue that is not accepted is open, and the owner has been told in chat what the version holds. Releasing a version with known wrong numbers stays the owner's decision.
 - Tickets, branch names, commits, and pull requests follow Keel's README ("Types and ticket sections" and "Pull request rules"): write a ticket with `/keel:ticket`, commit with `/keel:commit`, and check a pull request with `/keel:pr-check` before a push. Branches open when Bagang adopted Keel keep their names (`branches.grandfathered` in `.claude/keel.toml`).
 - For a pull request that closes a milestone ticket, the description says what the owner runs to try the change, and what the owner should see. A description carries no tooling attribution.
 
