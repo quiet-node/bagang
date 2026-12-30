@@ -19,7 +19,7 @@ Plaid is the service that reads your bank for Bagang, and the Sandbox is its pra
 
 The reason for both: Bagang cannot yet decide in every case which of your accounts a bank's account is ([#375](https://github.com/quiet-node/bagang/issues/375)). From `v0.0.4` on, `bagang bank accounts` [shows that decision and corrects a wrong one](#8-repair-or-remove-a-connection). The two limits stay all the same.
 
-`v0.0.2` and older cannot connect any bank. `bagang status` shows your version: if it is older than `v0.0.3`, [upgrade](#upgrade) first.
+`v0.0.2` and older cannot connect any bank. `bagang status` shows your version: if it is older than `v0.0.4`, [upgrade](#upgrade) first.
 
 ## Install
 
@@ -65,7 +65,7 @@ To take Bagang off again, see [Remove](#remove).
 
 ## From install to a connected bank
 
-Eight steps, all with Plaid's practice bank. They need `v0.0.3` or later.
+Eight steps, all with Plaid's practice bank. They need `v0.0.4` or later.
 
 Type each command in a terminal, under your own account. Each step says what you see when it worked. When you see something else, read it: it says what is wrong, in plain words or in a line with `"ok":false`, a `message`, and often a `hint` that says what to do. The examples below are made up. Longer explanations are in the [owner's guide](docs/owner-guide.md).
 
@@ -294,7 +294,7 @@ More is in the owner's guide: [Folders and files](docs/owner-guide.md#folders-an
 
 ## Production: your first real bank
 
-Do this only with `v0.0.3` or later, and after the eight steps above worked for you in the Sandbox. These steps were compared with Plaid's pages on 2026-12-24. Plaid changes its pages, so read them again if you see something else.
+Do this only with `v0.0.4` or later, and after the eight steps above worked for you in the Sandbox. These steps were compared with Plaid's pages on 2026-12-24. Plaid changes its pages, so read them again if you see something else.
 
 Know this first:
 
