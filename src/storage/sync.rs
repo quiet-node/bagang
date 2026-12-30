@@ -807,11 +807,14 @@ impl Journal<'_> {
         for transaction in changes.added.iter().chain(&changes.modified) {
             match self.held(connection, None, &transaction.transaction_id)? {
                 Some(known) if known.removed_at.is_none() => held.push(transaction),
-                Some(known) => returned.push(((known.removed_at, known.link.0), transaction)),
+                Some(known) => returned.push((known.link, transaction)),
                 None => new.push(transaction),
             }
         }
-        returned.sort_by_key(|(withdrawn, _)| Reverse(*withdrawn));
+        if returned.len() > 1 {
+            let withdrawals = self.withdrawals(connection)?;
+            returned.sort_by_key(|(link, _)| Reverse(withdrawals.get(link)));
+        }
         let returned = returned.into_iter().map(|(_, transaction)| transaction);
         for transaction in held.into_iter().chain(returned).chain(new) {
             let Some(&account) = accounts.get(&transaction.account_id) else {
@@ -1813,6 +1816,21 @@ impl Journal<'_> {
             self.carry(from.transaction, category, to.transaction)?;
         }
         Ok(true)
+    }
+
+    /// The journal entry that ended each ended link of `connection`, the last one when it ended more than once. The entries tell the order, because a clock can be set back (ADR-0003 decision 4). No index holds them, so this reads the whole journal.
+    fn withdrawals(&self, connection: ConnectionId) -> Result<HashMap<LinkId, i64>, StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT links.id, max(entries.id)
+             FROM journal_entries AS entries
+             CROSS JOIN transaction_links AS links ON links.id = entries.transaction_link_id
+             WHERE entries.field = 'removed_at' AND entries.new_value IS NOT NULL
+                 AND links.provider_connection_id = ?1 AND links.removed_at IS NOT NULL
+             GROUP BY links.id",
+        )?;
+        let rows =
+            statement.query_map([connection.0], |row| Ok((LinkId(row.get(0)?), row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Marks `link` removed at this update's time, and journals it.
