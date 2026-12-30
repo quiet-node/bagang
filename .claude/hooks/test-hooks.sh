@@ -318,6 +318,8 @@ make_text_crate() {
   printf 'pub const M: u8 = 1;\n' >docs/module.md
   printf 'tested\n' >docs/tested.md
   printf 'scripted\n' >docs/scripted.md
+  printf 'fn main() {}\n' >docs/example.md
+  printf '\n[[example]]\nname = "example"\npath = "docs/example.md"\n' >>Cargo.toml
   printf '#[path = "../docs/module.md"]\npub mod m;\npub const B: &[u8] = include_bytes!("../docs/bytes.md");\npub const C: u8 = include!("../docs/code.md");\n' >>src/lib.rs
   mkdir -p tests
   printf 'pub const T: &str = include_str!("../docs/tested.md");\n' >tests/t.rs
@@ -362,8 +364,12 @@ toolchain=$(rustup show active-toolchain | cut -d' ' -f1)
 text_case "rust-toolchain.toml changed beside a text" 2 "printf '[toolchain]\nchannel = \"%s\"\n' $toolchain >rust-toolchain.toml; printf 't\n' >docs/n.md; git add rust-toolchain.toml docs"
 text_case "a manifest among texts" 2 "$ten; printf '\n' >>Cargo.toml; git add docs Cargo.toml"
 text_case "an empty change" 2 ':' 'git commit --allow-empty -m x'
-text_case "an amend" 2 'printf "t\n" >docs/n.md; git add docs' 'git commit --amend -m x'
-text_case "a merge" 2 'git rev-parse HEAD >.git/MERGE_HEAD; printf "t\n" >docs/n.md; git add docs'
+text_case "an amend with only text" 0 'printf "t\n" >docs/n.md; git add docs' 'git commit --amend -m x'
+text_case "an amend that adds a Rust file" 2 'printf "// c\n" >>src/b.rs; git add src/b.rs' 'git commit --amend -m x'
+text_case "a merge that brings only text" 0 'git rev-parse HEAD >.git/MERGE_HEAD; printf "t\n" >docs/n.md; git add docs'
+text_case "a merge that brings a Rust file" 2 'git rev-parse HEAD >.git/MERGE_HEAD; printf "// c\n" >>src/b.rs; git add src/b.rs'
+text_case "a file that Cargo.toml names" 2 "printf '// c\n' >>docs/example.md; git add docs"
+text_case "a TOML file under docs" 2 'mkdir docs/dep; printf "# c\n" >docs/dep/Cargo.toml; git add docs'
 make_text_crate
 printf 'pub fn  two() {}\n' >>src/b.rs
 git -c user.name=test -c user.email=test@example.invalid commit --quiet -am unformatted

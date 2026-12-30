@@ -308,7 +308,6 @@ long_values=" --message --file --reedit-message --reuse-message --author --date 
 long_flags=" --all --signoff --no-signoff --amend --no-verify --verify --quiet --verbose --reset-author --allow-empty --allow-empty-message --edit --no-edit --status --no-status --gpg-sign --no-gpg-sign --dry-run --untracked-files --no-post-rewrite --post-rewrite --short --branch --porcelain --long --null "
 redirect_re="^[0-9]*(<<<|<<-?|>>|<|>)"
 all=0
-amend=0
 value=0
 set -f
 for w in $segment; do
@@ -333,7 +332,6 @@ for w in $segment; do
       esac
       case "$long_flags" in *" $w "*) ;; *) block "$cannot" ;; esac
       [ "$w" != --all ] || all=1
-      [ "$w" != --amend ] || amend=1
       ;;
     -?*)
       # A bundle of short options, such as -am. After m, F, c, C, t, or U, the rest of the word, or else the next word, is its value; after S or u, the rest of the word is.
@@ -373,25 +371,23 @@ if [ "$all" -eq 1 ]; then
   GIT_INDEX_FILE=$tmp/index git add -u || block "\`git add -u\` on a copy of the index failed, so the hook cannot build the tree the commit stores."
 fi
 GIT_INDEX_FILE=$tmp/index git checkout-index -a --prefix="$tree/" || block "\`git checkout-index\` failed, so the hook cannot build the tree the commit stores."
-# Succeeds only when every path the commit changes is text that Cargo does not read, so compiling its tree would repeat the parent's build. A change that cannot be listed or placed is not one.
+# Succeeds only when everything that differs from HEAD is text that no Rust or TOML file names, so the tree compiles as HEAD's does. A change that cannot be listed or placed is not one, and without a HEAD it cannot be listed.
 only_text() {
   local changed path name
-  [ "$amend" -eq 0 ] && ! git -C "$root" rev-parse --quiet --verify MERGE_HEAD >/dev/null || return 1
-  git -C "$root" rev-parse --quiet --verify HEAD >/dev/null || return 1
   # A renamed file is listed under both names, and an unusual name is quoted, so it matches no pattern below.
   changed=$(GIT_INDEX_FILE=$tmp/index git -C "$root" -c core.quotePath=true diff --cached --no-renames --ignore-submodules=none --name-only HEAD) || return 1
   [ -n "$changed" ] || return 1
   while IFS= read -r path; do
     case "$path" in
-      *.rs) return 1 ;;
+      *.rs | *.toml) return 1 ;;
       docs/* | .github/* | .claude/* | LICENSE) ;;
       */*) return 1 ;;
       *.md) ;;
       *) return 1 ;;
     esac
-    # A file whose name any Rust file holds may be compiled in, so it builds. A name that code puts together from pieces is not found; CI compiles every pull request.
+    # A file whose name a Rust or TOML file holds may be compiled, so it builds. A file reached only through a symbolic link, a name put together from pieces or another text file is not found; CI compiles every pull request.
     name=${path##*/}
-    grep -rqF --include='*.rs' -e "$name" "$tree"
+    grep -rqF --include='*.rs' --include='*.toml' -e "$name" "$tree"
     [ $? -eq 1 ] || return 1
   done <<<"$changed"
 }
