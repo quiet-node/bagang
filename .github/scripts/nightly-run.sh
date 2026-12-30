@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One job of the nightly property run. The JOBS jobs are JOBS / SHARES parts of the suite, each run SHARES times. The job INDEX (0 to JOBS - 1) runs every PARTS-th test of the whole suite, beginning at its part, with 10,000 / SHARES cases and a random seed of its own, which it prints. The jobs together run every test with 10,000 cases. On every failure it writes report/body.md (what went wrong with the job, the failing tests, their minimal failing steps, and the seeds proptest saved) and exits with the test run's code, or with 1 when the part held or ran the wrong tests. It also writes the empty file report/money-loss when a property test failed, or when a test failed in a program that ended before it gave the reason, which is the run's only labeling decision (nightly-issue.sh reads it). Run from the repository root by .github/workflows/nightly-properties.yml.
+# One job of the nightly property run. The JOBS jobs are JOBS / SHARES parts of the suite, each run SHARES times. The job INDEX (0 to JOBS - 1) runs every PARTS-th test of the whole suite, beginning at its part, with 10,000 / SHARES cases and a random seed of its own, which it prints. The jobs together run every test with 10,000 cases. A job count that does not divide into the shares exits 2 before any test, with no report. On every failure it writes report/body.md (what went wrong with the job, the failing tests, their minimal failing steps, and the seeds proptest saved) and exits with the test run's code, or with 1 when the part held or ran the wrong tests. It also writes the empty file report/money-loss when a property test failed, or when a test failed in a program that ended before it gave the reason, which is the run's only labeling decision (nightly-issue.sh reads it). Run from the repository root by .github/workflows/nightly-properties.yml.
 set -eo pipefail
 
 : "${INDEX:?}" "${JOBS:?}" "${SHARES:?}"
@@ -82,7 +82,9 @@ grep -E '^---- |panicked at|Test failed|minimal failing input|^failures:|^    [A
     echo '```'
     echo
   fi
-  if [ "$rc" -eq 124 ] && ! grep -q ' \.\.\. FAILED$' report/test.log; then
+  # After a cut-off, "no test had failed" holds only when nothing in the log shows a failure and at most one program, the one that was cut, ended without a passing summary.
+  unfinished="$(awk '/^running [0-9]+ tests?$/ { n++ } /^test result: ok/ { n-- } END { print n + 0 }' report/test.log)"
+  if [ "$rc" -eq 124 ] && [ "$unfinished" -le 1 ] && ! grep -qE ' \.\.\. FAILED$|^test result: FAILED|^error:' report/test.log; then
     echo "No test had failed by then, so this is not a failing test."
   else
     echo "Failing tests and their minimal failing steps:"

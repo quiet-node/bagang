@@ -166,8 +166,11 @@ expect "the report holds the seed of the job" "$(body_has "PROPTEST_RNG_SEED=$(c
 INDEX_ERROR="$(cd "$work" && INDEX=0 JOBS=33 SHARES=4 PATH="$work/bin:$PATH" bash "$here/nightly-run.sh" 2>&1)"
 expect "a job count that the shares do not divide is refused" "$?" 2
 expect "the refusal says why" "$(echo "$INDEX_ERROR" | grep -c '33 jobs do not divide into 4 shares')" 1
+(cd "$work" && INDEX=0 JOBS=24 SHARES=3 PATH="$work/bin:$PATH" bash "$here/nightly-run.sh" > /dev/null 2>&1)
+expect "a number of shares that does not divide 10,000 is refused" "$?" 2
 PART=0 PARTS=1 SHARE=0 SHARES=1
 
+expect "the workflow tells the issue script how the jobs ended" "$(grep -cxF '          RESULT: ${{ needs.properties.result }}' "$workflow")" 1
 # A failed part is reported, and so is one that the time limit of its job stopped: its result is cancelled, but the run is not. A run that a person cancels is not reported.
 expect "the workflow reports failed and cut-off parts only" "$(grep -A 9 '^  report:$' "$workflow" | grep '^    if: ')" "    if: \${{ !cancelled() && (needs.properties.result == 'failure' || needs.properties.result == 'cancelled') }}"
 # The report of each part has its own artifact. The report job fetches several into a folder each, and a single one into report/ itself, so no part's report or money-loss file replaces another's.
@@ -234,6 +237,20 @@ expect "a plain failure before the cut is no money loss" "$([ -f "$dir/report/mo
 expect "a long report still names the test that had not ended" "$(body_has 'a::two had not ended')" yes
 HANG=''
 
+# A cut-off says that no test had failed only when the log shows no sign of a failure: in these an earlier program ended without its summary, or cargo reported an error.
+printf 'running 2 tests\nerror: test failed, to rerun pass `--lib`\nrunning 1 test\ntest a::two has been running for over 60 seconds\n' > "$work/crash-cut.log"
+printf 'running 2 tests\ntest a::one ... ok\nrunning 1 test\ntest a::two has been running for over 60 seconds\n' > "$work/silent-cut.log"
+printf 'running 1 test\nerror: 1 target failed\n' > "$work/error-cut.log"
+HANG=1
+for log in crash-cut silent-cut error-cut; do
+  run_case "$log" "$work/$log.log" 0
+  expect "$log: the body does not say that no test had failed" "$(body_has 'No test had failed')" no
+done
+printf 'test result: ok. 3 passed\nrunning 1 test\ntest a::two has been running for over 60 seconds\n' > "$work/clean-cut.log"
+run_case clean-cut "$work/clean-cut.log" 0
+expect "a cut-off after a program that passed says that no test had failed" "$(body_has 'No test had failed')" yes
+HANG=''
+
 # A test program that dies before its summary (for example for want of memory) leaves a failed test without a reason, so it counts as a money loss, whatever the later programs print.
 printf 'running 2 tests\ntest a::one has been running for over 60 seconds\ntest a::three ... FAILED\nerror: test failed (signal: 9, SIGKILL: kill)\nrunning 1 test\ntest a::two ... ok\ntest result: ok. 1 passed\n' > "$work/died.log"
 run_case died "$work/died.log" 101
@@ -295,6 +312,8 @@ run_case build "$work/build.log" 101
 expect "a build failure keeps the exit code" "$rc" 101
 expect "a build failure gives a complete body" "$(body_closed)" closed
 expect "a build failure is not marked" "$(has_marker)" unmarked
+expect "a build failure lists its failing output" "$(body_has 'Failing tests')" yes
+expect "a build failure does not say that no test had failed" "$(body_has 'No test had failed')" no
 
 # run_issue <name> <marker: yes|no> <issues json> <events json>: runs nightly-issue.sh in a fresh folder with the stand-in gh and sets rc, dir; the gh calls are in $dir/gh.log.
 run_issue() {
@@ -362,7 +381,8 @@ expect "the issue mentions parts without a report" "$(calls 'A job that wrote no
 dir=$(mktemp -d "$work/issue.XXXXXX")
 RESULT=cancelled issue_in_dir
 expect "a run that did not finish says so" "$(calls 'The nightly property run did not finish at commit')" 1
-expect "a run that did not finish says that no test failed" "$(calls 'No job reported a failing test')" 1
+expect "a run that did not finish does not claim that no test failed" "$(calls 'not a failing test')" 0
+expect "a run that did not finish says where a failed test would show" "$(calls 'only the log of the job')" 2
 expect "a run that did not finish does not say that it failed" "$(calls 'property run failed at commit')" 0
 expect "a run that did not finish gets no label" "$(calls 'money-loss')" 0
 # A single report lies in report/ itself.
