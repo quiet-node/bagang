@@ -379,7 +379,7 @@ only_text() {
   [ "$amend" -eq 0 ] && ! git -C "$root" rev-parse --quiet --verify MERGE_HEAD >/dev/null || return 1
   git -C "$root" rev-parse --quiet --verify HEAD >/dev/null || return 1
   # A renamed file is listed under both names, and an unusual name is quoted, so it matches no pattern below.
-  changed=$(GIT_INDEX_FILE=$tmp/index git -C "$root" -c core.quotePath=true diff --cached --no-renames --name-only HEAD) || return 1
+  changed=$(GIT_INDEX_FILE=$tmp/index git -C "$root" -c core.quotePath=true diff --cached --no-renames --ignore-submodules=none --name-only HEAD) || return 1
   [ -n "$changed" ] || return 1
   while IFS= read -r path; do
     case "$path" in
@@ -389,9 +389,10 @@ only_text() {
       *.md) ;;
       *) return 1 ;;
     esac
-    # A file that a line of the code takes in is read by the compiler, wherever it lies.
+    # A file whose name any Rust file holds may be compiled in, so it builds. A name that code puts together from pieces is not found; CI compiles every pull request.
     name=${path##*/}
-    ! grep -rhF -A2 --include='*.rs' -e 'include_str!' -e 'include_bytes!' -e 'include!' -e '#[path' "$tree/src" "$tree/tests" 2>/dev/null | grep -F -- "$name" >/dev/null || return 1
+    grep -rqF --include='*.rs' -e "$name" "$tree"
+    [ $? -eq 1 ] || return 1
   done <<<"$changed"
 }
 
