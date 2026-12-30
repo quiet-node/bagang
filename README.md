@@ -331,7 +331,9 @@ Run `bagang bank keys` as in step 3, and answer `production`. Give the same `cli
 
 ### P5. Connect the bank
 
-Run `bagang bank connect` as in step 4, and sign in with your real bank login on the page it opens. **Tick every account you want counted:** `v0.0.4` cannot add one later. Some banks, for example Chase, send you to their own website to sign in. Bagang has not been tried with such a bank yet. Then look at the first sync, as in step 5.
+Before your first real sign-in, open [Link customization](https://dashboard.plaid.com/link/data-transparency-v5) in Plaid's Dashboard. Under **Data Transparency Messaging**, choose at least one use case, then publish the change. Plaid says that new customers in the US and Canada must do this to connect a real bank ([Link customization](https://plaid.com/docs/link/customization/)).
+
+Then run `bagang bank connect` as in step 4, and sign in with your real bank login on the page it opens. **Tick every account you want counted:** `v0.0.4` cannot add one later. Some banks, for example Chase, send you to their own website to sign in. Bagang has not been tried with such a bank yet. Then look at the first sync, as in step 5.
 
 - **If it fails,** read [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish) before you try again. A second try can use one more of the ten. Plaid shows how many you have used on its [Dashboard homepage](https://dashboard.plaid.com/overview).
 - **Never connect the same bank twice.** A second sign-in can break the first connection. Bagang refuses it when Plaid says that it is the same bank.
