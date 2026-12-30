@@ -14,7 +14,7 @@ use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Each posted transaction of account `?1`, with amount `?2` on posted date `?3`, that is not marked as a duplicate, with its category and each live link to it, or one row without a link when no source links it live.
 pub(super) const MATCH: &str = "SELECT links.id, links.provider_connection_id, links.provider_account, links.source_identifier,
@@ -700,6 +700,13 @@ struct Held {
     facts: Facts,
 }
 
+/// A purchase that an update sends: the provider's identifiers for its account and for itself, and its facts.
+struct Sent<'a> {
+    account: &'a str,
+    identifier: &'a str,
+    facts: Facts,
+}
+
 /// A provider link: the feed it names and the identifier it holds.
 struct ProviderLink {
     link: LinkId,
@@ -775,7 +782,7 @@ fn value(value: serde_json::Value) -> Option<serde_json::Value> {
 }
 
 impl Journal<'_> {
-    /// Applies one update (ADR-0006 decision 6). First its removals, so a purchase the update removes and sends again under a new identifier is matched once its old report has ended, as in two separate updates. Then each transaction it sends, those the connection still links before the others: one it links, or linked before, is applied to the transaction that holds it, as [`Self::report`] does; any other is linked to the copy it matches, which keeps its category, or stored as a new transaction (ADR-0006 decisions 2 to 7 and 10). [`Update::join`] has settled which removal or copy of an identifier decides, so at most one of each identifier is applied, and a later copy for an unknown account is refused beside it. Then it stores each purchase the update sent and withdrew, as [`Self::keep_withdrawn`] does, links each posted transaction to the pending one it replaced (ADR-0023 decision 28), and applies the rules to each transaction this update supplied anew that still has no category (ADR-0004 decision 1): no rule runs for a purchase the connection still reported before the update.
+    /// Applies one update (ADR-0006 decision 6). First each purchase that it only gives a new identifier keeps its place, as [`Self::rename`] does. Then its other removals. Then each transaction it sends, those the connection still links before the others: one it links, or linked before, is applied to the transaction that holds it, as [`Self::report`] does; any other is linked to the copy it matches, which keeps its category, or stored as a new transaction (ADR-0006 decisions 2 to 7 and 10). [`Update::join`] has settled which removal or copy of an identifier decides, so at most one of each identifier is applied, and a later copy for an unknown account is refused beside it. Then it stores each purchase the update sent and withdrew, as [`Self::keep_withdrawn`] does, links each posted transaction to the pending one it replaced (ADR-0023 decision 28), and applies the rules to each transaction this update supplied anew that still has no category (ADR-0004 decision 1): no rule runs for a purchase the connection still reported before the update.
     ///
     /// Last, each purchase the update changed, as it was before and as it is after, is settled, so as many copies are counted as the live source that reports the most of them reports, as [`Self::settle_copies`] does. The category of a copy no longer counted is read only then, once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
     fn apply(&mut self, connection: ConnectionId, update: Update) -> Result<Applied, StorageError> {
@@ -793,7 +800,18 @@ impl Journal<'_> {
         }
         let withdrawn = changes.removed.iter();
         let withdrawn = withdrawn.map(|removed| removed.transaction_id.as_str());
-        for identifier in self.later_names_first(connection, withdrawn)? {
+        let withdrawn = self.later_names_first(connection, withdrawn)?;
+        let sent = changes.added.iter().chain(&changes.modified);
+        let sent = sent.filter_map(|transaction| {
+            let account = *accounts.get(&transaction.account_id)?;
+            Some(Sent {
+                account: &transaction.account_id,
+                identifier: &transaction.transaction_id,
+                facts: Facts::reported(account, transaction),
+            })
+        });
+        let renamed = self.rename(connection, &withdrawn, sent, 0, &mut changed, &mut applied)?;
+        for identifier in withdrawn {
             if let Some(purchase) = self.withdraw(connection, identifier)? {
                 applied.removed += 1;
                 changed.insert(purchase);
@@ -832,13 +850,13 @@ impl Journal<'_> {
                 account: &transaction.account_id,
             };
             let reported = Facts::reported(account, transaction);
-            let (id, anew) = self.receive(
-                feed,
-                &transaction.transaction_id,
-                &reported,
-                &mut changed,
-                &mut applied,
-            )?;
+            let identifier = transaction.transaction_id.as_str();
+            // The connection reported a purchase that only has a new identifier before the update, so it is not supplied anew.
+            let (id, anew) = if let Some(&id) = renamed.get(identifier) {
+                (id, false)
+            } else {
+                self.receive(feed, identifier, &reported, &mut changed, &mut applied)?
+            };
             if anew {
                 supplied.push(id);
             }
@@ -907,6 +925,61 @@ impl Journal<'_> {
             self.settle_copies(purchase)?;
         }
         Ok(applied)
+    }
+
+    /// Gives each purchase of `sent` that is one of `withdrawn` under a new identifier the place of that one (ADR-0006 decision 6). It is when the connection never sent its identifier before and the two are equal: both posted, of one feed, with one account, amount and posted date. Only the reports under the old identifier end, so the transaction keeps its category and every report of another source. Of several equal ones, the purchase that the connection linked first gets the first new identifier by name: the order of the bank's lists decides nothing, because a correction does not know it. Each place is taken at once, before another purchase of the update can take it. Returns the transaction of each new identifier that took a place.
+    ///
+    /// `withdrawn` is in the order of [`Self::later_names_first`]. A correction that says the syncs again counts only the links it made itself, those after the link `start`.
+    fn rename<'a>(
+        &mut self,
+        connection: ConnectionId,
+        withdrawn: &[&str],
+        sent: impl Iterator<Item = Sent<'a>>,
+        start: i64,
+        changed: &mut BTreeSet<Purchase>,
+        applied: &mut Applied,
+    ) -> Result<BTreeMap<&'a str, TransactionId>, StorageError> {
+        let mut renamed = BTreeMap::new();
+        if withdrawn.is_empty() {
+            return Ok(renamed);
+        }
+        let mut new: BTreeMap<(String, Purchase), BTreeSet<&str>> = BTreeMap::new();
+        for sent in sent.filter(|sent| sent.facts.state == "posted") {
+            let known = self.held(connection, None, sent.identifier)?;
+            if known.is_none_or(|known| known.removed_at.is_some() && known.link.0 <= start) {
+                let equal = (sent.account.to_owned(), sent.facts.purchase());
+                new.entry(equal).or_default().insert(sent.identifier);
+            }
+        }
+        for old in withdrawn.iter().rev() {
+            let Some(held) = self
+                .held(connection, None, old)?
+                .filter(|held| held.removed_at.is_none() && held.facts.state == "posted")
+            else {
+                continue;
+            };
+            let account: String = self.tx.query_row(
+                "SELECT provider_account FROM transaction_links WHERE id = ?1",
+                [held.link.0],
+                |row| row.get(0),
+            )?;
+            let equal = (account, held.facts.purchase());
+            let Some(identifier) = new.get_mut(&equal).and_then(BTreeSet::pop_first) else {
+                continue;
+            };
+            let (account, purchase) = equal;
+            self.end_reports(connection, old, held.link, None)?;
+            let feed = Feed {
+                connection,
+                account: &account,
+            };
+            self.link(feed, held.transaction, identifier)?;
+            renamed.insert(identifier, held.transaction);
+            changed.insert(purchase);
+            applied.removed += 1;
+            applied.linked += 1;
+        }
+        Ok(renamed)
     }
 
     /// The engine's account for each provider's account identifier of this connection.

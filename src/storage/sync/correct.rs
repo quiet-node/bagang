@@ -2,7 +2,9 @@
 
 mod reports;
 
-use super::{Applied, ConnectionId, Facts, Feed, Held, LinkId, Purchase, TransactionId, state};
+use super::{
+    Applied, ConnectionId, Facts, Feed, Held, LinkId, Purchase, Sent, TransactionId, state,
+};
 use crate::storage::accounts::{BANK_ACCOUNT, Bank, accounts_of_bank};
 use crate::storage::journal::{Journal, Operation};
 use crate::storage::rules::Setter;
@@ -1058,7 +1060,7 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// Repeats what the feeds of one connection said in one sync: the removals first, then the purchases that the connection still reports, then the others, each by feed and identifier. [`Self::apply`] can have taken the others in another order (#585).
+    /// Repeats what the feeds of one connection said in one sync: the new identifiers of purchases that it otherwise left as they were first, then the removals, then the purchases that the connection still reports, then the others, each by feed and identifier. [`Self::apply`] can have taken the others in another order (#585).
     fn say_again(
         &mut self,
         sync: &[Said<'_>],
@@ -1074,7 +1076,21 @@ impl Journal<'_> {
             .iter()
             .filter(|(.., statement)| statement.gone)
             .map(|(.., statement)| statement.reported.1.as_str());
-        for identifier in self.later_names_first(connection, withdrawn)? {
+        let withdrawn = self.later_names_first(connection, withdrawn)?;
+        let sent = sync.iter().filter(|(.., statement)| !statement.gone);
+        let sent = sent.filter_map(|(feed, account, statement)| {
+            Some(Sent {
+                account: feed.account,
+                identifier: &statement.reported.1,
+                facts: Facts {
+                    account: account.0,
+                    ..statement.facts.clone()?
+                },
+            })
+        });
+        let unread = &mut Applied::default();
+        let renamed = self.rename(connection, &withdrawn, sent, start, &mut changed, unread)?;
+        for identifier in withdrawn {
             if let Some(purchase) = self.withdraw(connection, identifier)? {
                 changed.insert(purchase);
             }
@@ -1090,6 +1106,9 @@ impl Journal<'_> {
             };
             if statement.gone {
                 sent_and_withdrawn.push((*feed, identifier, facts));
+                continue;
+            }
+            if renamed.contains_key(identifier) {
                 continue;
             }
             let known = self.held(feed.connection, None, identifier)?;
