@@ -4773,12 +4773,12 @@ impl Sender {
         amounts
     }
 
-    /// How many journal entries, batches with such an entry, links and purchases are stored. The entry that only repeats the withdrawal of a report that had ended does not count: it changes no report.
+    /// How many journal entries, batches with an entry, links and purchases are stored.
     fn written(&self) -> [i64; 4] {
         let conn = self.setup.raw();
         [
-            "SELECT count(*) FROM journal_entries WHERE field IS NOT 'withdrawn'",
-            "SELECT count(DISTINCT batch_id) FROM journal_entries WHERE field IS NOT 'withdrawn'",
+            "SELECT count(*) FROM journal_entries",
+            "SELECT count(DISTINCT batch_id) FROM journal_entries",
             "SELECT count(*) FROM transaction_links",
             "SELECT count(*) FROM transactions",
         ]
@@ -5840,6 +5840,61 @@ fn a_withdrawal_of_a_report_that_had_ended_along_with_another_is_journaled() {
     assert_eq!(withdrawals("a, b | NEW | c | x a, x c"), entry);
     assert_eq!(withdrawals("a, b | NEW | c | x c"), []);
     assert_eq!(withdrawals("a, b | NEW | c | x a | x c | x a"), []);
+}
+
+/// The bank withdraws `a` again after the journal noted it. The repeat writes nothing, and a correction gives the same result as after one withdrawal.
+#[test]
+fn a_repeated_withdrawal_is_noted_only_once() {
+    for (history, repeated) in [
+        ("a, b | NEW | c | x a, x c", "x a, x c"),
+        ("a, b | NEW | c | x c | x a", "x a"),
+    ] {
+        let noted = || {
+            let mut sender = Sender::named();
+            sender.play_named(history);
+            sender
+        };
+        let mut sender = noted();
+        let once = (sender.written(), sender.live_reports());
+        for _ in 0..2 {
+            assert_eq!(sender.play(repeated), [1], "{history}");
+            assert_eq!((sender.written(), sender.live_reports()), once, "{history}");
+        }
+        for place in [0, 1] {
+            let (one, mut more) = (noted(), noted());
+            more.play(&format!("{repeated} | {repeated}"));
+            assert_eq!(one.move_feed(place), more.move_feed(place), "{history}");
+            assert_eq!(one.live_reports(), more.live_reports(), "{history}");
+        }
+    }
+}
+
+/// The account gets its first identifier back, and the bank sends `a` again, so the same report is live. When it ends along with `c` once more, the next withdrawal of `a` is a new word of the bank and is noted, and only the repeats after it are not.
+#[test]
+fn a_withdrawal_is_noted_again_after_the_report_came_back_and_ended_again() {
+    let notes = |sender: &Sender| {
+        let entries = entries(path(&sender.setup)).into_iter();
+        entries
+            .filter(|entry| entry.field.as_deref() == Some("withdrawn"))
+            .map(|entry| entry.record)
+            .collect::<Vec<_>>()
+    };
+    let link = ("transaction_link_id", 1);
+    let mut sender = Sender::new();
+    sender.play("a, b | NEW | c | x c | x a | x a");
+    assert_eq!(notes(&sender), [link]);
+
+    sender.setup.start_feed("account-1-0");
+    sender.feed = 0;
+    assert_eq!(sender.play("a"), [2]);
+    sender.feed = 1;
+    assert_eq!(sender.play("NEW | c | x c"), [2, 1]);
+    assert_eq!(notes(&sender), [link]);
+    sender.play("x a");
+    assert_eq!(notes(&sender), [link, link]);
+    let noted = sender.written();
+    sender.play("x a | x c, x a");
+    assert_eq!(sender.written(), noted);
 }
 
 /// After the bank was removed and connected again, a purchase joins its stored copy only with the same account, amount and posted date, so one the bank now sends a day later is counted as a second purchase. #377 checks whether a real bank shifts dates that way: if it leads to another rule, this test changes with it.

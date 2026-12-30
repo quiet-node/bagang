@@ -1034,7 +1034,7 @@ impl Journal<'_> {
         Ok(Some(held.facts.purchase()))
     }
 
-    /// Journals that the bank withdrew `identifier` itself, when the withdrawal of another name had ended its report: nothing changes, and a correction repeats only what the bank said (ADR-0006 decision 14).
+    /// Journals that the bank withdrew `identifier` itself, when the withdrawal of another name had ended its report: nothing changes, and a correction repeats only what the bank said (ADR-0006 decision 14). A repeat adds nothing, until the report has come back and ended again. The look for the earlier entry reads the journal back to it, or to the end of the report.
     fn note_withdrawal(
         &mut self,
         connection: ConnectionId,
@@ -1048,7 +1048,19 @@ impl Journal<'_> {
             params![held.ended_by.map(|link| link.0), identifier],
             |row| row.get(0),
         )?;
-        if along {
+        if !along {
+            return Ok(());
+        }
+        let noted: bool = self.tx.query_row(
+            "SELECT 'withdrawn' IS (
+                 SELECT field FROM journal_entries
+                 WHERE transaction_link_id = ?1 AND field IN ('ended_by', 'withdrawn')
+                 ORDER BY id DESC LIMIT 1
+             )",
+            [held.link.0],
+            |row| row.get(0),
+        )?;
+        if !noted {
             let link = Record::TransactionLink(held.link);
             self.record(link, Some("withdrawn"), None, Some(&json!(true)))?;
         }
