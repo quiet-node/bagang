@@ -1439,6 +1439,25 @@ fn a_purchase_two_connections_withdrew_comes_back_when_the_second_one_moves_too(
     assert_eq!(setup.total_of(other), 1_999_550);
 }
 
+/// The withdrawal also ended the report of the removed connection, so nothing reports the purchase as it was.
+#[test]
+fn a_purchase_that_comes_back_at_another_amount_after_a_reconnect_keeps_its_category() {
+    let (setup, second) = connected_again(&[500]);
+    setup.continue_account(setup.account, second, AGAIN);
+    let sent = |amount| update(bought(AGAIN, "again", &[amount]), vec![], &[], "d1");
+    setup.send(second, "item-2", sent(500), 2);
+    let food = add_spending_category(&setup.path, "Food");
+    setup.categorize(setup.counted(setup.account, 500)[0], food);
+    let gone = update(vec![], vec![], &["again-0"], "d2");
+    setup.send(second, "item-2", gone, 3);
+    setup.send(second, "item-2", sent(600), 4);
+    let counted = transactions(&setup.path)
+        .into_iter()
+        .filter(|row| row.counted);
+    let counted: Vec<_> = counted.map(|row| (row.amount, row.category)).collect();
+    assert_eq!(counted, [(600, Some(food))]);
+}
+
 #[test]
 fn what_a_connection_withdrew_before_the_next_one_replaced_it_stays_withdrawn_on_the_way_back() {
     let (setup, second) = connected_again(&[500]);
@@ -8760,13 +8779,17 @@ fn equal_purchases_beside_rows(count: usize) -> (Setup, ConnectionId, AccountId)
     (setup, connection, second)
 }
 
-/// The bank withdraws the purchases of the second connection, sends them again in the `order` given, and withdraws those in `gone`. One change gives all of them Food. Then the first connection's account is corrected to the second one. Answers the account, Food, and the transaction of each purchase in `order` before and after the correction.
+/// The bank withdraws the purchases of the second connection one by one, the first of `order` last, sends them again in one update, and withdraws those in `gone`. One change gives all of them Food. Then the first connection's account is corrected to the second one. Answers the account, Food, and the transaction of each purchase in `order` before and after the correction.
 fn purchases_that_change_places(
     order: &[&str],
     gone: &[&str],
 ) -> (Setup, AccountId, i64, [Vec<i64>; 2]) {
     let (setup, connection, second) = equal_purchases_beside_rows(order.len());
-    setup.send(connection, "item-2", update(vec![], vec![], order, "d2"), 3);
+    // The one withdrawn last has its place first (ADR-0006 decision 6).
+    for name in order.iter().rev() {
+        let withdrawn = update(vec![], vec![], &[name], name);
+        setup.send(connection, "item-2", withdrawn, 3);
+    }
     let sent = order.iter().map(|name| sent_by(AGAIN, name, 500)).collect();
     setup.send(connection, "item-2", update(sent, vec![], &[], "d3"), 4);
     setup.send(connection, "item-2", update(vec![], vec![], gone, "d4"), 5);
@@ -8855,8 +8878,11 @@ fn the_row_of_a_file_can_keep_its_category_against_that_of_an_equal_purchase_tha
     let sent = bought(AGAIN, "again", &[500; 3]);
     setup.send(connection, "item-2", update(sent, vec![], &[], "d1"), 2);
     let order = ["again-1", "again-2", "again-0"];
-    let withdrawn = update(vec![], vec![], &order, "d2");
-    setup.send(connection, "item-2", withdrawn, 3);
+    // The one withdrawn last has its place first (ADR-0006 decision 6).
+    for name in order.iter().rev() {
+        let withdrawn = update(vec![], vec![], &[name], name);
+        setup.send(connection, "item-2", withdrawn, 3);
+    }
     let sent = order.map(|name| sent_by(AGAIN, name, 500)).into();
     setup.send(connection, "item-2", update(sent, vec![], &[], "d3"), 4);
     let rows = setup.counted(second, 500);
