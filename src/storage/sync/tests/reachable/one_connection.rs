@@ -45,12 +45,15 @@ struct Purchase {
     reported: bool,
     /// The categories the purchase showed or was given.
     had: BTreeSet<i64>,
+    /// The transactions it was on.
+    on: BTreeSet<TransactionId>,
     /// The category it showed before the first sorting and after each one that stands, the last one last. It is empty for a purchase that nobody sorted since the bank last withdrew or replaced it.
     sorted: Vec<(Option<BatchId>, Option<i64>)>,
 }
 
 /// The categories of a purchase that is gone from a stored account as it was.
 struct Gone {
+    transaction: Option<TransactionId>,
     account: AccountId,
     side: usize,
     amount: i64,
@@ -149,12 +152,14 @@ impl Once {
         }
     }
 
-    /// Notes the category that each reported purchase shows, which the check accepted.
+    /// Notes where each reported purchase is, and the category it shows, which the check accepted.
     fn remember(&mut self) {
         let held = self.held();
         for (name, one) in &mut self.said {
-            let shown = held.get(name).and_then(|row| row.category);
-            one.had.extend(shown.filter(|_| one.reported));
+            if let Some(row) = held.get(name).filter(|_| one.reported) {
+                one.had.extend(row.category);
+                one.on.insert(row.id);
+            }
         }
     }
 
@@ -184,9 +189,11 @@ impl Once {
         self.holders[side] = account;
     }
 
-    /// Notes that the purchase `facts` with the categories `had` is gone as it was.
-    fn lose(&mut self, facts: Facts, had: BTreeSet<i64>) {
+    /// Notes that the purchase `name`, the facts `facts` with the categories `had`, is gone as it was.
+    fn lose(&mut self, name: &str, facts: Facts, had: BTreeSet<i64>) {
+        let transaction = self.held().get(name).map(|row| row.id);
         self.gone.push(Gone {
+            transaction,
             account: self.holders[facts.side],
             side: facts.side,
             amount: facts.amount,
@@ -217,7 +224,7 @@ impl Once {
                     sent.push(facts.sent(&known, None));
                     // It is gone in the account the update says, too (ADR-0006 decision 6).
                     let had = self.said.get(&known).map(|one| one.had.clone());
-                    self.lose(facts, had.unwrap_or_default());
+                    self.lose(&known, facts, had.unwrap_or_default());
                     withdrawn.push(known);
                 }
                 Said::Post(_, facts) => {
@@ -245,7 +252,7 @@ impl Once {
                 purchase.reported = false;
                 purchase.sorted.clear();
                 if let Some((facts, had)) = was {
-                    self.lose(facts, had);
+                    self.lose(name, facts, had);
                 }
             }
         }
@@ -257,9 +264,10 @@ impl Once {
                 .and_then(|one| one.pending_transaction_id.as_ref());
             let replaced = replaced.and_then(|earlier| self.said.get(earlier));
             let mut had = replaced.map(|one| one.had.clone()).unwrap_or_default();
-            let mut sorted = Vec::new();
+            let (mut on, mut sorted) = (BTreeSet::new(), Vec::new());
             if let Some(one) = self.said.remove(&name) {
                 had.extend(one.had);
+                on = one.on;
                 sorted = one.sorted;
             }
             let reported = true;
@@ -267,6 +275,7 @@ impl Once {
                 facts,
                 reported,
                 had,
+                on,
                 sorted,
             };
             self.said.insert(name, one);
@@ -387,8 +396,15 @@ impl Once {
                     && (gone.amount, gone.day) == (one.facts.amount, one.facts.day)
                     && gone.had.contains(&category)
             });
+            // It may be back on a transaction it was on before, from which the one that took its place is gone.
+            let row = held[name].id;
+            let of_its_own = one.on.contains(&row)
+                && self
+                    .gone
+                    .iter()
+                    .any(|gone| gone.transaction == Some(row) && gone.had.contains(&category));
             prop_assert!(
-                one.had.contains(&category) || of_the_place,
+                one.had.contains(&category) || of_the_place || of_its_own,
                 "a category from nowhere on {}: {}",
                 name,
                 category
@@ -722,4 +738,26 @@ fn a_bank_account_leaves_the_one_where_the_other_withdrew_all_it_reported_for_a_
     once.correct(0, None);
     assert!(![first, second].contains(&once.holders[0]), "a new one");
     once.check().unwrap();
+}
+
+/// A purchase that the bank replaced comes back in the other account, after the one that replaced it is gone: it is on its own transaction again, with the category set on the other one there.
+#[test]
+fn a_replaced_purchase_that_comes_back_has_the_category_set_on_its_transaction() {
+    let at = |side| bought(side, 500, "2026-12-01");
+    let mut once = Once::new();
+    once.act(Deed::Update(vec![Said::Report(2, at(1))]));
+    once.act(Deed::Update(vec![
+        Said::Report(0, at(1)),
+        Said::Withdraw(2),
+    ]));
+    once.sort("0-0", once.categories[0]);
+    let place = once.held()["0-0"].id;
+    let back = vec![Said::Withdraw(0), Said::Report(2, at(0))];
+    once.act(Deed::Update(back));
+    once.check().unwrap();
+    let held = once.held();
+    assert_eq!(
+        (held["2-0"].id, held["2-0"].category),
+        (place, Some(once.categories[0]))
+    );
 }
