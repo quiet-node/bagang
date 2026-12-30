@@ -134,7 +134,7 @@ impl Once {
         if let Some(to) = to {
             assert_eq!(account, to, "the account that the owner named");
         } else if accounts.contains(&account) {
-            // It stays where it is an account of its own already.
+            // It stays where it is an account of its own already. Two fixed tests hold when it stays and when it leaves.
             assert_eq!(account, from, "a new account");
         } else {
             accounts.push(account);
@@ -468,6 +468,25 @@ fn a_posted_purchase_has_the_category_of_its_place_before_that_of_the_pending_on
         let expected = once.categories[usize::from(sorted)];
         assert_eq!(once.held()["1-1"].category, Some(expected));
     }
+}
+
+/// No other account ever reported a purchase in the one it belongs to, so it is one of its own already: a new one is no other, and nothing is closed or moved.
+#[test]
+fn a_bank_account_stays_in_the_one_where_nothing_else_reported_when_a_new_one_is_asked_for() {
+    let mut once = Once::new();
+    let before = once.holders;
+    let both = [0, 1].map(|side| Said::Report(side, bought(side, 500, "2026-12-01")));
+    once.act(Deed::Update(both.into()));
+    for side in [0, 1] {
+        once.correct(side, None);
+        once.check().unwrap();
+    }
+    assert_eq!(once.holders, before);
+    assert!(
+        before
+            .iter()
+            .all(|account| !account_closed(&once.world.setup.path, *account))
+    );
 }
 
 /// Both accounts of the bank belonged to one stored account, one after the other, and each reported a purchase in it. So when the owner says that the one it belongs to now is a new one, it leaves.
