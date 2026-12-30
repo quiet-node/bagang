@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PreToolUse hook for Bash (ADR-0021 decision 3): before a `git commit` it builds the tree that commit will store in a temporary folder, runs `cargo fmt --check` and `cargo check --all-targets --locked` there, and blocks the commit when either fails. The second is skipped for a commit that changes only text Cargo does not read.
+# PreToolUse hook for Bash (ADR-0021 decision 3): before a `git commit` it builds the tree that commit will store in a temporary folder, runs `cargo fmt --check` and `cargo check --all-targets --locked` there, and blocks the commit when either fails. The second is skipped when everything that differs from `HEAD` is text that no Rust or TOML file names.
 # The settings set "onFailure": "block", so a crash of this script blocks the command too. The matcher is only a hint, so the script reads the command itself and lets every other command through.
 # It places a commit in three plain forms only: `git commit`, `git -C <dir> commit`, and `cd <dir> && git commit` (or `;`), with nothing else before the commit in the same command, since a command there would run after the checks. It refuses a `git commit` it cannot place, and one whose stored tree it cannot build: a commit that names paths, or uses `-i`, `-o`, `-p`, `--interactive`, or `--pathspec-from-file`.
 # Other commands that create a commit (merge, cherry-pick, revert, pull, am, rebase) are not checked. The hook guards against an honest mistake, not against a command written to evade it; the CI check is the gate that binds.
@@ -379,10 +379,14 @@ only_text() {
   [ -n "$changed" ] || return 1
   while IFS= read -r path; do
     case "$path" in
-      *.rs | *.toml) return 1 ;;
       docs/* | .github/* | .claude/* | LICENSE) ;;
       */*) return 1 ;;
       *.md) ;;
+      *) return 1 ;;
+    esac
+    # Only these kinds are plain text; anything else, such as a `.gitattributes`, can change what is compiled.
+    case "$path" in
+      *.md | *.yml | *.yaml | *.sh | *.py | *.json | *.txt | LICENSE) ;;
       *) return 1 ;;
     esac
     # A file whose name a Rust or TOML file holds may be compiled, so it builds. A file reached only through a symbolic link, a name put together from pieces or another text file is not found; CI compiles every pull request.

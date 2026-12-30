@@ -362,6 +362,7 @@ text_case "build.rs changed beside a text" 2 "printf '// c\n' >>build.rs; printf
 # The file names the toolchain that is active, so nothing is downloaded.
 toolchain=$(rustup show active-toolchain | cut -d' ' -f1)
 text_case "rust-toolchain.toml changed beside a text" 2 "printf '[toolchain]\nchannel = \"%s\"\n' $toolchain >rust-toolchain.toml; printf 't\n' >docs/n.md; git add rust-toolchain.toml docs"
+text_case "a file that changes how git writes files" 2 'printf "*.md text eol=crlf\\n" >docs/.gitattributes; git add docs'
 text_case "a manifest among texts" 2 "$ten; printf '\n' >>Cargo.toml; git add docs Cargo.toml"
 text_case "an empty change" 2 ':' 'git commit --allow-empty -m x'
 text_case "an amend with only text" 0 'printf "t\n" >docs/n.md; git add docs' 'git commit --amend -m x'
