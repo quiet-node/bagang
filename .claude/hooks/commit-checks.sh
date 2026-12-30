@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PreToolUse hook for Bash (ADR-0021 decision 3): before a `git commit` it builds the tree that commit will store in a temporary folder, runs `cargo fmt --check` and `cargo check --all-targets --locked` there, and blocks the commit when either fails.
+# PreToolUse hook for Bash (ADR-0021 decision 3): before a `git commit` it builds the tree that commit will store in a temporary folder, runs `cargo fmt --check` and `cargo check --all-targets --locked` there, and blocks the commit when either fails. The second is skipped for a commit that changes only text Cargo does not read.
 # The settings set "onFailure": "block", so a crash of this script blocks the command too. The matcher is only a hint, so the script reads the command itself and lets every other command through.
 # It places a commit in three plain forms only: `git commit`, `git -C <dir> commit`, and `cd <dir> && git commit` (or `;`), with nothing else before the commit in the same command, since a command there would run after the checks. It refuses a `git commit` it cannot place, and one whose stored tree it cannot build: a commit that names paths, or uses `-i`, `-o`, `-p`, `--interactive`, or `--pathspec-from-file`.
 # Other commands that create a commit (merge, cherry-pick, revert, pull, am, rebase) are not checked. The hook guards against an honest mistake, not against a command written to evade it; the CI check is the gate that binds.
@@ -308,6 +308,7 @@ long_values=" --message --file --reedit-message --reuse-message --author --date 
 long_flags=" --all --signoff --no-signoff --amend --no-verify --verify --quiet --verbose --reset-author --allow-empty --allow-empty-message --edit --no-edit --status --no-status --gpg-sign --no-gpg-sign --dry-run --untracked-files --no-post-rewrite --post-rewrite --short --branch --porcelain --long --null "
 redirect_re="^[0-9]*(<<<|<<-?|>>|<|>)"
 all=0
+amend=0
 value=0
 set -f
 for w in $segment; do
@@ -332,6 +333,7 @@ for w in $segment; do
       esac
       case "$long_flags" in *" $w "*) ;; *) block "$cannot" ;; esac
       [ "$w" != --all ] || all=1
+      [ "$w" != --amend ] || amend=1
       ;;
     -?*)
       # A bundle of short options, such as -am. After m, F, c, C, t, or U, the rest of the word, or else the next word, is its value; after S or u, the rest of the word is.
@@ -371,6 +373,28 @@ if [ "$all" -eq 1 ]; then
   GIT_INDEX_FILE=$tmp/index git add -u || block "\`git add -u\` on a copy of the index failed, so the hook cannot build the tree the commit stores."
 fi
 GIT_INDEX_FILE=$tmp/index git checkout-index -a --prefix="$tree/" || block "\`git checkout-index\` failed, so the hook cannot build the tree the commit stores."
+# Succeeds only when every path the commit changes is text that Cargo does not read, so compiling its tree would repeat the parent's build. A change that cannot be listed or placed is not one.
+only_text() {
+  local changed path name
+  [ "$amend" -eq 0 ] && ! git -C "$root" rev-parse --quiet --verify MERGE_HEAD >/dev/null || return 1
+  git -C "$root" rev-parse --quiet --verify HEAD >/dev/null || return 1
+  # A renamed file is listed under both names, and an unusual name is quoted, so it matches no pattern below.
+  changed=$(GIT_INDEX_FILE=$tmp/index git -C "$root" -c core.quotePath=true diff --cached --no-renames --name-only HEAD) || return 1
+  [ -n "$changed" ] || return 1
+  while IFS= read -r path; do
+    case "$path" in
+      *.rs) return 1 ;;
+      docs/* | .github/* | .claude/* | LICENSE) ;;
+      */*) return 1 ;;
+      *.md) ;;
+      *) return 1 ;;
+    esac
+    # A file that a line of the code takes in is read by the compiler, wherever it lies.
+    name=${path##*/}
+    ! grep -rhF -A2 --include='*.rs' -e 'include_str!' -e 'include_bytes!' -e 'include!' -e '#[path' "$tree/src" "$tree/tests" 2>/dev/null | grep -F -- "$name" >/dev/null || return 1
+  done <<<"$changed"
+}
+
 cd "$tree" || exit 1
 # A target folder of its own, so the build of the exported tree never stands in for a build of the working tree.
 export CARGO_TARGET_DIR=$root/target/commit-checks
@@ -385,6 +409,9 @@ ${last//"$tree"/$root}"
 
 if ! out=$(cargo fmt --check 2>&1); then
   fail "cargo fmt --check" "Run \`cargo fmt\` as its own command, stage the result with \`git add\`, then commit again. If the output says a file does not exist, the commit does not store it: stage it with \`git add\`." "$out"
+fi
+if only_text; then
+  exit 0
 fi
 if ! out=$(cargo check --all-targets --locked 2>&1); then
   fail "cargo check --all-targets --locked" "Fix the errors below, stage the fix with \`git add\`, then commit again." "$out"

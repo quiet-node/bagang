@@ -304,6 +304,54 @@ git add src/a.rs
 run commit-checks.sh "$(pre 'git commit -m x')"
 check "crate that does not compile: git commit is blocked" 2 stderr "cargo check --all-targets --locked"
 
+echo "-- a commit that changes only text skips the build"
+# The last commit does not compile, so a commit passes exactly when the hook does not build it. The crate holds a text file that is compiled in.
+make_text_crate() {
+  make_crate b-passes
+  mkdir -p docs .github .claude
+  printf 'inc\n' >docs/inc.md
+  printf 'old\n' >docs/old.md
+  printf '// See README.md.\npub mod a;\npub mod b;\npub const INC: &str = include_str!("../docs/inc.md");\n' >src/lib.rs
+  printf 'pub fn unused() {}\n' >src/unused.rs
+  printf '\npub fn bad() -> u8 {\n    "x"\n}\n' >>src/a.rs
+  git add -A
+  git -c user.name=test -c user.email=test@example.invalid commit --quiet -m broken
+}
+# text_case <name> <expected exit code> <command that stages the change> [commit command]
+text_case() {
+  make_text_crate
+  eval "$3"
+  run commit-checks.sh "$(pre "${4:-git commit -m x}")"
+  if [ "$2" -eq 0 ]; then
+    check "$1: no build, git commit passes" 0 stderr ""
+  else
+    check "$1: the build runs and blocks" 2 stderr "cargo check --all-targets --locked"
+  fi
+}
+ten='for i in 1 2 3 4 5 6 7 8 9 10; do printf "t\n" >docs/$i.md; done'
+text_case "ten texts" 0 "$ten; git add docs"
+text_case "text in every listed place" 0 'for f in docs/n.md .github/n.yml .claude/n.sh NOTES.md LICENSE; do printf "t\n" >$f; git add $f; done'
+text_case "a root text file that a comment names" 0 'printf "t\n" >README.md; git add README.md'
+text_case "a deleted text file" 0 'git rm --quiet docs/old.md'
+text_case "a renamed text file" 0 'git mv docs/old.md docs/new.md'
+text_case "a changed text file with -am" 0 'printf "t\n" >>docs/old.md' 'git commit -am x'
+text_case "one Rust file among ten texts" 2 "$ten; printf '// c\n' >>src/b.rs; git add docs src/b.rs"
+text_case "a Rust file under docs" 2 'printf "\n" >docs/x.rs; git add docs/x.rs'
+text_case "a deleted Rust file" 2 'git rm --quiet src/unused.rs'
+text_case "a file that is compiled in" 2 'printf "t\n" >>docs/inc.md; git add docs'
+text_case "a renamed file that is compiled in" 2 'git mv docs/inc.md docs/inc2.md'
+text_case "a file outside the listed places" 2 'mkdir skills; printf "t\n" >skills/n.md; git add skills'
+text_case "a manifest among texts" 2 "$ten; printf '\n' >>Cargo.toml; git add docs Cargo.toml"
+text_case "an empty change" 2 ':' 'git commit --allow-empty -m x'
+text_case "an amend" 2 'printf "t\n" >docs/n.md; git add docs' 'git commit --amend -m x'
+text_case "a merge" 2 'git rev-parse HEAD >.git/MERGE_HEAD; printf "t\n" >docs/n.md; git add docs'
+make_text_crate
+printf 't\n' >docs/n.md
+printf 'pub fn  two() {}\n' >>src/b.rs
+git add docs
+run commit-checks.sh "$(pre 'git commit -am x')"
+check "only text staged, but -a adds unformatted Rust: git commit is blocked" 2 stderr "cargo fmt --check"
+
 echo "-- forms whose stored tree the hook cannot build"
 make_crate b-passes
 for c in 'git commit -m x src/lib.rs' 'git commit -m x -- src/lib.rs' 'git commit -m x "src/lib.rs"' 'git commit -o -m x src/lib.rs' 'git commit --only -m x src/lib.rs' 'git commit -i -m x src/lib.rs' 'git commit --include -m x src/lib.rs' 'git commit -ai -m x' 'git commit -p -m x' 'git commit --patch -m x' 'git commit --interactive' 'git commit --pathspec-from-file=paths -m x' 'git commit --pathspec-from-file paths -m x' 'git commit --al -m x' 'git commit -S key -m x'; do
