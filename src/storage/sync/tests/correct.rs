@@ -5,7 +5,7 @@ use crate::storage::journal::Journal;
 use crate::storage::rules::Setter;
 use proptest::{strategy::ValueTree, test_runner::TestRunner};
 
-use crate::storage::sync::correct::{BankAccount, Corrected, REPLACED_READ, REPORTS_READ};
+use crate::storage::sync::correct::{BankAccount, Corrected, REPLACED_COMPARED, REPORTS_READ};
 
 use crate::storage::testing::{
     account_rows, add_category, add_closed_account, earlier_connection, journal_feed, name_as,
@@ -4259,19 +4259,19 @@ impl Sorting {
     }
 }
 
-/// Checks that `bank_accounts` reads at most 10 times as many replaced categories for 201 purchases as for 21, after `change`. The one more is for a change that leaves one purchase out.
+/// Checks that `bank_accounts` compares replaced categories less than 25 times as often for 500 purchases as for 50, after `change`. Lookups alone stay well below that, and one search through the batch for each purchase goes well above it.
 fn assert_replaced_read_in_proportion(change: impl Fn(&Sorting)) {
-    let read = [21, 201].map(|count| {
+    let read = [50, 500].map(|count| {
         let sorting = Sorting::new(count);
         change(&sorting);
         let conn = sorting.setup.raw();
-        REPLACED_READ.set(0);
+        REPLACED_COMPARED.set(0);
         let accounts = Reader { conn: &conn }.bank_accounts(sorting.setup.connection);
         assert_eq!(accounts.unwrap().len(), 1);
-        REPLACED_READ.get()
+        REPLACED_COMPARED.get()
     });
     assert!(read[0] > 0);
-    assert!(read[1] <= 10 * read[0], "categories read: {read:?}");
+    assert!(read[1] < 25 * read[0], "categories compared: {read:?}");
 }
 
 /// One call gives every purchase a category, it is undone, and the undo is undone.
@@ -4881,6 +4881,26 @@ fn an_undone_undo_gives_each_copy_its_own_category_back() {
 
         assert_eq!(copies.names(there), ["Gifts"], "moves: {moves}");
     }
+}
+
+/// Both copies share one Food, one call gives each its own Gifts, and that is undone. The older copy moves to a new account before the undo is undone, so no entry of the undo names its new row, which gets the Gifts that the undo took first, that of the older copy. This Gifts leaves the row with the copy.
+#[test]
+fn an_undone_undo_gives_a_moved_copy_the_category_that_the_undo_took_first() {
+    let copies = Copies::new();
+    let (account, wrong) = (copies.setup.account, copies.wrong);
+    copies.join();
+    copies.set(account, copies.food);
+    copies.part();
+    let undo = copies.undo(copies.set_both(copies.food, copies.gifts));
+    let moved = copies.older(account, None);
+    let row = copies.setup.counted(moved, 500)[0];
+    copies.undo(undo);
+    assert_eq!(copies.setup.category_of(row), Some(copies.gifts.0));
+
+    copies.older(moved, Some(wrong));
+
+    assert_eq!(copies.names(wrong), ["Gifts"]);
+    assert_eq!(copies.setup.category_of(row), None);
 }
 
 /// The row of a file showed the Food of the older copy for a while. The bank then changes the newer copy to the purchase of that row, which gets its Food. A later category of the older copy does not count for it. It is the same whether one call for each set Food, or one call or one rule set both.

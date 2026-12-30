@@ -1,6 +1,6 @@
 //! The owner's correction of which stored account a bank's account belongs to (issue #329). A feed moves to another account, and what the feeds said of each purchase that this concerns is said again, in the order the journal holds it, so the purchases are the ones the right answer would have given from the start (ADR-0013 decision 5). Nothing is asked from the bank.
 
-mod replaced;
+mod replaced_by;
 mod reports;
 
 use super::{Applied, ConnectionId, Facts, Feed, Held, LinkId, Purchase, TransactionId, state};
@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
-pub(super) use replaced::REPLACED_READ;
-use replaced::Replaced;
+pub(super) use replaced_by::REPLACED_COMPARED;
+use replaced_by::ReplacedBy;
 #[cfg(test)]
 pub(super) use reports::REPORTS_READ;
 use reports::Reports;
@@ -150,8 +150,8 @@ struct History {
     shown: BTreeMap<i64, (CategoryId, Setter)>,
     /// The choice behind each category that a transaction shows or showed, by the transaction and what set the category there.
     choices: BTreeMap<(i64, Setter), Choice>,
-    /// The categories that each batch replaced.
-    replaced: BTreeMap<i64, Replaced>,
+    /// The first category that each batch replaced by each choice, on each transaction and on any: what had set it, with the choice behind it.
+    replaced: BTreeMap<i64, BTreeMap<ReplacedBy, (Setter, Choice)>>,
     /// The batch that each undo took back.
     undoes: BTreeMap<i64, i64>,
     /// What was said last under each of a connection's identifiers, and the feed that said it.
@@ -557,7 +557,12 @@ impl History {
             if let Some((_, old)) = change.old {
                 let old = (old, self.choice(transaction, old));
                 let replaced = self.replaced.entry(step.batch).or_default();
-                replaced.note(transaction, choice, old);
+                for by in [
+                    ReplacedBy::on(transaction, choice),
+                    ReplacedBy::anywhere(choice),
+                ] {
+                    replaced.entry(by).or_insert(old);
+                }
             }
             let Some((new, choice)) = change.new.zip(choice) else {
                 // The undo of an exclusion takes back what the exclusion carried, with everything that came along. What was set stays, as an undo can itself be undone.
@@ -615,13 +620,14 @@ impl History {
         // One batch can replace several categories by one choice, or by none, each on its own transaction.
         let replaced = self.replaced.get(&undone)?;
         let mut old = replaced
-            .on(change.transaction, shown)
-            .or_else(|| replaced.first(shown))?;
+            .get(&ReplacedBy::on(change.transaction, shown))
+            .or_else(|| replaced.get(&ReplacedBy::anywhere(shown)))?;
         while old.0 != setter {
             let Setter::Batch(batch) = old.0 else {
                 return None;
             };
-            old = self.replaced.get(&batch.0)?.first(Some(old.1))?;
+            let before = self.replaced.get(&batch.0)?;
+            old = before.get(&ReplacedBy::anywhere(Some(old.1)))?;
         }
         Some(old.1)
     }
