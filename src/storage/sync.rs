@@ -1116,7 +1116,7 @@ impl Journal<'_> {
         let same =
             held.facts.purchase() == reported.purchase() && held.facts.state == reported.state;
         let alone = !self.linked_otherwise(feed.connection, identifier, left)?;
-        let (mut older, stays, of_another) = if held.removed_at.is_some() {
+        let (mut older, stays, replaced) = if held.removed_at.is_some() {
             let older = self.ended_with(feed, identifier, &held)?;
             let mut taken = self.has_live_link(feed, left)?;
             for link in &older {
@@ -1127,12 +1127,11 @@ impl Journal<'_> {
                 None => false,
             };
             let stays = !reported_elsewhere && (alone || (same && !taken));
-            let of_another = same || self.reports_any(feed.connection, left)?;
-            (older, stays, of_another)
+            (older, stays, self.reports_any(feed.connection, left)?)
         } else {
             let older = self.reports_of(feed.connection, identifier, Some(left))?;
             let free = held.own || !self.has_live_link(feed, left)?;
-            (older, if same { free } else { alone }, same)
+            (older, if same { free } else { alone }, false)
         };
         if stays {
             let returned = held.removed_at.is_some();
@@ -1150,7 +1149,7 @@ impl Journal<'_> {
             applied.removed += 1;
         }
         let transaction = self.put(feed, identifier, &older, reported, applied)?;
-        if !of_another || !self.counted(left)? {
+        if !replaced && (!same || !self.counted(left)?) {
             let category = self.category_of(left)?;
             self.carry(left, category, transaction)?;
         }
