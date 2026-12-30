@@ -227,7 +227,7 @@ impl Once {
         prop_assert_eq!(&counted, &expected, "account, amount and day");
 
         let held = self.held();
-        for (name, one) in self.posted() {
+        for (name, one) in self.said.iter().filter(|(_, one)| one.reported) {
             let row = held.get(name);
             let row = row.map(|row| (row.account.0, row.amount, row.posted_date.as_str()));
             let facts = (holders[one.facts.side].0, one.facts.amount, one.facts.day);
@@ -372,11 +372,49 @@ fn a_purchase_whose_place_is_taken_is_gone_in_the_other_account_without_a_catego
     once.act(Deed::Update(second));
     let back = vec![Said::Both(1, there), Said::Report(0, here)];
     once.act(Deed::Update(back));
+    let account = once.world.banks[0].holders[1];
+    let mut stored = transactions(&once.world.setup.path).into_iter();
+    let gone = stored.find(|row| row.account == account).unwrap();
+    assert_eq!((gone.counted, gone.category), (false, None));
     once.act(Deed::Update(vec![Said::Report(2, there)]));
     once.check().unwrap();
     let held = once.held();
+    assert_eq!(held["2-0"].id, gone.id, "it takes the place");
     let categories = ["0-0", "2-0"].map(|name| held[name].category);
     assert_eq!(categories, [Some(once.categories[0]), None]);
+}
+
+/// Nothing else has the place of a purchase that comes back, so its own report is live again (ADR-0006 decision 6), with its own category, also when an equal purchase with another category is gone.
+#[test]
+fn a_purchase_that_comes_back_to_its_own_place_has_its_own_category() {
+    let facts = bought(0, 500, "2026-12-01");
+    let mut once = Once::new();
+    let both = vec![Said::Report(0, facts), Said::Report(1, facts)];
+    once.act(Deed::Update(both));
+    once.sort("0-0", once.categories[0]);
+    once.sort("1-0", once.categories[1]);
+    let place = once.held()["1-0"].id;
+    let gone = vec![Said::Withdraw(0), Said::Withdraw(1)];
+    once.act(Deed::Update(gone));
+    once.act(Deed::Update(vec![Said::Report(1, facts)]));
+    once.check().unwrap();
+    let back = &once.held()["1-0"];
+    assert_eq!((back.id, back.category), (place, Some(once.categories[1])));
+}
+
+/// A file reports the purchase too, so the transaction keeps the facts of the file when the bank changes the amount. The purchase of the bank moves to a transaction of its own and takes its category along (ADR-0006 decision 14).
+#[test]
+fn a_purchase_that_moves_to_another_transaction_takes_its_category_along() {
+    let mut once = Once::new();
+    let bought = |amount| Said::Report(1, bought(0, amount, "2026-12-01"));
+    once.act(Deed::Update(vec![bought(500)]));
+    once.sort("1-0", once.categories[0]);
+    once.world.import(0, vec![500]);
+    let food = Some(once.categories[0]);
+    assert_eq!(counted_categories(&once.world.setup), [(500, food)]);
+    once.act(Deed::Update(vec![bought(600)]));
+    let categories = counted_categories(&once.world.setup);
+    assert_eq!(categories, [(500, food), (600, food)]);
 }
 
 /// The category of a pending purchase fills the posted one that replaces it only when that has none (ADR-0006 decision 10). Here the posted one takes the place of an equal purchase that is gone, so it has the category of that one, if there is one.
