@@ -811,14 +811,16 @@ impl Journal<'_> {
             })
         });
         let renamed = self.rename(connection, &withdrawn, sent, 0, &mut changed, &mut applied)?;
+        let mut ended_along = Vec::new();
         for identifier in withdrawn {
             if let Some(purchase) = self.withdraw(connection, identifier)? {
                 applied.removed += 1;
                 changed.insert(purchase);
             } else {
-                self.note_withdrawal(connection, identifier)?;
+                ended_along.extend(self.ended_along(connection, identifier)?);
             }
         }
+        self.note_withdrawals(&ended_along)?;
         let mut unknown = Vec::new();
         // A purchase the connection still reports goes first, then one that comes back, so no new identifier takes its transaction and category while it keeps that transaction (ADR-0006 decision 14). Of those that come back to one transaction, the one withdrawn last had it last, so it goes first.
         let (mut held, mut returned, mut new) = (Vec::new(), Vec::new(), Vec::new());
@@ -1115,22 +1117,42 @@ impl Journal<'_> {
         Ok(Some(held.facts.purchase()))
     }
 
-    /// Journals that the bank withdrew `identifier` itself, when the withdrawal of another name had ended its report: nothing changes, and a correction repeats only what the bank said (ADR-0006 decision 14).
-    fn note_withdrawal(
-        &mut self,
+    /// The ended report of `identifier`, when the withdrawal of another name ended it (ADR-0006 decision 14).
+    fn ended_along(
+        &self,
         connection: ConnectionId,
         identifier: &str,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Option<LinkId>, StorageError> {
         let Some(held) = self.held(connection, None, identifier)? else {
-            return Ok(());
+            return Ok(None);
         };
         let along: bool = self.tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM transaction_links WHERE id = ?1 AND source_identifier <> ?2)",
             params![held.ended_by.map(|link| link.0), identifier],
             |row| row.get(0),
         )?;
-        if along {
-            let link = Record::TransactionLink(held.link);
+        Ok(along.then_some(held.link))
+    }
+
+    /// Journals for each of `reports`, which [`Self::ended_along`] found, that the bank withdrew its identifier itself: nothing changes, and a correction repeats only what the bank said (ADR-0006 decision 14). A report whose withdrawal was journaled since it last ended gets no other entry. The journal has no index by report, so all of them are looked up in one pass over it.
+    fn note_withdrawals(&mut self, reports: &[LinkId]) -> Result<(), StorageError> {
+        if reports.is_empty() {
+            return Ok(());
+        }
+        let reports: Vec<i64> = reports.iter().map(|link| link.0).collect();
+        let unnoted: Vec<i64> = self
+            .tx
+            .prepare(
+                "SELECT transaction_link_id FROM journal_entries
+                 WHERE transaction_link_id IN (SELECT value FROM json_each(?1)) AND field IN ('ended_by', 'withdrawn')
+                 GROUP BY transaction_link_id
+                 HAVING max(id) FILTER (WHERE field = 'ended_by') > coalesce(max(id) FILTER (WHERE field = 'withdrawn'), 0)
+                 ORDER BY transaction_link_id",
+            )?
+            .query_map([json!(reports).to_string()], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        for link in unnoted {
+            let link = Record::TransactionLink(LinkId(link));
             self.record(link, Some("withdrawn"), None, Some(&json!(true)))?;
         }
         Ok(())
