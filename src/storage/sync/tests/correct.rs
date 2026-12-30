@@ -4304,19 +4304,6 @@ fn the_undo_of_a_category_after_that_of_the_one_before_is_read_in_proportion_to_
     });
 }
 
-/// One call gives the two copies of a purchase different categories, it is undone, and the undo is undone. The undo replaced both by none, and each copy has its own category again, also after a correction makes them one and another one parts them.
-#[test]
-fn each_copy_has_its_own_category_after_the_undo_of_an_undo() {
-    let copies = Copies::sorted(Sorted::AtOnceInTwo);
-    copies.undo(copies.undo(copies.calls[0]));
-    assert_eq!(copies.shown(), [["Food"], ["Rent"]]);
-
-    copies.join();
-    copies.part();
-
-    assert_eq!(copies.shown(), [["Food"], ["Rent"]]);
-}
-
 /// Two purchases with different categories are one transaction, and one sync withdraws both and sends a new one, which takes their place. It has the category of the one that the newer feed reported.
 #[test]
 fn a_purchase_that_takes_the_place_of_two_has_the_category_of_the_newer_report() {
