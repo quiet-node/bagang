@@ -1798,7 +1798,7 @@ fn a_file_row_a_sync_linked_that_the_provider_sends_again_under_a_new_identifier
 }
 
 #[test]
-fn a_rule_category_given_in_the_update_that_removes_and_sends_the_purchase_again_reaches_the_counted_copy()
+fn a_rule_category_given_in_the_update_that_sends_a_removed_purchase_again_reaches_the_counted_copy()
  {
     let setup = setup();
     let bank = setup.bank();
@@ -1815,10 +1815,10 @@ fn a_rule_category_given_in_the_update_that_removes_and_sends_the_purchase_again
     );
     let bus = crate::storage::testing::add_spending_category(&setup.path, "Test bus");
     let rule = crate::storage::testing::add_rule(&setup.path, "bus", bus);
-    setup.provider_update(
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    setup.sync(
         &bank,
         vec![provider("p-2", 400, "2026-12-01", "BUS", false)],
-        &["p-1"],
     );
     assert_eq!(setup.counted(), (1, 400), "the purchase is counted once");
     let copies: Vec<_> = transactions(path(&setup))
@@ -2028,10 +2028,10 @@ fn a_purchase_sent_again_links_the_oldest_copy_no_live_source_reports_when_none_
         ],
     );
     setup.provider_update(&bank, vec![], &["p-1"]);
-    setup.provider_update(
+    setup.provider_update(&bank, vec![], &["p-2"]);
+    setup.sync(
         &bank,
         vec![provider("p-3", 400, "2026-12-01", "BUS", false)],
-        &["p-2"],
     );
     assert_eq!(setup.counted(), (1, 400), "the purchase is counted once");
     assert_eq!(

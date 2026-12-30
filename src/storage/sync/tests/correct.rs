@@ -2985,7 +2985,7 @@ enum Sorted {
     ByMerge,
 }
 
-/// Two equal purchases that the bank reports for the second time, one with Food and one with Rent. After the removed connection reported them, the bank withdrew one, replaced the identifier of the other, and sent the first again. A correction parts the two connections, and the removed one takes Rent along to the transaction where the purchase with Food was. After the way back each purchase has its own category, and an undo takes only that one. Each keeps its own when the withdrawn one comes back, and through another correction and its way back.
+/// Two equal purchases that the bank reports for the second time, one with Food and one with Rent. After the removed connection reported them, the bank withdrew both, sent one under a new identifier, and then the first again. A correction parts the two connections, and the removed one takes Rent along to the transaction where the purchase with Food was. After the way back each purchase has its own category, and an undo takes only that one. Each keeps its own when the withdrawn one comes back, and through another correction and its way back.
 #[test]
 fn the_way_back_of_a_correction_keeps_the_category_of_each_purchase() {
     for (food_kind, rent_kind, spending, transfers) in [
@@ -3027,8 +3027,9 @@ fn the_way_back_of_a_correction_keeps_the_category_of_each_purchase() {
                 .unwrap();
             let first = sort("again-0", food);
             send(&[], &["again-0"], 3);
-            send(&["again-2"], &["again-1"], 4);
-            send(&["again-0"], &[], 5);
+            send(&[], &["again-1"], 4);
+            send(&["again-2"], &[], 5);
+            send(&["again-0"], &[], 6);
             let later = sort("again-0", rent);
             assert_eq!((shown(), setup.total()), ([Some(food), Some(rent)], 1000));
 
@@ -3057,9 +3058,9 @@ fn the_way_back_of_a_correction_keeps_the_category_of_each_purchase() {
                 continue;
             }
 
-            send(&[], &["again-0"], 6);
+            send(&[], &["again-0"], 7);
             assert_eq!(setup.category_of(on("again-2")), Some(food));
-            send(&["again-0"], &[], 7);
+            send(&["again-0"], &[], 8);
             assert_eq!((shown(), setup.total()), ([Some(food), Some(rent)], 1000));
             let (_, apart) = setup.correct(second, AGAIN, wrong, None).unwrap();
             assert_eq!((shown(), setup.total()), ([Some(food), Some(rent)], 2000));
@@ -3307,14 +3308,14 @@ fn the_check_of_a_moved_purchase_finds_the_category_of_a_withdrawn_one() {
     }
 }
 
-/// Three equal purchases. The second gets Food and is withdrawn, and the third gets a new identifier and takes its place. A correction makes the first one a transaction with the withdrawn one, so it shows Food, which nobody set on it (the limit of ADR-0006 decision 14). Another correction and its way back end that, and the third keeps Food.
+/// Three equal purchases. The second gets Food and is withdrawn, and the third is withdrawn too and sent under a new identifier in a later update, so it takes the place of the second. A correction makes the first one a transaction with the withdrawn one, so it shows Food, which nobody set on it (the limit of ADR-0006 decision 14). Another correction and its way back end that, and the third keeps Food.
 #[test]
 fn a_category_that_a_purchase_only_borrowed_ends_with_a_later_correction() {
     let mut story = Story::new(3, true);
     let shown = |story: &Story| {
         let connection = story.feeds[1].0.0;
         let shown = story.shown();
-        let shown = [0, 2].map(|place| {
+        let shown = [0, 3].map(|place| {
             let source = (connection, story.sent[place].identifier.clone());
             shown[&source].1.is_some()
         });
@@ -3325,8 +3326,9 @@ fn a_category_that_a_purchase_only_borrowed_ends_with_a_later_correction() {
         StoryStep::WithdrawOrSendAgain(pick(0, 3)),
         StoryStep::Classify(pick(0, 5), 0),
         StoryStep::WithdrawOrSendAgain(pick(1, 3)),
-        StoryStep::Rename(pick(2, 3)),
-        StoryStep::WithdrawOrSendAgain(pick(0, 3)),
+        StoryStep::WithdrawOrSendAgain(pick(2, 3)),
+        StoryStep::Buy(false),
+        StoryStep::WithdrawOrSendAgain(pick(0, 4)),
     ];
     story.play(&steps).unwrap();
     assert_eq!(shown(&story), ([false, true], 2_500));
@@ -4141,20 +4143,23 @@ fn the_journal_is_read_in_proportion_to_the_reports_of_a_batch() {
     assert!(read[1] <= 10 * read[0], "reports read: {read:?}");
 }
 
-/// Two purchases with different categories are one transaction, and one sync withdraws both and sends a new one, which takes their place. It has the category of the one that the newer feed reported.
+/// Two purchases with different categories are one transaction, and one sync gives the one of the newer feed a new identifier. It stays one with the other, and after a correction it has the category it had.
 #[test]
-fn a_purchase_that_takes_the_place_of_two_has_the_category_of_the_newer_report() {
+fn a_purchase_with_a_new_identifier_has_the_category_of_the_newer_report_after_a_correction() {
     let copies = Copies::sorted(Sorted::AtOnceInTwo);
     let account = copies.setup.account;
     copies.join();
     let sent = vec![sent_by(AGAIN, "next", 500)];
     let sent = update(sent, vec![], &["again-0"], "d2");
     copies.setup.send(copies.second, "item-2", sent, 3);
-    let live = copies.setup.holdings();
-    assert_eq!(live.len(), 1, "{live:?}");
+    let live = copies.setup.holdings().into_iter();
+    let live: Vec<_> = live.map(|(.., identifier)| identifier).collect();
+    assert_eq!(live, ["old-0", "next"]);
+    assert_eq!(copies.setup.counted(account, 500).len(), 1);
 
     let apart = copies.newer(account, None);
 
+    assert_eq!(copies.setup.category(account, 500), Some(copies.food.0));
     assert_eq!(copies.setup.category(apart, 500), Some(copies.rent.0));
 }
 
@@ -10599,8 +10604,9 @@ fn a_withdrawn_purchase_takes_its_category_along_on_the_way_back_to_another_tran
     let sorted = setup.counted(setup.account, 500)[1];
     setup.categorize(sorted, food);
     setup.import_into_any(setup.account, &[500]);
-    send(&["next"], &["again-1"], 4);
-    send(&["again-0"], &[], 5);
+    send(&[], &["again-1"], 4);
+    send(&["next"], &[], 5);
+    send(&["again-0"], &[], 6);
     let first = setup.connection;
     let old = setup.account;
     setup.correct(first, FIRST_FEED, old, Some(wrong)).unwrap();

@@ -88,6 +88,14 @@ fn a_new_identifier_of_a_purchase_ends_no_purchase_of_a_removed_connection() {
     }
 }
 
+/// The same with an earlier feed of the connection. The bank says the same when it cancels `a` and sends `q` as `b` for the first time, and then one of the two is too many (ADR-0006 decision 6).
+#[test]
+fn a_new_identifier_of_a_purchase_ends_no_purchase_of_an_earlier_feed() {
+    for renamed in RENAMES {
+        assert_counted(&format!("p, q | NEW | a | {renamed} | x b"), &[2, 2, 2, 1]);
+    }
+}
+
 /// Plaid can name the earlier identifier on a posted purchase too.
 #[test]
 fn a_new_identifier_that_names_the_one_before_ends_no_purchase_of_a_removed_connection() {
@@ -192,6 +200,20 @@ fn the_order_of_the_bank_s_lists_does_not_decide_which_purchase_has_which_new_id
     }
 }
 
+/// An older row that nothing reports is free and holds the category of a withdrawn purchase. The new identifier stays on the row of its own purchase, which nobody sorted, and the withdrawn one has its category when it comes back.
+#[test]
+fn a_new_identifier_keeps_the_row_of_its_purchase_beside_an_older_free_one() {
+    let mut sender = played("a, b");
+    let food = add_spending_category(path(&sender.setup), "Food");
+    sender.sort(sender.agent(), "a", food);
+    let row = sender.reported("b").id;
+    assert_eq!(sender.play("x a | x b, c"), [1, 1]);
+    assert_eq!(sender.reported("c").id, row);
+    assert_eq!(sender.reported("c").category, None);
+    assert_eq!(sender.play("a"), [2]);
+    assert_eq!(sender.reported("a").category, Some(food));
+}
+
 /// The connection reported the purchase before the update, so no rule runs for it, as for any other purchase that it still reports.
 #[test]
 fn no_rule_runs_for_a_purchase_that_only_gets_a_new_identifier() {
@@ -208,6 +230,12 @@ fn no_rule_runs_for_a_purchase_that_only_gets_a_new_identifier() {
             [(500, None), (500, Some(books))]
         );
     }
+    // Also when a file reports the purchase too.
+    let mut sender = played("FILE 1 | a");
+    let books = add_spending_category(path(&sender.setup), "Test books");
+    add_rule(path(&sender.setup), "shop", books);
+    assert_eq!(sender.play("x a, b"), [1]);
+    assert_eq!(counted_categories(&sender.setup), [(500, None)]);
 }
 
 /// The new identifier takes its place before a purchase that comes back in the same update can.
