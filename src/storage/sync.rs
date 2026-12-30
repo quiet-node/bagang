@@ -927,7 +927,7 @@ impl Journal<'_> {
         Ok(applied)
     }
 
-    /// Gives each purchase of `sent` that is one of `withdrawn` under a new identifier the place of that one (ADR-0006 decision 6). It is when the connection never sent its identifier before and the two are equal: both posted, of one feed, with one account, amount and posted date. Only the reports under the old identifier end, so the transaction keeps its category and every report of another source. Of several equal ones, the purchase that the connection linked first gets the first new identifier by name: the order of the bank's lists decides nothing, because a correction does not know it. Each place is taken at once, before another purchase of the update can take it. Returns the transaction of each new identifier that took a place.
+    /// Gives each purchase of `sent` that is one of `withdrawn` under a new identifier the place of that one (ADR-0006 decision 6). It is when the connection never sent its identifier before and the two are equal: both posted, of one feed, with one account, amount and posted date. Only the reports under the old identifier end, so the transaction keeps its category and every report of another source. Of several equal ones, the purchase that the connection linked first gets the first new identifier by name: the order of the bank's lists decides nothing, because a correction does not know it. Each place is taken at once, before another purchase of the update can take it. An update that withdraws something costs one lookup of an identifier for each posted purchase it sends, and at most two for each it withdraws. Returns the transaction of each new identifier that took a place.
     ///
     /// `withdrawn` is in the order of [`Self::later_names_first`]. A correction that says the syncs again counts only the links it made itself, those after the link `start`.
     fn rename<'a>(
@@ -943,35 +943,40 @@ impl Journal<'_> {
         if withdrawn.is_empty() {
             return Ok(renamed);
         }
-        let mut new: BTreeMap<(String, Purchase), BTreeSet<&str>> = BTreeMap::new();
+        let mut new: BTreeMap<Purchase, BTreeMap<&str, &str>> = BTreeMap::new();
         for sent in sent.filter(|sent| sent.facts.state == "posted") {
             let known = self.held(connection, None, sent.identifier)?;
             if known.is_none_or(|known| known.removed_at.is_some() && known.link.0 <= start) {
-                let equal = (sent.account.to_owned(), sent.facts.purchase());
-                new.entry(equal).or_default().insert(sent.identifier);
+                let equal = new.entry(sent.facts.purchase()).or_default();
+                equal.insert(sent.identifier, sent.account);
             }
         }
         for old in withdrawn.iter().rev() {
-            let Some(held) = self
-                .held(connection, None, old)?
-                .filter(|held| held.removed_at.is_none() && held.facts.state == "posted")
-            else {
+            let Some(held) = self.held(connection, None, old)? else {
                 continue;
             };
-            let account: String = self.tx.query_row(
-                "SELECT provider_account FROM transaction_links WHERE id = ?1",
-                [held.link.0],
-                |row| row.get(0),
-            )?;
-            let equal = (account, held.facts.purchase());
-            let Some(identifier) = new.get_mut(&equal).and_then(BTreeSet::pop_first) else {
+            let purchase = held.facts.purchase();
+            let Some(equal) = new.get_mut(&purchase) else {
                 continue;
             };
-            let (account, purchase) = equal;
+            let Some((&identifier, &account)) = equal.first_key_value() else {
+                continue;
+            };
+            // A purchase that moved between two accounts has a live link of both feeds, so the one of the new identifier's feed is asked for.
+            let held = self.held(connection, Some(account), old)?;
+            let Some(held) = held.filter(|held| {
+                held.own
+                    && held.removed_at.is_none()
+                    && held.facts.state == "posted"
+                    && held.facts.purchase() == purchase
+            }) else {
+                continue;
+            };
+            equal.pop_first();
             self.end_reports(connection, old, held.link, None)?;
             let feed = Feed {
                 connection,
-                account: &account,
+                account,
             };
             self.link(feed, held.transaction, identifier)?;
             renamed.insert(identifier, held.transaction);
