@@ -68,11 +68,18 @@ impl Places {
 
     /// The transaction that the bank reports under `identifier`.
     fn reported(&self, identifier: &str) -> StoredTransaction {
-        let links = links(path(&self.setup));
-        let live = |link: &&StoredLink| !link.removed && link.identifier == identifier;
-        let link = links.iter().find(live).unwrap();
+        let links = self.setup.feed_links().into_iter();
+        let mut live = links.filter(|(_, _, name, ended)| !ended && name == identifier);
+        let (transaction, ..) = live.next().unwrap();
         let mut stored = transactions(path(&self.setup)).into_iter();
-        stored.find(|row| row.id == link.transaction).unwrap()
+        stored.find(|row| row.id.0 == transaction).unwrap()
+    }
+
+    /// When the bank withdrew `identifier`, as the last report under that name says, in milliseconds.
+    fn withdrawn_at(&self, identifier: &str) -> i64 {
+        let sql = "SELECT removed_at FROM transaction_links WHERE source_identifier = ?1 ORDER BY id DESC LIMIT 1";
+        let conn = self.setup.raw();
+        conn.query_row(sql, [identifier], |row| row.get(0)).unwrap()
     }
 
     fn sort(&self, identifier: &str, category: i64) {
@@ -264,14 +271,14 @@ fn the_purchase_that_had_the_place_last_keeps_its_category_in_whatever_order_all
     }
 }
 
-/// `t-2` had the place first here and `t-1` had it again after it, although the report of `t-1` is the older one. The clock of the computer goes on, stands still, or was set back between the two withdrawals. A correction of the account can come before both return.
+/// `t-2` had the place first here and `t-1` had it again after it, although the report of `t-1` is the older one. The clock of the computer goes on, shows the same time, or was set back between the two withdrawals. A correction of the account can come before both return.
 #[test]
 fn the_purchase_withdrawn_last_has_the_place_whatever_the_clock_says() {
     for (clock, corrected, changed_first) in [
         (1, false, false),
         (1, false, true),
-        (0, false, false),
-        (0, false, true),
+        (-1, false, false),
+        (-1, false, true),
         (-60, false, false),
         (-60, false, true),
         (1, true, false),
@@ -284,6 +291,9 @@ fn the_purchase_withdrawn_last_has_the_place_whatever_the_clock_says() {
         places.sort("t-1", places.rent);
         places.minute += clock - 1;
         places.say(vec![], &["t-1"]);
+        let [first, second] = ["t-2", "t-1"].map(|name| places.withdrawn_at(name));
+        // The update that sends `t-1` again takes one minute between the two.
+        assert_eq!(second - first, 60_000 * (clock + 1));
         if corrected {
             places.correct_and_back(|_| ());
         }
@@ -295,6 +305,42 @@ fn the_purchase_withdrawn_last_has_the_place_whatever_the_clock_says() {
         let shown = ["t-1", "t-2"].map(|name| places.shows(name));
         let case = (clock, corrected, changed_first);
         assert_eq!(shown, [(500, Some(places.rent)), (600, None)], "{case:?}");
+    }
+}
+
+/// A file reports three equal purchases too, so each place is free for any of them. One update withdraws all three, and one brings them back. Each has the transaction and the category that it had, whatever the order of the bank's two lists.
+#[test]
+fn purchases_that_one_update_withdrew_have_their_own_places_in_whatever_order_they_come_back() {
+    let names = ["t-1", "t-2", "t-3"];
+    let reversed = ["t-3", "t-2", "t-1"];
+    for (withdrawn, back) in [
+        (names, names),
+        (names, reversed),
+        (reversed, names),
+        (reversed, reversed),
+    ] {
+        let mut places = Places::before(false);
+        places.setup.import(&[500; 3]);
+        places.say(names.map(|name| from_first_feed(name, 500)).into(), &[]);
+        places.sort("t-1", places.food);
+        places.sort("t-2", places.rent);
+        let held = |places: &Places| {
+            let rows = names.map(|name| places.reported(name));
+            rows.map(|row| (row.id, row.category))
+        };
+        let before = held(&places);
+        assert_eq!(
+            before.map(|(_, category)| category),
+            [Some(places.food), Some(places.rent), None]
+        );
+        places.say(vec![], &withdrawn);
+        places.say(back.map(|name| from_first_feed(name, 500)).into(), &[]);
+        assert_eq!(held(&places), before, "{withdrawn:?} {back:?}");
+        places.counts([
+            (500, None),
+            (500, Some(places.food)),
+            (500, Some(places.rent)),
+        ]);
     }
 }
 
