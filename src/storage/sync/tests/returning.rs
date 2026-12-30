@@ -264,6 +264,40 @@ fn the_purchase_that_had_the_place_last_keeps_its_category_in_whatever_order_all
     }
 }
 
+/// `t-2` had the place first here and `t-1` had it again after it, although the report of `t-1` is the older one. The clock of the computer goes on, stands still, or was set back between the two withdrawals. A correction of the account can come before both return.
+#[test]
+fn the_purchase_withdrawn_last_has_the_place_whatever_the_clock_says() {
+    for (clock, corrected, changed_first) in [
+        (1, false, false),
+        (1, false, true),
+        (0, false, false),
+        (0, false, true),
+        (-60, false, false),
+        (-60, false, true),
+        (1, true, false),
+        (1, true, true),
+    ] {
+        let mut places = Places::before(false);
+        places.say(vec![from_first_feed("t-2", 500)], &[]);
+        places.say(vec![], &["t-2"]);
+        places.say(vec![from_first_feed("t-1", 500)], &[]);
+        places.sort("t-1", places.rent);
+        places.minute += clock - 1;
+        places.say(vec![], &["t-1"]);
+        if corrected {
+            places.correct_and_back(|_| ());
+        }
+        let mut back = vec![from_first_feed("t-1", 500), from_first_feed("t-2", 600)];
+        if changed_first {
+            back.reverse();
+        }
+        places.say(back, &[]);
+        let shown = ["t-1", "t-2"].map(|name| places.shows(name));
+        let case = (clock, corrected, changed_first);
+        assert_eq!(shown, [(500, Some(places.rent)), (600, None)], "{case:?}");
+    }
+}
+
 /// A new purchase in the same update does not take the place of one that comes back.
 #[test]
 fn a_purchase_that_comes_back_has_its_place_before_a_new_one_in_the_same_update() {
