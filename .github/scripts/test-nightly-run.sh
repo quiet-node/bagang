@@ -91,7 +91,16 @@ expect() {
 }
 
 body_has() { grep -qF -- "$1" "$dir/report/body.md" 2>/dev/null && echo yes || echo no; }
-body_closed() { grep -q '^Seeds that proptest saved' "$dir/report/body.md" 2>/dev/null && echo closed || echo cut; }
+# A complete report ends with the saved seeds, or with their heading when proptest saved none.
+body_closed() {
+  local last
+  last="$(grep -v '^$' "$dir/report/body.md" 2>/dev/null | tail -n 1)"
+  if [ -d "$dir/proptest-regressions" ]; then
+    [[ $last == '    cc '* ]] && echo closed || echo cut
+  else
+    [[ $last == 'Seeds that proptest saved'* ]] && echo closed || echo cut
+  fi
+}
 fences() { grep -cE '^ {0,3}(```|~~~)' "$1" | tr -d ' '; }
 
 printf 'a::one: test\na::two: test\na::three: test\n\n3 tests, 0 benchmarks\n' > "$work/three.list"
@@ -247,7 +256,9 @@ expect "a part whose program died keeps the exit code" "$rc" 101
 expect "a failed test of a program that died is a money loss" "$([ -f "$dir/report/money-loss" ] && echo yes || echo no)" yes
 expect "the body names the failed test of a program that died" "$(body_has 'test a::three ... FAILED')" yes
 expect "the body names the test that was running when its program died" "$(body_has 'a::one had not ended')" yes
-expect "the body does not list a test of the later program" "$(grep -c 'a::two' "$dir/report/no-summary.txt")" 0
+unfinished="$(sed -n '/^Tests of a test program/,/^Failing tests\|^Last lines/p' "$dir/report/body.md")"
+expect "the body lists the unfinished tests of the program that died" "$(echo "$unfinished" | grep -c 'a::one had not ended')" 1
+expect "the body does not list a test of the later program" "$(echo "$unfinished" | grep -c 'a::two')" 0
 
 # Two documentation tests of one file differ only after the first space of their names, so each is judged by its whole name. cargo test prints how a test is run (` - should panic`) after the name when the test ends, but not while it is running.
 printf 'running 5 tests\ntest src/x.rs - a (line 1) ... FAILED\ntest src/x.rs - b (line 9) ... ok\ntest src/x.rs - c (line 20) has been running for over 60 seconds\ntest src/x.rs - d (line 30) has been running for over 60 seconds\ntest src/x.rs - d (line 30) - compile fail ... ok\ntest a::one has been running for over 60 seconds\ntest a::one - should panic ... ok\n' > "$work/names.log"
@@ -282,6 +293,14 @@ run_case fence "$work/fence.log" 101 'cc 0a1b'
 expect "test output opens no code fence in the report" "$(fences "$dir/report/body.md")" 0
 expect "test output stands in an indented block" "$(grep -cxF '    @someone' "$dir/report/body.md")" 1
 expect "a carriage return starts no line outside the block" "$(tr '\r' '\n' < "$dir/report/body.md" | grep -cE '^ {0,3}```' | tr -d ' ')" 0
+
+# Each of the four places that hold test output indents it: the unfinished tests, the failures, the last lines of the log, and the seeds.
+printf 'running 1 test\ntest mark::failed ... FAILED\nthread MARK panicked at src/x.rs:1:1:\n' > "$work/marked.log"
+run_case marked "$work/marked.log" 101 'cc mark'
+expect "the unfinished tests and the log are indented" "$(grep -cxF '    test mark::failed ... FAILED' "$dir/report/body.md")" 2
+expect "the failures and the log are indented" "$(grep -cxF '    thread MARK panicked at src/x.rs:1:1:' "$dir/report/body.md")" 2
+expect "the seeds are indented" "$(grep -cxF '    cc mark' "$dir/report/body.md")" 1
+expect "no line of test output stands outside a block" "$(grep -i 'mark' "$dir/report/body.md" | grep -vc '^    ')" 0
 
 # The report names the job by its number in the run.
 printf 'running 1 test\ntest a::two has been running for over 60 seconds\n' > "$work/clean.log"
