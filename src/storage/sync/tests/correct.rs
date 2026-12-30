@@ -12,7 +12,7 @@ use crate::storage::testing::{
 };
 
 use crate::storage::{
-    Account, AnsweredBy, CategoryChange, CategoryId, Classified, KeyId, NewAccount, Reader,
+    Account, AnsweredBy, CategoryChange, CategoryId, Classified, KeyId, NewAccount, Reader, RuleId,
 };
 
 use prop::sample::Index;
@@ -3778,19 +3778,21 @@ impl Copies {
         self.calls.extend(batch);
     }
 
-    /// Merges `category` into `into`.
-    fn merge(&self, category: CategoryId, into: CategoryId) {
+    /// Merges `category` into `into`. Returns the batch.
+    fn merge(&self, category: CategoryId, into: CategoryId) -> BatchId {
         let (agent, change) = (self.agent, CategoryChange::Merge { category, into });
         let request = move |journal: &mut Journal<'_>| journal.request_category(agent, &change);
         let (_, request) = self
             .setup
             .by(Actor::Agent(agent), Operation::EditCategories, request)
             .unwrap();
-        self.setup
+        let merge = self
+            .setup
             .owner(Operation::ApproveCategoryRequest, move |journal| {
                 journal.approve_category_request(request, AnsweredBy::OwnerCommand)
             })
             .unwrap();
+        merge.0.unwrap()
     }
 
     /// Gives the one purchase of `account` the category `new`, also in place of another one. Returns the batch, if that changes anything.
@@ -3863,6 +3865,48 @@ impl Copies {
         moved.unwrap().1
     }
 
+    /// The copies join in the account of the newer one, part and join there again, and get Rent. Then the newer one moves to a new account. Returns the batch of Rent and that account. Both copies show Rent, and the older one is in the account that the newer one left.
+    fn parted_with_rent(&self) -> (BatchId, AccountId) {
+        let (account, wrong) = (self.setup.account, self.wrong);
+        assert_eq!(self.state([account, wrong]), (["Food"; 2], 1_000));
+        self.older(account, Some(wrong));
+        assert_eq!(self.names(wrong), ["Food"]);
+        assert_eq!(self.setup.total(), 500);
+        let apart = self.older(wrong, None);
+        assert_eq!(self.state([apart, wrong]), (["Food"; 2], 1_000));
+        self.older(apart, Some(wrong));
+        assert_eq!(self.names(wrong), ["Food"]);
+        assert_eq!(self.setup.total(), 500);
+        let rent = self.set(wrong, self.rent).unwrap();
+        assert_eq!(self.names(wrong), ["Rent"]);
+        assert_eq!(self.setup.total(), 500);
+        let new = self.newer(wrong, None);
+        assert_eq!(self.state([wrong, new]), (["Rent"; 2], 1_000));
+        (rent, new)
+    }
+
+    /// The category that the one purchase of each account shows, and the total of all accounts.
+    fn state(&self, accounts: [AccountId; 2]) -> ([&'static str; 2], i64) {
+        let shows = accounts.map(|account| {
+            let names = self.names(account);
+            assert_eq!(names.len(), 1, "{names:?}");
+            names[0]
+        });
+        (shows, self.setup.total())
+    }
+
+    /// Moves the older copy from `from` to the newer one in `to`, away to a new account, and back. Checks that the one purchase shows `one` and the parted ones show `apart`, the older one first.
+    fn joins_as(&self, [from, to]: [AccountId; 2], one: &str, apart: [&str; 2], case: &str) {
+        self.older(from, Some(to));
+        assert_eq!(self.names(to), [one], "{case}");
+        assert_eq!(self.setup.total(), 500, "{case}");
+        let away = self.older(to, None);
+        assert_eq!(self.state([away, to]), (apart, 1_000), "{case}");
+        self.older(away, Some(to));
+        assert_eq!(self.names(to), [one], "{case}");
+        assert_eq!(self.setup.total(), 500, "{case}");
+    }
+
     /// Removes the newer connection and connects the bank a third time, with its account answered as `account`, or as a new one. Returns both. The bank reports nothing there yet.
     fn connect_third(&self, account: Option<AccountId>) -> (ConnectionId, AccountId) {
         let setup = &self.setup;
@@ -3909,6 +3953,14 @@ impl Copies {
         [self.setup.account, self.wrong].map(|account| self.names(account))
     }
 }
+
+/// The ways that give both copies Food.
+const FOOD_ON_BOTH: [Sorted; 4] = [
+    Sorted::Apart,
+    Sorted::AtOnce,
+    Sorted::ByRule,
+    Sorted::ByMerge,
+];
 
 /// Both copies of a purchase have a category, and the newer one gets another one later. While a correction makes them one, they show that of the older one, and each has its own again after the way back. It is the same whether one call for each set the first ones, or one call, one rule or one merge set both (issue #329).
 #[test]
@@ -4250,6 +4302,191 @@ fn a_copy_that_comes_back_leaves_the_category_of_the_other_one() {
         copies.newer(account, Some(wrong));
 
         assert_eq!(copies.names(wrong), ["Food"], "{sorted:?}");
+    }
+}
+
+/// Both copies have Food, and got Rent while they were one. Rent is undone after they parted, so both show Food again. The older one gets Rent once more, which counts when the two are one, because it was set last. It is the same whether one call for each set Food, or one call, one rule or one merge set both, and when Rent is undone by the third of three undos in a row, or after a later category (issue #574).
+#[test]
+fn a_category_set_after_an_undo_counts_when_the_copies_are_one_again() {
+    #[derive(Clone, Copy, Debug)]
+    enum Undone {
+        Once,
+        ThreeTimes,
+        AfterALaterOne,
+    }
+    for sorted in FOOD_ON_BOTH {
+        for undone in [Undone::Once, Undone::ThreeTimes, Undone::AfterALaterOne] {
+            let case = format!("{sorted:?}, {undone:?}");
+            let copies = Copies::sorted(sorted);
+            let (rent, new) = copies.parted_with_rent();
+            let accounts = [copies.wrong, new];
+            if matches!(undone, Undone::AfterALaterOne) {
+                let fuel = copies.set(copies.wrong, copies.fuel).unwrap();
+                assert_eq!(copies.state(accounts), (["Fuel", "Rent"], 1_000), "{case}");
+                copies.undo(fuel);
+                assert_eq!(copies.state(accounts), (["Rent"; 2], 1_000), "{case}");
+            }
+            let undo = copies.undo(rent);
+            assert_eq!(copies.state(accounts), (["Food"; 2], 1_000), "{case}");
+            if matches!(undone, Undone::ThreeTimes) {
+                let again = copies.undo(undo);
+                assert_eq!(copies.state(accounts), (["Rent"; 2], 1_000), "{case}");
+                copies.undo(again);
+                assert_eq!(copies.state(accounts), (["Food"; 2], 1_000), "{case}");
+            }
+
+            copies.set(copies.wrong, copies.rent);
+            assert_eq!(copies.state(accounts), (["Rent", "Food"], 1_000), "{case}");
+
+            copies.joins_as(accounts, "Rent", ["Rent", "Food"], &case);
+        }
+    }
+}
+
+/// Rent is undone, and so is the one call that gave both copies Food. When that last undo is undone, both show Food again, and Rent that the older one gets then counts, because it was set last (issue #574).
+#[test]
+fn a_category_set_after_the_undone_undo_of_the_first_call_counts_too() {
+    let copies = Copies::sorted(Sorted::AtOnce);
+    let (rent, new) = copies.parted_with_rent();
+    let accounts = [copies.wrong, new];
+    copies.undo(rent);
+    assert_eq!(copies.state(accounts), (["Food"; 2], 1_000));
+    let undo = copies.undo(copies.calls[0]);
+    assert_eq!(copies.state(accounts), (["none"; 2], 1_000));
+    copies.undo(undo);
+    assert_eq!(copies.state(accounts), (["Food"; 2], 1_000));
+    copies.set(copies.wrong, copies.rent);
+    assert_eq!(copies.state(accounts), (["Rent", "Food"], 1_000));
+
+    copies.joins_as(accounts, "Rent", ["Rent", "Food"], "one call");
+}
+
+/// The undo of Rent is undone, so both copies have Rent again, and the newer one gets Fuel. When a correction makes them one and another one parts them, the older one shows Rent (issue #574).
+#[test]
+fn a_category_whose_undo_is_undone_stays_with_each_copy_when_they_part() {
+    for sorted in FOOD_ON_BOTH {
+        let case = format!("{sorted:?}");
+        let copies = Copies::sorted(sorted);
+        let (rent, new) = copies.parted_with_rent();
+        let accounts = [copies.wrong, new];
+        let undo = copies.undo(rent);
+        assert_eq!(copies.state(accounts), (["Food"; 2], 1_000), "{case}");
+        copies.undo(undo);
+        assert_eq!(copies.state(accounts), (["Rent"; 2], 1_000), "{case}");
+        copies.set(new, copies.fuel);
+        assert_eq!(copies.state(accounts), (["Rent", "Fuel"], 1_000), "{case}");
+
+        copies.joins_as(accounts, "Fuel", ["Rent", "Fuel"], &case);
+    }
+}
+
+/// The newer copy got Fuel before Rent is undone. The undo gives the older one Food again and not Fuel, also when a correction makes them one and another one parts them (issue #574).
+#[test]
+fn an_undo_gives_a_copy_no_later_category_of_the_other_one() {
+    for sorted in FOOD_ON_BOTH {
+        let case = format!("{sorted:?}");
+        let copies = Copies::sorted(sorted);
+        let (rent, new) = copies.parted_with_rent();
+        let accounts = [copies.wrong, new];
+        copies.set(new, copies.fuel);
+        assert_eq!(copies.state(accounts), (["Rent", "Fuel"], 1_000), "{case}");
+        copies.undo(rent);
+        assert_eq!(copies.state(accounts), (["Food", "Fuel"], 1_000), "{case}");
+
+        copies.joins_as(accounts, "Fuel", ["Food", "Fuel"], &case);
+    }
+}
+
+/// A row can show a category that no purchase on it has. A file reports the older copy too, and the two copies are one there with Rent, which was set on the newer one. The bank changes the amount of the newer one, so both reports go to another transaction, and the row of the file stays. It shows the same as the newer copy after the undo of Rent, after the undo of that undo, and after a correction of the older copy and its way back. Rent was not set on the row, and neither is the category that the undo gives back: a third report there takes the one or the other along to another account and back, as it does without an undo (issue #574).
+#[test]
+fn an_undo_gives_a_row_the_category_of_a_purchase_that_left_but_does_not_set_it_there() {
+    for (undos, shows) in [(0, "Rent"), (1, "Food"), (2, "Rent")] {
+        let copies = Copies::new();
+        let account = copies.setup.account;
+        copies.setup.import_into_any(account, &[500]);
+        copies.set(copies.wrong, copies.food);
+        let mut last = copies.set(copies.wrong, copies.rent).unwrap();
+        copies.join();
+        assert_eq!(copies.names(account), ["Rent"]);
+        assert_eq!(copies.setup.total(), 500);
+        let changed = vec![sent_by(AGAIN, "again-0", 700)];
+        let changes = update(vec![], changed, &[], "d2");
+        copies.setup.send(copies.second, "item-2", changes, 3);
+        assert_eq!(copies.names(account), ["Rent"; 2]);
+        assert_eq!(copies.setup.total(), 1_200);
+
+        for _ in 0..undos {
+            last = copies.undo(last);
+        }
+        assert_eq!(copies.names(account), [shows; 2], "{undos}");
+        assert_eq!(copies.setup.total(), 1_200, "{undos}");
+
+        let away = copies.older(account, None);
+        assert_eq!(copies.names(account), [shows; 2], "{undos}");
+        assert_eq!(copies.setup.total(), 1_700, "{undos}");
+        copies.older(away, Some(account));
+        assert_eq!(copies.names(account), [shows; 2], "{undos}");
+        assert_eq!(copies.setup.total(), 1_200, "{undos}");
+
+        let (third, _) = copies.third(Some(account));
+        assert_eq!(copies.names(account), [shows; 2], "{undos}");
+        let away = copies.setup.correct(third, THIRD, account, None);
+        let away = away.unwrap().1;
+        assert_eq!(copies.names(account), ["none", shows], "{undos}");
+        assert_eq!(copies.names(away), [shows], "{undos}");
+        assert_eq!(copies.setup.total(), 1_700, "{undos}");
+        let back = copies.setup.correct(third, THIRD, away, Some(account));
+        back.unwrap();
+        assert_eq!(copies.names(account), [shows; 2], "{undos}");
+        assert_eq!(copies.setup.total(), 1_200, "{undos}");
+    }
+}
+
+/// A merge that is undone, and another category for a rule that is undone, leave the same as if neither had been: they change the category of a choice, and not whose it is. The older copy gets Rent after that, and the newer one keeps its own Food when the two are one again.
+#[test]
+fn the_undo_of_a_merge_or_of_a_rules_other_category_changes_no_choice() {
+    for (sorted, merges) in [
+        (Sorted::Apart, true),
+        (Sorted::AtOnce, true),
+        (Sorted::ByRule, true),
+        (Sorted::ByRule, false),
+    ] {
+        for changed in [false, true] {
+            let case = format!("{sorted:?}, merges: {merges}, changed: {changed}");
+            let copies = Copies::sorted(sorted);
+            let (food, gifts) = (copies.food, copies.gifts);
+            copies.older(copies.setup.account, Some(copies.wrong));
+            let new = copies.newer(copies.wrong, None);
+            let accounts = [copies.wrong, new];
+            if changed {
+                let change = if merges {
+                    copies.merge(food, gifts)
+                } else {
+                    let rule = copies.setup.raw();
+                    let rule = rule.query_row("SELECT id FROM rules", [], |row| row.get(0));
+                    let rule = RuleId(rule.unwrap());
+                    let correct = move |journal: &mut Journal<'_>| {
+                        journal.correct_rule(rule, food, gifts).map(|_| ())
+                    };
+                    let agent = Actor::Agent(copies.agent);
+                    let change = copies.setup.by(agent, Operation::Correct, correct);
+                    change.unwrap().0.unwrap()
+                };
+                assert_eq!(copies.state(accounts), (["Gifts"; 2], 1_000), "{case}");
+                if merges {
+                    copies
+                        .setup
+                        .owner(Operation::Undo, move |journal| journal.owner_undo(change))
+                        .unwrap();
+                } else {
+                    copies.undo(change);
+                }
+            }
+            assert_eq!(copies.state(accounts), (["Food"; 2], 1_000), "{case}");
+            copies.set(copies.wrong, copies.rent);
+
+            copies.joins_as(accounts, "Food", ["Rent", "Food"], &case);
+        }
     }
 }
 
@@ -8941,26 +9178,6 @@ impl Story {
             .collect()
     }
 
-    /// Whether every difference to `apart`, the same history with a call for each purchase, is the fault of #574: the undo of another category forgot where the category of one call for several came from. An undo came before, and a transaction shows the category of the one call, which is the last one set on a report there, and in `apart` the one set last on another report there. So it takes two live reports on one transaction, which a single connection without a file never has.
-    fn forgets_an_origin(&self, apart: &Self) -> bool {
-        let (sources, shown, right) = (self.sources(), self.shown(), apart.shown());
-        let forgets = |(source, last): (&Source, Option<i64>)| {
-            let on = sources[source].0;
-            let there = sources.iter().filter(|(_, at)| **at == (on, true));
-            let sets = there.filter_map(|(other, _)| self.set.get(other)?.last());
-            let sets: BTreeSet<Setting> = sets.copied().collect();
-            self.showing(on)
-                .is_some_and(|shows| self.shared.contains(&shows.0) && sets.contains(&shows))
-                && sets.last().is_some_and(|set| Some(set.1.0) == last)
-        };
-        !self.undone.is_empty()
-            && shown.len() == right.len()
-            && shown.iter().zip(&right).all(|(one, other)| {
-                let ((source, (facts, shows)), (same, (equal, last))) = (one, other);
-                (source, facts) == (same, equal) && (shows == last || forgets((source, *last)))
-            })
-    }
-
     /// The number and the total of the purchases of each account.
     fn totals(&self) -> BTreeMap<AccountId, (usize, i64)> {
         let mut totals = BTreeMap::<_, (usize, i64)>::new();
@@ -10064,8 +10281,7 @@ fn choices_around_a_correction_beside_a_file_are_kept() {
 fn one_call_beside_a_file_leaves_the_same_as_a_call_for_each() {
     let histories = (one_category_for_all(), files());
     check_refused_step(&histories, |(steps, files), refused| {
-        one_call_and_a_call_for_each(&with_files(steps, files, refused))?;
-        Ok(())
+        one_call_and_a_call_for_each(&with_files(steps, files, refused))
     });
 }
 
@@ -10086,8 +10302,8 @@ fn a_history_with_files_holds_each_of_them() {
     });
 }
 
-/// Takes the steps with one call that sorts several purchases, and with a call for each, and checks that both leave the same. The history ends early, and this returns true, at the fault of #574 (see [`Story::forgets_an_origin`]).
-fn one_call_and_a_call_for_each(steps: &[StoryStep]) -> Result<bool, TestCaseError> {
+/// Takes the steps with one call that sorts several purchases, and with a call for each, and checks that both leave the same.
+fn one_call_and_a_call_for_each(steps: &[StoryStep]) -> Result<(), TestCaseError> {
     let mut together = Story::new(1, false);
     let mut apart = Story {
         apart: true,
@@ -10097,12 +10313,9 @@ fn one_call_and_a_call_for_each(steps: &[StoryStep]) -> Result<bool, TestCaseErr
         together.play(std::slice::from_ref(step))?;
         apart.play(std::slice::from_ref(step))?;
         prop_assert_eq!(together.totals(), apart.totals());
-        if together.shown() != apart.shown() && together.forgets_an_origin(&apart) {
-            return Ok(true);
-        }
         prop_assert_eq!(together.shown(), apart.shown());
     }
-    Ok(false)
+    Ok(())
 }
 
 /// The index that is the place `place` among `count`.
@@ -10111,136 +10324,6 @@ fn pick(place: usize, count: usize) -> Index {
     let mut picks =
         std::iter::repeat_with(|| any::<Index>().new_tree(&mut runner).unwrap().current());
     picks.find(|pick| pick.index(count) == place).unwrap()
-}
-
-/// The history of #574. Without its undo both ways leave the same to the end.
-#[test]
-fn a_history_ends_at_a_forgotten_origin_only_after_an_undo() {
-    let first = pick(0, 1_000);
-    let mut steps = vec![
-        StoryStep::ClassifyAll(2),
-        StoryStep::Move(0, Some(1)),
-        StoryStep::Move(0, None),
-        StoryStep::Move(0, Some(1)),
-        StoryStep::Classify(first, 0),
-        StoryStep::Move(1, None),
-        StoryStep::TakeBack(first),
-        StoryStep::Classify(first, 0),
-        StoryStep::Move(0, Some(1)),
-    ];
-    assert!(one_call_and_a_call_for_each(&steps).unwrap());
-
-    steps.remove(6);
-    assert!(!one_call_and_a_call_for_each(&steps).unwrap());
-}
-
-/// What one case of [`a_forgotten_origin_needs_an_undo_and_two_reports`] changes in the fault of #574.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Planted {
-    /// Nothing: this is the fault.
-    Fault,
-    /// No category was undone.
-    NoUndo,
-    /// The two reports are on two transactions.
-    Apart,
-    /// One of the two reports has ended.
-    Withdrawn,
-    /// The category that shows comes from a call for one purchase.
-    OneByOne,
-    /// The category that shows was never set on a purchase there.
-    NotSet,
-    /// With a call for each, the transaction does not show the category set last there either.
-    NotLast,
-    /// Another purchase shows a category that is not the one of the call either.
-    AnotherToo,
-    /// The purchase has another amount with a call for each.
-    OtherAmount,
-    /// Another purchase is there with one call only.
-    Missing,
-}
-
-/// A difference between the two ways is planted. It is the fault of #574 only when every condition of [`Story::forgets_an_origin`] holds.
-#[test]
-fn a_forgotten_origin_needs_an_undo_and_two_reports() {
-    for planted in [
-        Planted::Fault,
-        Planted::NoUndo,
-        Planted::Apart,
-        Planted::Withdrawn,
-        Planted::OneByOne,
-        Planted::NotSet,
-        Planted::NotLast,
-        Planted::AnotherToo,
-        Planted::OtherAmount,
-        Planted::Missing,
-    ] {
-        let [mut together, mut apart] = [false, true].map(|apart| Story {
-            apart,
-            ..Story::new(2, false)
-        });
-        let (first, second) = (together.feeds[0].0.0, together.feeds[1].0.0);
-        let older = (first, "old-0".to_owned());
-        let [food, rent, gifts] = together.categories;
-        for story in [&mut together, &mut apart] {
-            story.play(&[StoryStep::ClassifyAll(2)]).unwrap();
-            let row = TransactionId(story.sources()[&older].0);
-            let sort = story.setup.by(
-                Actor::Agent(story.agent),
-                Operation::Correct,
-                move |journal| journal.correct_transaction(row, gifts, food),
-            );
-            let set = (sort.unwrap().0.unwrap(), food);
-            story.set.get_mut(&older).unwrap().push(set);
-            if planted != Planted::Apart {
-                story.play(&[StoryStep::Move(0, Some(1))]).unwrap();
-            }
-            if planted == Planted::Withdrawn {
-                let end =
-                    "UPDATE transaction_links SET removed_at = 9 WHERE provider_connection_id = ?1";
-                story.setup.raw().execute(end, [second]).unwrap();
-            }
-            if planted != Planted::NoUndo {
-                story.undone.insert(BatchId(0));
-            }
-        }
-        assert_eq!(together.shown(), apart.shown());
-        let call = *together.shared.first().unwrap();
-        if planted == Planted::OneByOne {
-            together.shared.clear();
-        }
-        let another = (first, "old-1".to_owned());
-        let show = |story: &Story, purchase: &Source, category: CategoryId| {
-            let shows = "UPDATE transactions SET category_id = ?2, category_set_by_batch_id = ?3 WHERE id = ?1";
-            let row = story.sources()[purchase].0;
-            let shows = story.setup.raw().execute(shows, [row, category.0, call.0]);
-            assert_eq!(shows.unwrap(), 1);
-        };
-        let shows = if planted == Planted::NotSet {
-            rent
-        } else {
-            gifts
-        };
-        show(&together, &older, shows);
-        match planted {
-            Planted::NotLast => show(&apart, &older, rent),
-            Planted::AnotherToo => show(&together, &another, rent),
-            Planted::OtherAmount => {
-                let amount = "UPDATE transactions SET amount = amount + 1 WHERE id = ?1";
-                let row = apart.sources()[&older].0;
-                assert_eq!(apart.setup.raw().execute(amount, [row]).unwrap(), 1);
-            }
-            Planted::Missing => {
-                let end = "UPDATE transaction_links SET removed_at = 9 WHERE source_identifier = 'again-1'";
-                assert_ne!(apart.setup.raw().execute(end, []).unwrap(), 0);
-            }
-            _ => {}
-        }
-        assert_ne!(together.shown(), apart.shown());
-
-        let accepted = together.forgets_an_origin(&apart);
-
-        assert_eq!(accepted, planted == Planted::Fault, "{planted:?}");
-    }
 }
 
 /// One step of a history in which the owner corrects accounts several times.
