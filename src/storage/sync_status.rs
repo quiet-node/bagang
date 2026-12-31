@@ -11,6 +11,8 @@ use rusqlite::{OptionalExtension, Row, params};
 pub(crate) struct AccountStatus {
     #[serde(flatten)]
     pub(crate) account: Account,
+    /// In words, that the bank's list has not named this open account for more than 24 hours, so its new purchases can be missing. The overview gives the same warning. None while the account's connection has a warning of its own.
+    pub(crate) not_listed_warning: Option<&'static str>,
     pub(crate) connection: Option<ConnectionStatus>,
     /// The newest posted date among the account's counted transactions, or none when it has none.
     pub(crate) latest_posted_date: Option<Date>,
@@ -68,6 +70,9 @@ pub(crate) struct LoadingConnection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct StoppedConnection {
     pub(crate) connection: ConnectionId,
+    /// The one account the warning is about, when it is not about the whole connection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) account: Option<AccountId>,
     /// The time of the last successful update.
     pub(crate) last_ok_at: Option<Timestamp>,
     /// Why its data can be old and what that means for the totals, in words that hold no text of the bank.
@@ -225,6 +230,7 @@ impl RawStatus {
         };
         Ok(AccountStatus {
             account: self.account,
+            not_listed_warning: None,
             connection,
             latest_posted_date: self.latest_posted_date.as_deref().map(date).transpose()?,
         })
@@ -310,6 +316,7 @@ impl Reader<'_> {
                 .filter_map(|live| {
                     live.stopped.map(|warning| StoppedConnection {
                         connection: live.id,
+                        account: None,
                         last_ok_at: live.last_ok_at,
                         warning,
                     })

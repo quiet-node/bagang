@@ -255,6 +255,30 @@ pub(crate) fn add_account(
     super::AccountId(conn.last_insert_rowid())
 }
 
+/// Sets when the bank's account list last named `account`.
+pub(crate) fn set_last_listed(path: &Path, account: super::AccountId, at: jiff::Timestamp) {
+    let changed = Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE accounts SET last_listed_at = ?1 WHERE id = ?2",
+            [at.as_millisecond(), account.0],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+/// When the bank's account list last named `account`, in milliseconds since the Unix epoch.
+pub(crate) fn last_listed(path: &Path, account: super::AccountId) -> Option<i64> {
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT last_listed_at FROM accounts WHERE id = ?1",
+            [account.0],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 /// Adds a closed account named `name` of `institution` ending in `last_four`, with no connection, as a removed connection or an owner's close leaves one.
 pub(crate) fn add_closed_account(
     path: &Path,
