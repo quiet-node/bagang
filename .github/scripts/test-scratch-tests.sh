@@ -3,7 +3,6 @@
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 script="$here/scratch-tests.sh"
-workflow="$here/../workflows/scratch-tests.yml"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 export RUNNER_TEMP="$work"
@@ -55,14 +54,40 @@ expect "patch of no change" 0 env PATCH="$(printf '' | gzip | base64 -w0)" bash 
 expect "good patch" 0 env PATCH="$good" bash "$script" apply
 [ "$(cat file)" = new ] || { echo "FAIL good patch: not applied"; failed=1; }
 expect "broken patch" 1 env PATCH=Zm9v bash "$script" apply
+expect "patch with no diff" 128 env PATCH="$(echo 'no diff' | gzip | base64 -w0)" bash "$script" apply
 
-has() { grep -qE -- "$1" "$workflow" || { echo "FAIL workflow: no line matches $1"; failed=1; }; }
-lacks() { ! grep -qE -- "$1" "$workflow" || { echo "FAIL workflow: a line matches $1"; failed=1; }; }
-has '^  contents: read$'
-has '^cache-mode: read$'
-has 'uses: actions/cache/restore@[0-9a-f]{40}'
-lacks 'uses: actions/cache(/save)?@'
-lacks 'secrets|: write$|^  (push|pull_request|schedule)'
+# The workflow runs patched code, so all of it but comments and descriptions must be exactly this: an added permission,
+# trigger or step, a changed one, or a cache that is not the one the CI test job saves fails here.
+python3 -B - "$here" <<'PY' || failed=1
+import pathlib, sys
+here = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(here))
+from test_macos_workflows import parse
+load = lambda name: parse((here.parent / "workflows" / name).read_text())
+got, steps = load("scratch-tests.yml"), load("ci.yml")["jobs"]["test"]["steps"]
+checkout, cache = (next(s for s in steps if s.get("uses", "").startswith(f"actions/{n}@")) for n in ("checkout", "cache"))
+for value in got["on"]["workflow_dispatch"]["inputs"].values():
+    value.pop("description", None)
+env = lambda *names: {n: "${{ inputs.%s }}" % n.lower() for n in names}
+run = lambda name, verb, **rest: {"name": name, **rest, "run": f'bash "$RUNNER_TEMP/scratch-tests.sh" {verb}'}
+text = lambda required: {"required": required, "type": "string"}
+suite = {"required": "false", "type": "choice", "options": ["lib", "engine"], "default": "lib"}
+inputs = {"commit": text("true"), "patch": text("false"), "filters": text("true"), "suite": suite, "token": text("true")}
+job = [checkout,
+       {"name": "Keep the script", "run": 'cp .github/scripts/scratch-tests.sh "$RUNNER_TEMP/scratch-tests.sh"'},
+       run("Check the form of the inputs", "check", env=env("COMMIT", "FILTERS", "SUITE", "TOKEN")),
+       {"uses": checkout["uses"], "with": {"ref": "${{ inputs.commit }}", **checkout["with"]}},
+       run("Apply the patch", "apply", env=env("PATCH")),
+       {"name": "Install the pinned compiler", "run": "rustup toolchain install"},
+       {"uses": cache["uses"].replace("cache@", "cache/restore@"), "with": {**cache["with"], "key": cache["with"]["key"].replace("${{ github.job }}", "test")}},
+       run("Run the tests", "run", env=env("FILTERS", "SUITE"))]
+want = {"name": "Scratch tests", "run-name": "scratch tests ${{ inputs.token }}",
+        "on": {"workflow_dispatch": {"inputs": inputs}}, "permissions": {"contents": "read"}, "cache-mode": "read",
+        "env": {"CARGO_TERM_COLOR": "never"},
+        "jobs": {"scratch": {"name": "scratch tests", "runs-on": "ubuntu-latest", "timeout-minutes": "20", "steps": job}}}
+wrong = [key for key in {*got, *want} if got.get(key) != want.get(key)]
+sys.exit(f"FAIL workflow: not as expected under {wrong}" if wrong else 0)
+PY
 
 [ "$failed" -eq 0 ] && echo ok
 exit "$failed"

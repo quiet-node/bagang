@@ -19,7 +19,8 @@ case ${1:-} in
   apply)
     if [ -n "${PATCH:-}" ]; then
       printf '%s' "$PATCH" | base64 -d | gunzip >"$RUNNER_TEMP/scratch.patch"
-      git apply --whitespace=nowarn --allow-empty "$RUNNER_TEMP/scratch.patch"
+      # No change encodes to an empty file. git apply refuses any other text that holds no diff.
+      [ ! -s "$RUNNER_TEMP/scratch.patch" ] || git apply --whitespace=nowarn "$RUNNER_TEMP/scratch.patch"
     fi
     ;;
   run)
