@@ -190,7 +190,7 @@ You see one long line. For each account it holds a part like this one:
 | `id` | The number of the connection. Step 8 needs it. It is not the account's own `id`. |
 | `last_ok_at` | When the bank was last read. `null` means not yet. |
 | `initial_import_running` | `true` while older purchases are still coming in. Totals can be too low until it is `false`. |
-| `error` | Why the last read failed, or `null`. The engine tries again by itself after 15 minutes, but not while `needs_repair` is `true`. |
+| `error` | Why the last read failed or that the bank wants you to sign in again, or `null`. The engine tries again by itself after 15 minutes, or after 4 hours while `needs_repair` is `true`. |
 | `needs_repair` | `true` means the bank wants you to sign in again: see step 8. |
 | `provider_reached_at` | When Plaid last reached the bank, whether or not there was anything new. `null` means Plaid has not said, so it is not known. |
 | `not_updating_warning` | Why the data can be old, or `null`: no Plaid keys are stored, the bank needs a new sign-in, no read has worked in the last 24 hours, or Plaid itself has not reached the bank in the last 48 hours. Totals can then be too low. |

@@ -86,12 +86,12 @@ fn failed(bank: ConnectionId) -> serde_json::Value {
 }
 
 const NO_KEYS: &str = "No Plaid keys are stored, so this bank is not read and the totals can be too low. Say so when you give them. The owner stores the keys with bagang bank keys.";
-const SIGN_IN: &str = "This bank needs the owner to sign in again, so it is not read and the totals can be too low. Say so when you give them. The owner signs in again with bagang bank repair and the number of the connection.";
+const SIGN_IN: &str = "This bank needs the owner to sign in again, so it is tried only every 4 hours and the totals can be too low. Say so when you give them. The owner signs in again with bagang bank repair and the number of the connection.";
 const OLD: &str = "This bank has had no successful sync in the last 24 hours, so the totals can be too low. Say so when you give them. Accounts and sync status shows any error.";
 const NOT_REACHED: &str = "Plaid has reported no successful update from this bank in the last 48 hours, so the totals can be too low even when the syncs with Plaid succeed. Say so when you give them.";
 const STOPPED: [&str; 4] = [NO_KEYS, SIGN_IN, OLD, NOT_REACHED];
 
-/// The notice for a bank that has its whole history, last synced at `last_ok_at`, and is no longer read.
+/// The notice for a bank that has its whole history, last synced at `last_ok_at`, and is not read as planned.
 fn stopped(bank: ConnectionId, last_ok_at: jiff::Timestamp, warning: &str) -> serde_json::Value {
     serde_json::json!({
         "connection": bank.0,
