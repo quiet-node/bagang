@@ -3,14 +3,15 @@ use crate::bank_text::BankText;
 use crate::money::Cents;
 use crate::ops::{
     Agent, BackupFailure, BackupRequest, Caller, CloseAccountRequest, CreateAccountRequest,
-    OpError, PAGE, backup, close_account, create_account,
+    ExcludeImportRequest, ImportOfxRequest, OpError, PAGE, backup, close_account, create_account,
+    exclude_import, import_ofx,
 };
 use crate::plaid::{Changes, History, PlaidError, Refusal, Refused, Removed, Skipped, Transaction};
 use crate::secret::Secret;
 use crate::storage::testing::{CONNECTED_AT, add_account, add_connection, connection};
 use crate::storage::{
-    self, AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, NewSignIn, Opened,
-    RepairEnd, SignInKind,
+    self, AccountId, ConnectionId, DATABASE_FILE, Database, ImportId, KeyId, KeyKind, NewSignIn,
+    Opened, RepairEnd, SignInKind,
 };
 use std::path::PathBuf;
 
@@ -83,6 +84,20 @@ impl Setup {
             .await
             .unwrap()
             .id
+    }
+
+    /// Imports into `account` an OFX file named `name` with one purchase posted on `posted`.
+    async fn import(&self, account: AccountId, name: &str, posted: &str) -> ImportId {
+        let file = self.dir.path().join(name);
+        let content = format!(
+            "OFXHEADER:100\nDATA:OFXSGML\nVERSION:102\n\n<OFX>\n<BANKMSGSRSV1>\n<STMTTRNRS>\n<STMTRS>\n<CURDEF>USD\n<BANKTRANLIST>\n<STMTTRN>\n<TRNTYPE>OTHER\n<DTPOSTED>{posted}\n<TRNAMT>-10.00\n<FITID>{posted}\n<NAME>SENTINEL BANK TEXT\n</STMTTRN>\n</BANKTRANLIST>\n</STMTRS>\n</STMTTRNRS>\n</BANKMSGSRSV1>\n</OFX>\n"
+        );
+        std::fs::write(&file, content).unwrap();
+        let request = ImportOfxRequest { file, account };
+        import_ofx(&self.database, Caller::Owner, request, now())
+            .await
+            .unwrap()
+            .import
     }
 
     /// Applies one provider update to `connection` that adds `added`, and reports `history`.
@@ -806,4 +821,50 @@ async fn a_pending_a_withdrawn_and_no_transaction_set_no_latest_date() {
         s.account(savings).await["latest_posted_date"],
         serde_json::Value::Null
     );
+}
+
+#[tokio::test]
+async fn a_duplicate_sets_no_latest_date() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let checking = add_account(&s.path, link, "checking");
+    let added = vec![
+        dated("tx-kept", "checking", "2026-03-01"),
+        dated("tx-duplicate", "checking", "2026-03-15"),
+    ];
+    s.update(link, added, &[], Vec::new()).await;
+    let marked = rusqlite::Connection::open(&s.path)
+        .unwrap()
+        .execute(
+            "UPDATE transactions SET duplicate_of_id = (SELECT id FROM transactions WHERE posted_date = '2026-03-01')
+             WHERE posted_date = '2026-03-15'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(marked, 1);
+
+    assert_eq!(
+        s.account(checking).await["latest_posted_date"],
+        "2026-03-01"
+    );
+}
+
+#[tokio::test]
+async fn an_excluded_file_import_sets_no_latest_date() {
+    let s = setup();
+    let savings = s.create("Credit union savings").await;
+    s.import(savings, "march.ofx", "20260301").await;
+    let wrong = s.import(savings, "april.ofx", "20260415").await;
+    assert_eq!(s.account(savings).await["latest_posted_date"], "2026-04-15");
+
+    exclude_import(
+        &s.database,
+        Caller::Owner,
+        ExcludeImportRequest { import: wrong },
+        now(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(s.account(savings).await["latest_posted_date"], "2026-03-01");
 }

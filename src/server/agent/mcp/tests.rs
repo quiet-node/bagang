@@ -1096,3 +1096,15 @@ fn the_description_of_find_transactions_says_to_read_the_warnings() {
         "{description}"
     );
 }
+
+#[test]
+fn the_description_of_sync_status_names_the_latest_posted_date() {
+    let described = Tools::tool_router().list_all().into_iter().any(|tool| {
+        tool.description.is_some_and(|description| {
+            description.contains(
+                "the newest posted date among its counted transactions (`latest_posted_date`, null when it has none)",
+            )
+        })
+    });
+    assert!(described);
+}
