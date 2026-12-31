@@ -1,6 +1,6 @@
 //! Syncs on the hand-written responses in `tests/fixtures/plaid/sync/`, through a local stand-in for Plaid: a first sync, a pending transaction that posts, a correction, a removal, a failure partway, and a connection the provider no longer knows (#32).
 
-use super::{Outcome, due, poll, sync, sync_and_note_consent};
+use super::{Outcome, due, next_poll_in, poll, sync, sync_and_note_consent};
 use crate::captured_log::capture;
 use crate::ops::{Agent, Caller, SyncStatusRequest, accounts_and_sync_status};
 use crate::plaid::tests::{Fake, Reply, fixture, page_of, serve};
@@ -777,28 +777,228 @@ async fn a_retry_syncs_and_reads_the_state_of_only_the_connection_that_failed() 
     );
 }
 
+/// The words stored as the error of a connection that needs a repair.
+const SIGN_IN_AGAIN: &str = "the bank connection needs the owner to sign in again";
+
+/// The refusal of a sync because the owner must sign in again.
+fn login_required() -> Reply {
+    Reply::status(400, fixture("error_item_login_required.json"))
+}
+
+/// The `/item/get` answer of a connection that needs a repair.
+fn state_needs_repair() -> Reply {
+    Reply::ok(fixture("item_get_login_required.json"))
+}
+
+impl Setup {
+    /// Asserts that the setup's connection needs a repair, first learned at minute `since`, and shows the owner why.
+    fn assert_marked(&self, since: i64) {
+        assert_eq!(
+            repair_times(self.path(), self.connection),
+            (Some(at(since).as_millisecond()), None)
+        );
+        assert_eq!(
+            connection(self.path(), self.connection)
+                .last_error
+                .as_deref(),
+            Some(SIGN_IN_AGAIN)
+        );
+    }
+}
+
 #[tokio::test]
-async fn a_connection_waiting_for_a_repair_is_not_synced_again() {
+async fn a_connection_waiting_for_a_repair_is_synced_again_after_4_hours() {
     let setup = setup();
     let fake = serve(vec![
-        Reply::status(400, fixture("error_item_login_required.json")),
+        login_required(),
+        state_needs_repair(),
+        login_required(),
+        state_needs_repair(),
+    ])
+    .await;
+    let client = fake.client();
+    for (minute, synced) in [(0, 1), (1, 0), (15, 0), (4 * 60 - 1, 0), (4 * 60, 1)] {
+        let reports = poll(&setup.database, &client, at(minute)).await.unwrap();
+        assert_eq!(reports.len(), synced, "at minute {minute}");
+    }
+    assert_eq!(
+        fake.requests().len(),
+        4,
+        "two syncs, each with a state read"
+    );
+}
+
+#[tokio::test]
+async fn a_healed_connection_clears_the_repair_and_counts_its_purchases_once() {
+    let setup = setup();
+    let update =
+        |added: &[(&str, &str)], next: &str| Reply::ok(page_of(added, &[], &[], next, false));
+    let fake = serve(vec![
+        update(&[("t-1", "5.00")], "cursor-1"),
+        item_get_with_consent(None),
+        login_required(),
+        state_needs_repair(),
+        update(&[("t-1", "5.00"), ("t-2", "7.00")], "cursor-2"),
+        item_get_with_consent(None),
+        update(&[], "cursor-3"),
         item_get_with_consent(None),
     ])
     .await;
     let client = fake.client();
+    let period = 4 * 60;
+    for minute in [0, period] {
+        poll(&setup.database, &client, at(minute)).await.unwrap();
+    }
+    setup.assert_marked(period);
+    assert_eq!(setup.counted(), [500]);
+
+    for minute in [2 * period, 3 * period] {
+        let reports = poll(&setup.database, &client, at(minute)).await.unwrap();
+        assert_eq!(reports.len(), 1, "at minute {minute}");
+        assert!(!reports[0].failed());
+        assert_eq!(repair_times(setup.path(), setup.connection), (None, None));
+        assert_eq!(connection(setup.path(), setup.connection).last_error, None);
+        assert_eq!(setup.counted(), [500, 700], "at minute {minute}");
+    }
+    let bookmarks: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/transactions/sync")
+        .map(|request| request.body["cursor"].as_str().map(str::to_owned))
+        .collect();
     assert_eq!(
-        poll(&setup.database, &client, at(0)).await.unwrap().len(),
-        1
+        bookmarks,
+        [None, Some("cursor-1"), Some("cursor-1"), Some("cursor-2")]
+            .map(|cursor| cursor.map(str::to_owned)),
+        "the healed connection is read from where it stopped"
     );
-    for minute in [15, 4 * 60, 24 * 60] {
+}
+
+#[tokio::test]
+async fn a_failed_retry_keeps_the_repair_mark_and_its_first_time() {
+    for failure in [login_required(), Reply::status(500, "{}")] {
+        let setup = setup();
+        let fake = serve(vec![
+            login_required(),
+            state_needs_repair(),
+            failure,
+            state_needs_repair(),
+        ])
+        .await;
+        let client = fake.client();
+        for minute in [0, 4 * 60] {
+            let reports = poll(&setup.database, &client, at(minute)).await.unwrap();
+            assert_eq!(reports.len(), 1, "at minute {minute}");
+            assert!(reports[0].failed());
+            setup.assert_marked(0);
+        }
         assert!(
-            poll(&setup.database, &client, at(minute))
+            poll(&setup.database, &client, at(4 * 60 + 15))
                 .await
                 .unwrap()
-                .is_empty()
+                .is_empty(),
+            "a marked connection waits 4 hours after any failure"
         );
     }
-    assert_eq!(fake.requests().len(), 2, "one sync and one state read");
+}
+
+#[tokio::test]
+async fn a_failure_with_no_state_read_keeps_the_repair_mark() {
+    let setup = setup();
+    setup.sync(vec![login_required()], 0).await;
+    let (report, _) = setup
+        .poll_once(
+            vec![Reply::status(500, "{}"), Reply::status(500, "{}")],
+            4 * 60,
+        )
+        .await;
+    assert!(report.failed());
+    assert_eq!(
+        repair_times(setup.path(), setup.connection),
+        (Some(at(0).as_millisecond()), None)
+    );
+}
+
+#[tokio::test]
+async fn a_sync_that_succeeds_while_the_state_still_needs_repair_keeps_the_mark_and_waits_4_hours()
+{
+    let setup = setup();
+    let period = 4 * 60;
+    let fake = serve(vec![
+        login_required(),
+        state_needs_repair(),
+        page("history_complete.json"),
+        state_needs_repair(),
+        login_required(),
+        state_needs_repair(),
+    ])
+    .await;
+    let client = fake.client();
+    for (minute, synced) in [
+        (0, 1),
+        (period, 1),
+        (period + 1, 0),
+        (2 * period - 1, 0),
+        (2 * period, 1),
+    ] {
+        let reports = poll(&setup.database, &client, at(minute)).await.unwrap();
+        assert_eq!(reports.len(), synced, "at minute {minute}");
+        // The successful sync cleared the mark, and the state read after it set the mark again.
+        setup.assert_marked(if minute < period { 0 } else { period });
+    }
+    assert_eq!(setup.counted(), [-150_000], "the update was applied");
+}
+
+#[tokio::test]
+async fn a_state_read_that_needs_repair_marks_a_connection_that_synced() {
+    let mut unreadable_consent: serde_json::Value =
+        serde_json::from_str(&fixture("item_get_login_required.json")).unwrap();
+    unreadable_consent["item"]["consent_expiration_time"] = "2025-12-16T00:00:00".into();
+    for state in [
+        state_needs_repair(),
+        Reply::ok(fixture("item_get_access_not_granted.json")),
+        Reply::ok(unreadable_consent.to_string()),
+        login_required(),
+    ] {
+        let setup = setup();
+        let (report, _) = setup
+            .poll_once(vec![page("history_complete.json"), state], 0)
+            .await;
+        assert!(!report.failed(), "the update was applied");
+        setup.assert_marked(0);
+    }
+}
+
+#[tokio::test]
+async fn a_state_that_fails_for_another_reason_marks_no_connection_that_synced() {
+    for state in ["item_get_locked.json", "item_get_other_error.json"] {
+        let setup = setup();
+        let state = Reply::ok(fixture(state));
+        setup
+            .poll_once(vec![page("history_complete.json"), state], 0)
+            .await;
+        assert_eq!(repair_times(setup.path(), setup.connection), (None, None));
+        assert_eq!(connection(setup.path(), setup.connection).last_error, None);
+    }
+}
+
+/// A connection that waits for a repair since a sync that failed at minute `failed`, or at an unknown time.
+fn waiting(failed: Option<i64>) -> PolledConnection {
+    PolledConnection {
+        repair_needed: true,
+        failing: true,
+        poll_failed_at: failed.map(|minute| at(minute).as_millisecond()),
+        ..polled()
+    }
+}
+
+#[test]
+fn the_next_poll_comes_4_hours_after_a_connection_that_waits_for_a_repair_failed() {
+    let next = |failed, minute| next_poll_in(&[waiting(failed)], at(minute), &[]).as_mins();
+    assert_eq!(next(Some(10), 10), 4 * 60);
+    assert_eq!(next(Some(10), 25), 4 * 60 - 15);
+    assert_eq!(next(Some(10), 10 * 60), 0, "the engine was stopped");
+    assert_eq!(next(None, 10), 0);
 }
 
 fn polled() -> PolledConnection {
@@ -837,11 +1037,14 @@ fn a_connection_whose_history_is_loading_is_due_2_minutes_after_its_last_success
     );
     assert!(due(&failing, at(17)));
     let waiting = PolledConnection {
-        repair_needed: true,
         history_complete: false,
-        ..polled()
+        ..waiting(Some(2))
     };
-    assert!(!due(&waiting, at(60)), "it waits for the owner's repair");
+    assert!(
+        !due(&waiting, at(4 * 60 + 1)),
+        "a needed repair waits 4 hours while the history is loading too"
+    );
+    assert!(due(&waiting, at(4 * 60 + 2)));
 }
 
 #[test]
@@ -876,15 +1079,16 @@ fn a_connection_is_due_by_its_own_state() {
         due(&fresh, at(-1)),
         "a last success in the future, the clock having been set back"
     );
-    let waiting = PolledConnection {
-        repair_needed: true,
-        failing: true,
-        ..polled()
-    };
+    assert!(!due(&waiting(Some(5)), at(period + 4)));
     assert!(
-        !due(&waiting, at(period * 10)),
-        "it waits for the owner's repair"
+        due(&waiting(Some(5)), at(period + 5)),
+        "4 hours after the sync that failed because of a needed repair"
     );
+    assert!(
+        due(&waiting(Some(10_000)), at(1)),
+        "a failure in the future, the clock having been set back"
+    );
+    assert!(due(&waiting(None), at(1)), "a failure at an unknown time");
 }
 
 #[test]
@@ -939,6 +1143,34 @@ async fn a_failure_of_a_sync_that_began_before_a_repair_does_not_undo_the_repair
         assert_eq!(reports.len(), 1, "the repaired connection is due at once");
         assert!(!reports[0].failed());
     }
+}
+
+#[tokio::test]
+async fn a_state_read_after_a_sync_that_began_before_a_repair_does_not_undo_the_repair() {
+    let setup = setup();
+    let read = setup
+        .database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .unwrap()
+        .unwrap()
+        .remove(0);
+    let repaired = at(1).as_millisecond();
+    rusqlite::Connection::open(setup.path())
+        .unwrap()
+        .execute(
+            "UPDATE provider_connections SET repaired_at = ?1",
+            [repaired],
+        )
+        .unwrap();
+    let fake = serve(vec![page("history_complete.json"), state_needs_repair()]).await;
+    sync_and_note_consent(&setup.database, &fake.client(), read, at(0)).await;
+    assert_eq!(fake.requests().len(), 2, "the state was read");
+    assert_eq!(
+        repair_times(setup.path(), setup.connection),
+        (None, Some(repaired))
+    );
+    assert_eq!(connection(setup.path(), setup.connection).last_error, None);
 }
 
 #[tokio::test]

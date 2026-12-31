@@ -89,7 +89,7 @@ const LOAD_FAILED: &str = "This bank has not sent its whole history and its last
 const NO_KEYS: &str = "No Plaid keys are stored, so this bank is not read and the totals can be too low. Say so when you give them. The owner stores the keys with bagang bank keys.";
 
 /// The warning for a connection that needs a new sign-in.
-const SIGN_IN_NEEDED: &str = "This bank needs the owner to sign in again, so it is not read and the totals can be too low. Say so when you give them. The owner signs in again with bagang bank repair and the number of the connection.";
+const SIGN_IN_NEEDED: &str = "This bank needs the owner to sign in again, so it is tried only every 4 hours and the totals can be too low. Say so when you give them. The owner signs in again with bagang bank repair and the number of the connection.";
 
 /// The warning for a connection whose last successful sync is further away than [`CURRENT_FOR`].
 const NOT_SYNCED: &str = "This bank has had no successful sync in the last 24 hours, so the totals can be too low. Say so when you give them. Accounts and sync status shows any error.";

@@ -148,7 +148,7 @@ A restore is refused with `sign_in_waiting` while a bank sign-in is open. The me
 **First look whether it worked.** The server can finish a sign-in without the command.
 
 - **A new bank:** run `bagang sync-status --owner`. If the accounts of that bank are listed there with `"removed_at":null`, the bank is connected: do not connect it again. The list comes in pages: while `cursor` is not `null`, read on with `bagang sync-status --owner --cursor <cursor>`.
-- **A repair:** the accounts were there before, so they say nothing. Run `bagang sync-status --owner`. While `needs_repair` is `true` for that connection, the repair has not worked and the bank is not read. If `removed_at` holds a time, the connection has ended and cannot be repaired: connect the bank again, but only the practice bank. If you repaired because of the text in `error`, a repair that worked clears it: look again after the next read. If you repaired because of a `consent_warning`, look again after the next read: the engine then asks Plaid when the consent ends.
+- **A repair:** the accounts were there before, so they say nothing. Run `bagang sync-status --owner`. While `needs_repair` is `true` for that connection, the repair has not worked, and the bank is tried again only every 4 hours. If `removed_at` holds a time, the connection has ended and cannot be repaired: connect the bank again, but only the practice bank. If you repaired because of the text in `error`, a repair that worked clears it: look again after the next read. If you repaired because of a `consent_warning`, look again after the next read: the engine then asks Plaid when the consent ends.
 
 If it did not work, find your case below. **"The same command"** is `bagang bank connect` for a new bank, and `bagang bank repair <connection>` for a repair. Never use `connect` to repair a bank: it starts a second connection.
 
@@ -186,7 +186,7 @@ After the accounts you see:
 - `backups`: the last backup that worked, and the last one that failed.
 - `refused`: transactions from the bank that Bagang could not take in. Each, also a refund or a deposit, can be missing from the totals or counted with an earlier amount and date, so totals can be too low or too high. Normally this list is empty. Purchases that are not in US dollars are left out too, and are not listed here.
 
-**When a bank is read:** within about a minute after you connect it, every 2 minutes while its older purchases come in, and then about every 4 hours. After a failure, that bank alone is tried again after 15 minutes. A bank that needs a repair is not read until you repair it.
+**When a bank is read:** within about a minute after you connect it, every 2 minutes while its older purchases come in, and then about every 4 hours. After a failure, that bank alone is tried again after 15 minutes. A bank that needs a repair is tried again every 4 hours, in case the sign-in works again without a repair, for example after you signed in again in another app.
 
 ## Add an account of a connected bank
 

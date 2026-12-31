@@ -325,7 +325,7 @@ The engine reads transactions through a provider layer, so the source can be cha
 - A duplicate the engine did not match is shown and counted until the bank, through Plaid, corrects it. No command marks a transaction as a duplicate, so neither the owner nor an agent can make the engine count something else than the bank lists. A transaction an agent classifies as a transfer still appears in the overview's transfer line.
 - Classification must work on short or truncated descriptions.
 - The engine applies the provider's own updates: a pending transaction replaced by its posted version is linked to it through the provider's own pending identifier, in the same write transaction as the update, and its category carries over, except that a transaction already held that has a category keeps it, and rules run only for a posted transaction that still has none; corrections are applied; and after the provider removes a transaction, the purchase is counted as often as the live source that reports the most of it, and not at all when no live source reports it.
-- Connections are polled every 4 hours while the engine runs, or every 2 minutes while the bank is still importing a connection's history, and a connection that fails to sync is tried again after 15 minutes, unless it waits for the owner's repair. Nothing requires a publicly reachable server.
+- Connections are polled every 4 hours while the engine runs, or every 2 minutes while the bank is still importing a connection's history, and a connection that fails to sync is tried again after 15 minutes, or after 4 hours while it waits for the owner's repair. Nothing requires a publicly reachable server.
 
 ### Secrets
 
