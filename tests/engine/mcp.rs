@@ -486,6 +486,25 @@ fn both_tools_that_list_refused_transactions_say_that_the_totals_can_be_too_low_
 }
 
 #[test]
+fn the_sync_status_tool_says_an_incomplete_history_can_put_the_totals_either_way() {
+    let (folders, server) = engine();
+    let reader = create_key(&folders, "reader", "read-only");
+    let mut client = Client2025::connect(&server, &reader);
+    let listed = client.request("tools/list", json!({})).message();
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "accounts_and_sync_status")
+        .unwrap();
+    let description = tool["description"].as_str().unwrap();
+    assert!(
+        description.contains("too low, or, while the history is not complete, too low or too high"),
+        "{description}"
+    );
+}
+
+#[test]
 fn a_2026_07_28_client_writes_previews_and_reads_back_without_a_session() {
     let (folders, server) = engine();
     let full = create_key(&folders, "claude", "full");
