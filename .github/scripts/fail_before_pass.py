@@ -76,6 +76,18 @@ TEST_TIMEOUT = int(os.environ.get("TEST_TIMEOUT", "120"))
 TEST_FILES = ("src/**/tests.rs", "src/**/tests/**/*.rs", "tests/**")
 CODE_FILES = re.compile(r"^(?:src|tests)/")
 # Git attributes that merge a conflicting document by keeping the lines of both versions.
+# What a setting of the user or the repository could change about what git prints for a diff.
+DIFF_OPTIONS = (
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--find-renames",
+    "--diff-algorithm=myers",
+    "--indent-heuristic",
+    "--inter-hunk-context=0",
+)
 DOCUMENT_ATTRIBUTES = "*.md merge=union\n/src/** !merge\n"
 RESULT = re.compile(
     r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; \d+ filtered out"
@@ -139,6 +151,11 @@ def guard_tests(body):
     return guards
 
 
+def split_lines(text):
+    """Return the lines of text as git counts them: only a line feed ends one."""
+    return text.split("\n")
+
+
 def added_should_panic(diff):
     """Return the added lines of a diff that name `should_panic`.
 
@@ -148,7 +165,7 @@ def added_should_panic(diff):
     """
     added = []
     in_file_header = False
-    for line in diff.split("\n"):
+    for line in split_lines(diff):
         if line.startswith("diff --git "):
             in_file_header = True
         elif line.startswith("@@"):
@@ -249,6 +266,29 @@ def inert(text):
     return plain("\n| ".join(text.splitlines()))
 
 
+def say(own, outside=""):
+    """Print a line of the script, followed by text from outside that can start no GitHub command.
+
+    own must start the line unless it is a GitHub command of the script itself.
+    """
+    print(own + inert(outside))
+
+
+def diff_command(*args):
+    """Return the `git diff` command for args, with what a git setting could change fixed."""
+    return ["git", "diff", *DIFF_OPTIONS, *args]
+
+
+def diff_environment():
+    """Return the environment for a diff: no git setting or diff variable of the user or the system."""
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith("GIT_CONFIG") and name not in ("GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF")
+    }
+    return {**env, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
 def shown(cwd, command, target_dir=None):
     """Return command as a shell line that runs it in cwd, with CARGO_TARGET_DIR when given."""
     target = f"CARGO_TARGET_DIR={shlex.quote(str(target_dir))} " if target_dir else ""
@@ -266,8 +306,14 @@ def test_command(executable, name):
 
 
 def git_bytes(cwd, *args):
-    """Run git in cwd and return the bytes of its standard output, raising when git fails."""
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+    """Run git in cwd and return the bytes of its standard output, raising when git fails.
+
+    A diff is run with diff_command and diff_environment.
+    """
+    if args[0] == "diff":
+        result = subprocess.run(diff_command(*args[1:]), cwd=cwd, capture_output=True, env=diff_environment())
+    else:
+        result = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
     if result.returncode != 0:
         raise CheckError(f"`{' '.join(['git', *args])}` failed: {result.stderr.decode('utf-8', 'replace')}")
     return result.stdout
@@ -483,7 +529,7 @@ def first_commit_diff(commit, *options):
     """Return the command that prints the changes commit made to files other than test files."""
     # `tests/**` does not match a link that has the folder's own name.
     excluded = [":(exclude)tests", *(f":(exclude,glob){pattern}" for pattern in TEST_FILES)]
-    return ["git", "diff", "--no-ext-diff", *(options or ["--binary"]), f"{commit}^", commit, "--", ".", *excluded]
+    return diff_command(*(options or ["--binary", "--unified=3"]), f"{commit}^", commit, "--", ".", *excluded)
 
 
 def apply_first_commit(repo, commit, directory):
@@ -496,14 +542,16 @@ def apply_first_commit(repo, commit, directory):
     it. Raises BuildError when they do not apply.
     """
     apply = ["git", "apply", "--3way"]
-    patch = subprocess.run(first_commit_diff(commit), cwd=repo, capture_output=True, check=True).stdout
+    patch = subprocess.run(
+        first_commit_diff(commit), cwd=repo, capture_output=True, check=True, env=diff_environment()
+    ).stdout
     documents = {}
     if not patch:
         return apply, documents
     if subprocess.run(apply, cwd=directory, input=patch, capture_output=True).returncode != 0:
         conflicts = git_fields(directory, "diff", "-z", "--name-only", "--diff-filter=U")
         # Each renamed file is three fields: the status, the old path, the new path.
-        renames = git_fields(repo, *first_commit_diff(commit, "-z", "--name-status", "--diff-filter=R")[1:])
+        renames = git_fields(repo, "diff", "-z", "--name-status", "--diff-filter=R", *first_commit_diff(commit)[len(diff_command("--binary", "--unified=3")):])
         old_paths = dict(zip(renames[2::3], renames[1::3]))
         documents = {path: old_paths.get(path, path) for path in conflicts}
         git(directory, "reset", "-q", "--hard")
@@ -560,9 +608,9 @@ def main():
                     handle.write(f"labels={labels}\ntriggered=true\n")
             return 0
         # --text: an attribute of the pull request, or a NUL byte, would otherwise make git print no lines.
-        added = added_should_panic(git(repo, "diff", "-U0", "--text", "--no-ext-diff", f"{merge_base}...{head}", "--", "src", "tests"))
+        added = added_should_panic(git(repo, "diff", "-U0", "--text", f"{merge_base}...{head}", "--", "src", "tests"))
         if added:
-            print("::error::The pull request adds #[should_panic]; it hides the failure that proves the bug. Lines: " + inert("; ".join(added)))
+            say("::error::The pull request adds #[should_panic]; it hides the failure that proves the bug. Lines: ", "; ".join(added))
             return 1
         # The head and the old side build in separate target directories: a test that runs a
         # binary of the crate (CARGO_BIN_EXE_<name>) has the path of that side's binary built in.
@@ -616,7 +664,7 @@ def main():
                     )
                 commands.append(f"old side build, the head's test files on {attempt}: {shown(old_dir, BUILD, old_env['CARGO_TARGET_DIR'])}")
             except BuildError as error:
-                print(f"The head's tests do not build on {attempt}: {inert(str(error))}")
+                say(f"The head's tests do not build on {attempt}: ", str(error))
         if not old_binaries:
             print("::error::head tests do not compile on old code or stub commit")
             return 1
@@ -672,7 +720,7 @@ def main():
             failed = failed or bool(problem)
             rows.append((f"{label} {name}", [v for v, _ in old], [v for v, _ in new], old[0][1], problem))
     except (CheckError, BuildError, subprocess.CalledProcessError, OSError, ValueError, LookupError) as error:
-        print(f"::error::The fail-before-pass check could not run: {inert(str(error))}")
+        say("::error::The fail-before-pass check could not run: ", str(error))
         return 2
     finally:
         if folder:

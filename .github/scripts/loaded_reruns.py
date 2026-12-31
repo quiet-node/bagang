@@ -28,24 +28,15 @@ import shutil
 import subprocess
 import sys
 
-from fail_before_pass import inert
+from fail_before_pass import CheckError, git, say, split_lines
 
 RUNS = 20
 KEYWORDS = re.compile(r"tokio::time|thread::sleep|\bInstant\b|\breqwest\b|\bTcpListener\b")
 TEST_ATTRIBUTE = re.compile(r"^\s*#\[(?:[A-Za-z_]+::)*test(?:[(\]])")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+TEST_PATH = re.compile(r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*(?:::(?:r#)?[A-Za-z_][A-Za-z0-9_]*)*")
 CARGO = os.environ.get("CARGO", "cargo")
-
-
-def git(*args):
-    """Run git and return its standard output, raising when git fails.
-
-    Line endings stay as git printed them, so line numbers are those of git. GIT_DIFF_OPTS is left
-    out of the environment, because it overrides the number of context lines a diff is asked for.
-    """
-    env = {name: value for name, value in os.environ.items() if name != "GIT_DIFF_OPTS"}
-    return subprocess.run(["git", *args], capture_output=True, check=True, env=env).stdout.decode("utf-8", "replace")
 
 
 def blank_comments_and_strings(text):
@@ -123,20 +114,24 @@ def matching_brace(code, open_at):
 
 
 def timing_sensitive_tests(source):
-    """Return {test name: (first line, last line)} of the timing-sensitive tests in source.
+    """Return {test name: (first line, last line, attributes)} of the timing-sensitive tests in source.
 
-    Lines count from 1, and only a line feed ends one, as in git. The first line is the
-    function's first attribute.
+    Lines are those of git, counted from 1. The first line is the function's first attribute or
+    comment. The attributes are all of them, also those that a blank line separates.
     """
-    # A lone carriage return can stand between an attribute and the code before it, so the source
-    # is read with it as a line break. No character moves, so offsets are those of the source.
-    text = source.replace("\r\n", " \n").replace("\r", "\n")
-    code = blank_comments_and_strings(text)
-    lines = text.split("\n")
+    # Comments and strings are blanked first, so only a line feed ends a `//` comment. A carriage
+    # return that is left in the code is read as a line break. No character moves.
+    code = blank_comments_and_strings(source).replace("\r\n", " \n").replace("\r", "\n")
+    lines = code.split("\n")
     starts = [0]
     for index, char in enumerate(code):
         if char == "\n":
             starts.append(index + 1)
+    attribute = re.compile(r"\s*#!?\[")
+
+    def is_comment(number):
+        end = starts[number] if number < len(starts) else len(source)
+        return not lines[number - 1].strip() and bool(source[starts[number - 1] : end].strip())
 
     def line_of(offset):
         low, high = 0, len(starts) - 1
@@ -175,26 +170,32 @@ def timing_sensitive_tests(source):
         if end < 0:
             continue
         first = line_of(match.start())
-        while first > 1 and re.match(r"\s*(#\[|#!\[|//)", lines[first - 2]):
+        while first > 1 and (attribute.match(lines[first - 2]) or is_comment(first - 1)):
             first -= 1
-        attributes = lines[first - 1 : line_of(match.start()) - 1]
-        if not any(TEST_ATTRIBUTE.match(line) for line in attributes):
+        if not any(TEST_ATTRIBUTE.match(line) for line in lines[first - 1 : line_of(match.start()) - 1]):
             continue
         if any(start < match.start() < stop for start, stop in property_blocks):
             continue
         if KEYWORDS.search(code[match.start() : end + 1]):
-            found[name] = tuple(source.count("\n", 0, offset) + 1 for offset in (starts[first - 1], end))
+            above = line_of(match.start()) - 1
+            attributes = []
+            while above and (attribute.match(lines[above - 1]) or not lines[above - 1].strip()):
+                if lines[above - 1].strip():
+                    attributes.append(lines[above - 1].strip())
+                above -= 1
+            first_line, last_line = (len(split_lines(source[:offset])) for offset in (starts[first - 1], end))
+            found[name] = (first_line, last_line, attributes)
     return found
 
 
 def changed_lines(base, head):
     """Return {path: set of changed line numbers in head} of the Rust files that differ from the merge base."""
     # --text: an attribute of the pull request, or a NUL byte, would otherwise make git print no lines.
-    diff = git("diff", "-U0", "--text", "--no-renames", "--no-ext-diff", f"{base}...{head}", "--", "*.rs")
+    diff = git(".", "diff", "-U0", "--text", "--no-renames", f"{base}...{head}", "--", "*.rs")
     changed = {}
     path = None
     in_file_header = False
-    for line in diff.split("\n"):
+    for line in split_lines(diff):
         if line.startswith("diff --git "):
             in_file_header = True
         elif line.startswith("@@"):
@@ -213,12 +214,22 @@ def changed_lines(base, head):
 
 
 def selected_tests(base, head):
-    """Return the sorted names of the timing-sensitive tests that the change adds or alters."""
+    """Return the sorted names of the timing-sensitive tests that the change adds or alters.
+
+    A test is altered when a changed line lies in it, or when its attributes differ from those at
+    the merge base, which also covers a removed attribute.
+    """
     names = set()
+    merge_base = git(".", "merge-base", base, head).strip()
     for path, lines in changed_lines(base, head).items():
-        tests = timing_sensitive_tests(git("show", f"{head}:{path}"))
-        for name, (first, last) in tests.items():
-            if any(first <= number <= last for number in lines):
+        tests = timing_sensitive_tests(git(".", "show", f"{head}:{path}"))
+        try:
+            before = timing_sensitive_tests(git(".", "show", f"{merge_base}:{path}"))
+        except CheckError:
+            before = {}  # The change adds the file, so every line of it is changed.
+        for name, (first, last, attributes) in tests.items():
+            altered = name in before and before[name][2] != attributes
+            if altered or any(first <= number <= last for number in lines):
                 names.add(name)
     return sorted(names)
 
@@ -229,9 +240,11 @@ def listed_tests():
         [CARGO, "test", "--locked", "--", "--list"], capture_output=True, text=True, encoding="utf-8", errors="replace"
     )
     if result.returncode != 0:
-        print("| " + inert(result.stdout + result.stderr))
+        say("| ", result.stdout + result.stderr)
         raise RuntimeError("the tests could not be built or listed")
-    return [line[: -len(": test")] for line in result.stdout.split("\n") if line.endswith(": test")]
+    # The list comes from the change's own test binaries; a line that is no test path is left out.
+    lines = (line[: -len(": test")] for line in result.stdout.split("\n") if line.endswith(": test"))
+    return [line for line in lines if TEST_PATH.fullmatch(line)]
 
 
 def start_load():
@@ -268,9 +281,8 @@ def main(argv):
     base, head = args
     try:
         names = selected_tests(base, head)
-    except subprocess.CalledProcessError as error:
-        message = (error.stderr or b"").decode("utf-8", "replace") or str(error)
-        print(f"::error::The loaded rerun could not read the change: {inert(message)}")
+    except CheckError as error:
+        say("::error::The loaded rerun could not read the change: ", str(error))
         return 2
     if select_only:
         print("\n".join(names))
@@ -297,7 +309,7 @@ def main(argv):
             for run in range(1, RUNS + 1):
                 passed, output, ran = run_once(path)
                 if not passed:
-                    print("| " + inert(output))
+                    say("| ", output)
                     print(f"::error::{path} failed on run {run} of {RUNS} under CPU load.")
                     failed.append(path)
                     break

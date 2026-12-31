@@ -22,6 +22,9 @@ CHECK = Path(__file__).resolve().with_name("loaded_reruns.py")
 FAKE_CARGO = """#!/usr/bin/env python3
 import os, sys
 args = sys.argv[1:]
+if "--list" in args and "LIST_FAILS" in os.environ:
+    print(os.environ["LIST_FAILS"])
+    sys.exit(1)
 if "--list" in args:
     print("\\n".join(path + ": test" for path in os.environ["LISTED"].split(",")))
     sys.exit(0)
@@ -138,6 +141,16 @@ CASES = [
 ]
 
 
+IGNORED_SOURCE = BASE_SOURCE.replace("#[tokio::test]", "#[ignore]\n\n#[tokio::test]", 1)
+
+
+# Git settings that each change what a plain `git diff` prints.
+HOSTILE_SETTINGS = {
+    "color.ui": "always", "diff.noprefix": "true", "diff.external": "true", "diff.interHunkContext": "50",
+    "diff.algorithm": "patience", "diff.context": "0",
+}
+
+
 def git(repo, *args):
     """Run git in repo and return its standard output."""
     return subprocess.run(
@@ -146,13 +159,13 @@ def git(repo, *args):
     ).stdout
 
 
-def run_case(source, environment, base="main", flags=(), attributes=None):
+def run_case(source, environment, base="main", flags=(), attributes=None, base_source=BASE_SOURCE, settings=None):
     """Build the case in a fresh repository and return the check's exit code, output, and runs of each test."""
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "repo"
         (repo / "src").mkdir(parents=True)
         git(repo, "init", "-q", "-b", "main")
-        (repo / "src/lib.rs").write_text(BASE_SOURCE)
+        (repo / "src/lib.rs").write_text(base_source)
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "-m", "base")
         git(repo, "checkout", "-q", "-b", "change")
@@ -162,6 +175,8 @@ def run_case(source, environment, base="main", flags=(), attributes=None):
             (repo / ".gitattributes").write_text(attributes)
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "--allow-empty", "-m", "change")
+        for name, value in (settings or {}).items():
+            git(repo, "config", name, value)
         fake = Path(tmp) / "cargo"
         fake.write_text(FAKE_CARGO)
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
@@ -195,6 +210,30 @@ def main():
     report("selecting only runs nothing", 0, code, output, code == 0 and runs == {} and output.strip() == "new_test")
     code, output, runs = run_case(with_added(NEW_TIMED), {}, flags=("--select-only",), attributes="*.rs -diff\n")
     report("an attribute that turns diffs off hides no test", 0, code, output, code == 0 and output.strip() == "new_test")
+    waits = {"mod_a::tests::waits_for_the_server": 20}
+    code, output, runs = run_case(BASE_SOURCE, {}, base_source=IGNORED_SOURCE)
+    report("a removed attribute selects the test below it", 0, code, output, code == 0 and runs == waits)
+    removed = BASE_SOURCE[: BASE_SOURCE.index("#[tokio::test]")] + BASE_SOURCE[BASE_SOURCE.index("#[test]") :]
+    code, output, runs = run_case(removed, {})
+    report("a removed test selects no other test", 0, code, output, code == 0 and runs == {})
+    variables = {"GIT_DIFF_OPTS": "--unified=20", "GIT_EXTERNAL_DIFF": "true"}
+    code, output, runs = run_case(BASE_SOURCE.replace("< 5", "< 6"), variables, settings=HOSTILE_SETTINGS)
+    report("hostile git settings change no selection", 0, code, output, code == 0 and runs == waits)
+    for name, comment in (("opens a block comment", "// a\r/*\n"), ("opens a string", "// a\r\"\n")):
+        code, output, runs = run_case(with_added(comment + NEW_TIMED), {})
+        report(f"a comment that {name} after a carriage return hides no test", 0, code, output, code == 0 and runs == {"mod_a::tests::new_test": 20})
+    code, output, runs = run_case(with_added(NEW_TIMED.replace("\nasync", "\n// a\rb\nasync")), {})
+    report("a comment with a carriage return below the attribute hides no test", 0, code, output, code == 0 and runs == {"mod_a::tests::new_test": 20})
+    code, output, runs = run_case(with_added(NEW_TIMED), {"LISTED": "::error::forged::new_test,mod_a::tests::new_test"})
+    report("a listed line that is no test path is left out", 0, code, output, code == 0 and runs == {"mod_a::tests::new_test": 20} and "::error::forged" not in output)
+    code, output, _ = run_case(with_added(NEW_TIMED), {"LIST_FAILS": "::error::forged"})
+    report("a failed test list starts no GitHub command", 2, code, output, code == 2 and "| ::error::forged" in output)
+    with tempfile.TemporaryDirectory() as stubs:
+        stub = Path(stubs) / "git"
+        stub.write_text("#!/bin/sh\nprintf 'broken\\n::error::forged\\n' >&2\nexit 1\n")
+        stub.chmod(0o755)
+        code, output, _ = run_case(None, {"PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}"})
+        report("a git error starts no GitHub command", 2, code, output, code == 2 and "| ::error::forged" in output)
     code, output, _ = run_case(None, {}, base="0" * 40)
     report("unknown base commit", 2, code, output, code == 2)
     print(f"{total - failures} of {total} cases passed.")
