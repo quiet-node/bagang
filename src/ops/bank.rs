@@ -453,23 +453,37 @@ pub(crate) async fn answer_sign_in(
     owner_only(&caller)?;
     let session = read(database, request.id).await?;
     if session.state != SignInState::Answering {
-        return Err(OpError::SignInNotWaiting {
-            id: session.id,
-            state: session.state,
-        });
+        return Err(not_waiting(&session));
     }
     let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
     let Some(asked) = questions(database, &client, request.id, now).await? else {
-        let session = read(database, request.id).await?;
-        return Err(OpError::SignInNotWaiting {
-            id: session.id,
-            state: session.state,
-        });
+        return Err(not_waiting(&read(database, request.id).await?));
     };
-    let accounts = fit(asked.questions, &request.answers)?;
-    match finish(database, &client, request.id, asked.named, accounts, now).await? {
-        Finish::Connected(connected) => Ok(connected),
-        Finish::Refused(connection) => Err(refused_for(database, connection).await),
+    let finished = match fit(asked.questions, &request.answers) {
+        Ok(accounts) => finish(database, &client, request.id, asked.named, accounts, now).await,
+        Err(error) => Err(error),
+    };
+    match finished {
+        Ok(Finish::Connected(connected)) => Ok(connected),
+        Ok(Finish::Refused(connection)) => Err(refused_for(database, connection).await),
+        Err(OpError::SignInAnswersInvalid) => {
+            // The sign-in can have ended while Plaid was asked about the accounts, as when the server finished it first.
+            let session = read(database, request.id).await?;
+            if session.state == SignInState::Answering {
+                Err(OpError::SignInAnswersInvalid)
+            } else {
+                Err(not_waiting(&session))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The error of an answer to `session`, which is not answering.
+fn not_waiting(session: &SignIn) -> OpError {
+    OpError::SignInNotWaiting {
+        id: session.id,
+        state: session.state,
     }
 }
 

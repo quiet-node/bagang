@@ -2394,3 +2394,53 @@ async fn an_unknown_sign_in_says_to_look_before_a_new_connect() {
     let hint = error.hint().to_string();
     assert!(looks_before_connecting(&hint), "{hint}");
 }
+
+/// The answer asks Plaid for the accounts while the sign-in is answering. Before Plaid replies, the server finishes the sign-in, or another answer does and reopens the account that this one names too.
+#[tokio::test]
+async fn an_answer_overtaken_by_the_server_or_another_answer_says_the_sign_in_is_finished() {
+    for by_answer in [false, true] {
+        let setup = setup();
+        let closed = by_answer
+            .then(|| setup.closed_at("Placeholder Bank", Some("institution-placeholder-1")));
+        let answers: Vec<_> = closed
+            .map(|closed| answer("account-checking-1", Some(closed)))
+            .into_iter()
+            .collect();
+        let id = setup.answering().await;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let late = serve(vec![accounts().once(&gate)]).await;
+        let late_bank = bank_of(&late);
+        let first = serve(vec![accounts()]).await;
+        let meanwhile = async {
+            while late.received() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if by_answer {
+                let answered = setup.answer(&bank_of(&first), id, answers.clone()).await;
+                answered.unwrap();
+            } else {
+                let settled = settle(&setup.database, &first.client(), id, now()).await;
+                assert!(matches!(settled, Ok(Settled::Finished(_))), "{settled:?}");
+            }
+            let before = (account_rows(&setup.path), batches(&setup.path).len());
+            gate.notify_one();
+            before
+        };
+        let (answered, before) =
+            tokio::join!(setup.answer(&late_bank, id, answers.clone()), meanwhile);
+        assert!(
+            matches!(
+                answered,
+                Err(OpError::SignInNotWaiting {
+                    state: SignInState::Finished,
+                    ..
+                })
+            ),
+            "by another answer: {by_answer}: {answered:?}"
+        );
+        let after = (account_rows(&setup.path), batches(&setup.path).len());
+        assert_eq!(after, before, "nothing changes");
+        assert_eq!(after.0.len(), 2);
+        assert_eq!(sign_ins(&setup.path), [("finished".to_owned(), false)]);
+    }
+}
