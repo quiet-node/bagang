@@ -4866,6 +4866,20 @@ impl Sender {
         .map(|count| conn.query_row(count, [], |row| row.get(0)).unwrap())
     }
 
+    /// The journal entries of what ended a report, in order: the link of the report, and the old and the new value.
+    fn journaled_endings(&self) -> Vec<(i64, Option<String>, Option<String>)> {
+        self.setup
+            .raw()
+            .prepare(
+                "SELECT transaction_link_id, old_value, new_value FROM journal_entries WHERE field = 'ended_by' ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
     /// Applies one update of the live feed, on one page, or on two of which the second one withdraws.
     fn send_on(&mut self, pages: usize, sent: &[(&str, i64)], withdrawn: &[&str]) {
         if pages == 1 {
@@ -5543,20 +5557,7 @@ fn a_withdrawal_stores_what_ended_each_report_and_the_return_empties_it() {
     assert_eq!(ended.len(), 2, "{links:?}");
     assert!(ended.contains(&(withdrawn, withdrawn)), "{ended:?}");
     assert!(ended.iter().all(|(_, by)| *by == withdrawn), "{ended:?}");
-    let journaled = |sender: &Sender| -> Vec<(i64, Option<String>, Option<String>)> {
-        let conn = sender.setup.raw();
-        let mut statement = conn
-            .prepare(
-                "SELECT transaction_link_id, old_value, new_value FROM journal_entries WHERE field = 'ended_by' ORDER BY id",
-            )
-            .unwrap();
-        statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
-    };
-    let mut stored = journaled(&sender);
+    let mut stored = sender.journaled_endings();
     stored.sort_unstable();
     let by = Some(withdrawn.to_string());
     let expected: Vec<_> = ended
@@ -5571,7 +5572,7 @@ fn a_withdrawal_stores_what_ended_each_report_and_the_return_empties_it() {
         endings(path(&sender.setup)),
         other.copied().collect::<Vec<_>>()
     );
-    assert_eq!(journaled(&sender)[2..], [(withdrawn, by, None)]);
+    assert_eq!(sender.journaled_endings()[2..], [(withdrawn, by, None)]);
 }
 
 /// The bank withdraws `c` and `a`, an earlier name of it, in one update. The list has no order that means anything, so `c` comes back with `a` whichever stands first, also when it was withdrawn and sent again before.
@@ -5667,6 +5668,37 @@ fn an_earlier_name_that_stayed_withdrawn_is_counted_when_the_bank_sends_it_again
             "account-1-1 b"
         ]
     );
+}
+
+/// The journal keeps what had ended `b`, the withdrawal of `a`, beside what ends it now, its own. The links are `b`, `d` and `a`, in this order.
+#[test]
+fn an_earlier_name_that_the_update_withdraws_journals_what_had_ended_it_before() {
+    let mut sender = Sender::new();
+    sender.play("b, d | NEW | a | x a");
+    let (b, a) = (Some("1".to_owned()), Some("3".to_owned()));
+    let before = sender.journaled_endings();
+    assert!(before.contains(&(1, None, a.clone())), "{before:?}");
+    sender.play("a, x b");
+    let mut written = sender.journaled_endings().split_off(before.len());
+    written.sort_unstable();
+    assert_eq!(written, [(1, a.clone(), b), (3, a, None)]);
+}
+
+/// `b` of the removed connection ended with `a`. An identifier belongs to its connection, so the new connection withdraws only a `b` of its own, and the other one comes back with `a`.
+#[test]
+fn a_report_of_a_removed_connection_comes_back_when_the_new_one_withdraws_an_equal_identifier() {
+    for before in [
+        "b, d | REMOVE | a | x a",
+        "b, d | REMOVE | b, d | NEW | a | x a",
+    ] {
+        let mut sender = Sender::new();
+        sender.play(before);
+        assert!(!sender.live_reports().contains(&"account-1-0 b".to_owned()));
+        assert_eq!(sender.play("a, x b"), [2], "{before}");
+        let live = sender.live_reports();
+        assert!(live.contains(&"account-1-0 b".to_owned()), "{live:?}");
+        assert!(!live.contains(&"account-2-0 b".to_owned()), "{live:?}");
+    }
 }
 
 /// The owner moves the feed that sent `z` to an account of its own, and the correction says every update again. `b`, which the bank withdrew in the update that sent `a` again, stays withdrawn, also when it had been withdrawn together with `a` before, and when `a` comes back once more after the correction.
