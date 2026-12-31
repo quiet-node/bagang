@@ -173,6 +173,8 @@ If it did not work, find your case below. **"The same command"** is `bagang bank
 
 `bagang sync-status --owner` needs no key. An agent reads the same with `bagang sync-status` and a `read-only` or `full` key. It lists 50 accounts at a time.
 
+Each account has `latest_posted_date`: the newest posted date among its counted transactions, or `null` when it has none. A pending transaction does not set it. Compare it with what your bank's app shows: an old date can mean that purchases are missing, or only that the account had none.
+
 Besides the fields in [step 5](../README.md#5-watch-the-first-sync), each `connection` has:
 
 | Field | What it means |
