@@ -291,3 +291,5 @@ fn a_start_with_a_live_bank_connection_and_no_plaid_keys_writes_one_log_line_abo
     assert!(lines[0].contains("bagang bank keys"), "{lines:?}");
     assert!(!lines[0].to_lowercase().contains("sentinel"), "{lines:?}");
 }
+
+// Measurement of the loaded rerun.
