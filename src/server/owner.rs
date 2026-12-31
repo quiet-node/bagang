@@ -231,10 +231,21 @@ async fn create_account(State(database): State<Arc<Database>>, body: Bytes) -> R
     answer(result)
 }
 
-async fn close_account(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+async fn close_account(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
     let result = match request(&body) {
         Ok(request) => {
-            ops::close_account(&database, Caller::Owner, request, jiff::Timestamp::now()).await
+            ops::close_account(
+                &database,
+                Caller::Owner,
+                request,
+                facts.bank.client().is_some(),
+                jiff::Timestamp::now(),
+            )
+            .await
         }
         Err(error) => Err(error),
     };

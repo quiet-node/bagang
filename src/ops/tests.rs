@@ -1356,7 +1356,7 @@ async fn run(
                 .await
                 .unwrap();
             let request = CloseAccountRequest { id: account.id };
-            close_account(database, Caller::Owner, request, now)
+            close_account(database, Caller::Owner, request, true, now)
                 .await
                 .unwrap();
             let path = database.path().to_path_buf();
@@ -1376,6 +1376,7 @@ async fn run(
                 database,
                 caller,
                 CloseAccountRequest { id: account.id },
+                true,
                 now,
             )
             .await

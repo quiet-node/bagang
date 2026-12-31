@@ -101,11 +101,12 @@ pub(crate) async fn create_account(
     })
 }
 
-/// Closes an account in one owner batch. It keeps its history, and its transactions stay counted (ADR-0024 decision 13). Closing a closed account changes nothing and writes no batch. An account whose bank connection exists is refused, because removing the connection closes it, unless the bank's list has not named the account for so long that the status warns about it. An owner command.
+/// Closes an account in one owner batch. It keeps its history, and its transactions stay counted (ADR-0024 decision 13). Closing a closed account changes nothing and writes no batch. An account whose bank connection exists is refused, because removing the connection closes it, unless the bank's list has not named the account for so long that the status warns about it. The status gives no such warning unless `keys_stored`, whether Plaid keys are stored. An owner command.
 pub(crate) async fn close_account(
     database: &Database,
     caller: Caller,
     request: CloseAccountRequest,
+    keys_stored: bool,
     now: jiff::Timestamp,
 ) -> Result<ClosedAccount, OpError> {
     owner_only(&caller)?;
@@ -116,7 +117,7 @@ pub(crate) async fn close_account(
     };
     let (batch, closed) = database
         .write(batch, Mode::Save, move |journal| {
-            journal.close_account(request.id)
+            journal.close_account(request.id, keys_stored)
         })
         .await
         .map_err(gone)??;

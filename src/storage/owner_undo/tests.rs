@@ -117,7 +117,7 @@ impl Setup {
     fn close(&self, account: AccountId) -> BatchId {
         let (batch, closed) = self
             .write(Actor::Owner, Operation::CloseAccount, move |journal| {
-                journal.close_account(account)
+                journal.close_account(account, true)
             })
             .unwrap();
         assert!(closed);
@@ -561,7 +561,7 @@ impl Setup {
             Step::Close(index) => {
                 let account = self.accounts[index];
                 self.write(Actor::Owner, Operation::CloseAccount, move |journal| {
-                    journal.close_account(account)
+                    journal.close_account(account, true)
                 })
                 .unwrap()
                 .0

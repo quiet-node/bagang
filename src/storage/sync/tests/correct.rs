@@ -11123,3 +11123,35 @@ fn the_check_of_a_correction_finds_a_category_that_was_there_already() {
         assert_eq!(empty, [found, 0], "{case:?}");
     }
 }
+
+/// A correction of a closed account writes no entry on its closing, so the undo of the close must see that the feed moved away: opened again, the account would get no purchases and no warning (ADR-0024 decision 13).
+#[test]
+fn the_close_of_an_account_is_not_undone_after_a_correction_moved_its_feed_away() {
+    for removed in [false, true] {
+        let (setup, second, wrong) = wrong_new();
+        crate::storage::testing::set_last_listed(&setup.path, wrong, now(-2 * 24 * 60));
+        let (closed, _) = setup
+            .owner(Operation::CloseAccount, move |journal| {
+                journal.close_account(wrong, true)
+            })
+            .unwrap();
+        if removed {
+            setup.remove(second, 3);
+        }
+        setup
+            .correct(second, AGAIN, wrong, Some(setup.account))
+            .unwrap();
+        let (feeds, total) = (setup.feeds(), setup.total());
+        assert_eq!(feeds[1], (true, None, None), "removed: {removed}");
+        let error = setup
+            .owner(Operation::Undo, move |journal| {
+                journal.owner_undo(closed.unwrap())
+            })
+            .unwrap_err();
+        let StorageError::BatchNotUndoable { reason, .. } = error else {
+            panic!("the account has no bank any more: {error:?}");
+        };
+        assert!(reason.contains("a correction moved the bank's account away"));
+        assert_eq!((setup.feeds(), setup.total()), (feeds, total));
+    }
+}

@@ -132,8 +132,12 @@ impl Journal<'_> {
         Ok(account)
     }
 
-    /// Marks an account closed, and journals the change. The row is kept. Closing a closed account changes nothing and returns false. An account whose provider connection exists, not removed, is refused, because the bank still sends its purchases, unless [`Reader::unlisted_accounts`] names it: removing the connection closes the others (ADR-0024 decision 13). Whether Plaid keys are stored makes no difference here, because without them the last sync ages like the last list.
-    pub(crate) fn close_account(&mut self, account: AccountId) -> Result<bool, StorageError> {
+    /// Marks an account closed, and journals the change. The row is kept. Closing a closed account changes nothing and returns false. An account whose provider connection exists, not removed, is refused, because the bank still sends its purchases, unless [`Reader::unlisted_accounts`] names it: removing the connection closes the others (ADR-0024 decision 13). `keys_stored` says whether Plaid keys are stored: without them the status names no account, so none is closed here either.
+    pub(crate) fn close_account(
+        &mut self,
+        account: AccountId,
+        keys_stored: bool,
+    ) -> Result<bool, StorageError> {
         let (closed, connected): (bool, bool) = self
             .tx
             .query_row(
@@ -148,7 +152,7 @@ impl Journal<'_> {
         if closed {
             return Ok(false);
         }
-        if connected && !self.unlisted(account)? {
+        if connected && !self.unlisted(account, keys_stored)? {
             return Err(StorageError::AccountConnected);
         }
         self.tx.execute(
@@ -165,11 +169,11 @@ impl Journal<'_> {
     }
 
     /// Whether the bank's list has not named `account` for so long that the status warns about it.
-    fn unlisted(&self, account: AccountId) -> Result<bool, StorageError> {
+    fn unlisted(&self, account: AccountId, keys_stored: bool) -> Result<bool, StorageError> {
         let now = Timestamp::from_millisecond(self.now)
             .map_err(|error| StorageError::Internal(Box::new(error)))?;
         let reader = Reader { conn: self.tx };
-        let live = reader.live_connections(true, now)?;
+        let live = reader.live_connections(keys_stored, now)?;
         let unlisted = reader.unlisted_accounts(&live, now)?;
         Ok(unlisted.iter().any(|(unlisted, _)| *unlisted == account))
     }

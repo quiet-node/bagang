@@ -583,7 +583,7 @@ impl World {
     fn close(&mut self, pick: usize) {
         let account = self.accounts[pick % self.accounts.len()];
         let closed = self.setup.owner(Operation::CloseAccount, move |journal| {
-            journal.close_account(account)
+            journal.close_account(account, true)
         });
         if let Ok((Some(batch), true)) = closed {
             self.closed.push(batch);

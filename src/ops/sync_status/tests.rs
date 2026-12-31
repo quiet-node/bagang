@@ -227,6 +227,7 @@ async fn an_account_with_no_connection_shows_its_name_whether_it_is_closed_and_n
         &s.database,
         Caller::Owner,
         CloseAccountRequest { id: closed },
+        true,
         now(),
     )
     .await

@@ -2507,7 +2507,7 @@ impl Setup {
 
     async fn close(&self, account: AccountId, minute: i64) -> Result<bool, OpError> {
         let request = CloseAccountRequest { id: account };
-        close_account(&self.database, Caller::Owner, request, at(minute))
+        close_account(&self.database, Caller::Owner, request, true, at(minute))
             .await
             .map(|answer| answer.closed)
     }
@@ -2706,6 +2706,12 @@ async fn no_account_is_warned_about_or_closed_while_its_connection_has_a_warning
         [0_i64; 0],
         "no Plaid keys"
     );
+    let request = CloseAccountRequest { id: setup.account };
+    assert!(matches!(
+        close_account(&setup.database, Caller::Owner, request, false, at(3 * DAY)).await,
+        Err(OpError::AccountConnected)
+    ));
+    assert!(!account_closed(setup.path(), setup.account));
     setup
         .database
         .record_repair_needed(setup.connection, SIGN_IN_AGAIN.to_owned(), at(3 * DAY))
@@ -2787,7 +2793,7 @@ async fn the_close_of_an_unlisted_account_is_not_undone_after_its_bank_was_remov
     assert_eq!(
         refused.to_string(),
         format!(
-            "batch {} cannot be undone: it closed an account whose bank was removed since, so an open account would get no purchases; the account's posted purchases stay counted while it is closed, and to use it again, connect the bank again and say that its account is this one",
+            "batch {} cannot be undone: it closed an account that gets no purchases now, because its bank was removed or a correction moved the bank's account away from it; its posted purchases stay counted while it is closed, and in this version totals can be wrong after the same bank is connected again",
             batch.0
         )
     );
@@ -2842,6 +2848,42 @@ async fn a_closed_account_that_a_later_list_names_is_opened_again_through_the_jo
         "a second list that names it changes nothing"
     );
     assert_eq!(setup.counted(), [500]);
+}
+
+/// A list read with another item than the connection has now, as after a repair that changed it, says nothing about the accounts of the connection.
+#[tokio::test]
+async fn a_list_of_another_item_opens_no_account_and_changes_no_time() {
+    let setup = setup();
+    set_last_listed(setup.path(), setup.account, at(0));
+    setup.list_poll(&[], list_of("item-1", &[]), 2 * DAY).await;
+    assert!(setup.close(setup.account, 2 * DAY).await.unwrap());
+    let opened = setup
+        .database
+        .record_listed(
+            setup.connection,
+            "item-2".to_owned(),
+            vec!["account-checking-1".to_owned()],
+            at(3 * DAY),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened, None);
+    assert!(account_closed(setup.path(), setup.account));
+    assert_eq!(
+        last_listed(setup.path(), setup.account),
+        Some(at(0).as_millisecond())
+    );
+}
+
+/// A time far ahead of the clock means that the clock was set back, so the age of the list is not known and the account is warned about.
+#[tokio::test]
+async fn an_account_listed_at_a_time_ahead_of_the_clock_is_warned_about() {
+    let setup = setup();
+    set_last_listed(setup.path(), setup.account, at(3 * DAY));
+    setup.list_poll(&[], list_of("item-1", &[]), 0).await;
+    assert_eq!(setup.unlisted(true, 0).await, [setup.account.0]);
+    assert!(setup.close(setup.account, 0).await.unwrap());
 }
 
 /// A list that arrives after the owner removed the connection says nothing about the accounts stored now.

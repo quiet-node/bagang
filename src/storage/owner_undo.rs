@@ -20,8 +20,8 @@ const OWNER_UNDOABLE: [Operation; 3] = [
 /// Why the owner's undo refuses a batch that no record lets the owner undo.
 pub(crate) const NOT_AN_OWNER_UNDO: &str = "the owner undoes only a batch that excluded an import, closed an account, or applied an approved category change";
 
-/// Why the close of an account is not undone after its bank was removed, and what the owner can do.
-const BANK_REMOVED: &str = "it closed an account whose bank was removed since, so an open account would get no purchases; the account's posted purchases stay counted while it is closed, and to use it again, connect the bank again and say that its account is this one";
+/// Why the close of an account is not undone once the bank connection that fed the account is gone.
+const FEED_LOST: &str = "it closed an account that gets no purchases now, because its bank was removed or a correction moved the bank's account away from it; its posted purchases stay counted while it is closed, and in this version totals can be wrong after the same bank is connected again";
 
 /// Why the owner's undo refuses a correction of the stored account a bank's account belongs to: the same command gives the earlier account back (issue #329).
 pub(crate) const ACCOUNT_CORRECTED: &str = "a correction of a bank account is changed back with the command that made it: run bagang bank accounts <connection> again and choose the earlier account";
@@ -207,11 +207,11 @@ impl Journal<'_> {
                 continue;
             }
             if let Flag::Closed(account) = flag
-                && self.bank_removed(account)?
+                && self.feed_lost(target, account)?
             {
                 return Err(StorageError::BatchNotUndoable {
                     batch: target,
-                    reason: BANK_REMOVED,
+                    reason: FEED_LOST,
                 });
             }
             // Read before the import is live again, because it depends on which transactions count without it.
@@ -648,12 +648,18 @@ impl Journal<'_> {
         Ok(flags)
     }
 
-    /// Whether the provider connection of `account` is removed. Its removal writes no entry for an account that was closed already, so [`Self::changed_since`] does not see it.
-    fn bank_removed(&self, account: AccountId) -> Result<bool, StorageError> {
+    /// Whether a bank connection fed `account` when `target` closed it, and none that is not removed feeds it now. An open account in this state gets no purchases, and no warning says so. The connection it had then is the old value of the first later entry on that field, or today's when there is none. The removal of a connection writes no entry for an account that is closed already.
+    fn feed_lost(&self, target: BatchId, account: AccountId) -> Result<bool, StorageError> {
         Ok(self.tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM accounts JOIN provider_connections ON provider_connections.id = provider_connection_id
-                 WHERE accounts.id = ?1 AND removed_at IS NOT NULL)",
-            params![account.0],
+            "SELECT NOT EXISTS (SELECT 1 FROM provider_connections
+                     WHERE id = accounts.provider_connection_id AND removed_at IS NULL)
+                 AND COALESCE(
+                     (SELECT COALESCE(json_type(old_value), 'null') <> 'null' FROM journal_entries
+                      WHERE account_id = accounts.id AND field = 'provider_connection' AND batch_id > ?2
+                      ORDER BY id LIMIT 1),
+                     provider_connection_id IS NOT NULL)
+             FROM accounts WHERE id = ?1",
+            params![account.0, target.0],
             |row| row.get(0),
         )?)
     }
