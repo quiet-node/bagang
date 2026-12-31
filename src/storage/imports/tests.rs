@@ -7884,6 +7884,36 @@ fn every_order_settles_two_feeds_of_one_connection_when_the_file_of_both_purchas
     .unwrap();
 }
 
+/// The steps after which a purchase nobody sorted stands on a transaction with the category of a withdrawn one: the bank changes it until it equals that one (issue #649).
+fn unsorted_in_the_place_of_a_sorted_one() -> Vec<Step> {
+    vec![
+        Step::Sync(vec![(1, 1, false)]),
+        Step::Reconnect,
+        Step::Sync(vec![(1, 1, false), (0, 1, false)]),
+        Step::Classify(1, false),
+        Step::Remove(1),
+        Step::Modify(0, (0, 1), None),
+    ]
+}
+
+/// A purchase nobody sorted takes the place of a withdrawn one with a category, by a change of the bank or because a copy was counted too often, and a correction of its account parts the two: it has no category then, as before (ADR-0006 decision 14, issue #649).
+#[test]
+fn every_order_parts_a_purchase_nobody_sorted_from_the_withdrawn_one_whose_place_it_took() {
+    let mut changed_by_the_bank = unsorted_in_the_place_of_a_sorted_one();
+    changed_by_the_bank.push(Step::CorrectAccount(1));
+    let moved_from_a_copy = vec![
+        Step::Import(vec![(0, 1)]),
+        Step::Sync(vec![(0, 1, false), (0, 1, false)]),
+        Step::Classify(0, false),
+        Step::Remove(0),
+        Step::Exclude(0),
+        Step::CorrectAccount(0),
+    ];
+    for steps in [changed_by_the_bank, moved_from_a_copy] {
+        every_order(steps).unwrap();
+    }
+}
+
 /// The new feed's removal, return and correction of a purchase each take the ended feed's report of it along, and an ended feed's removal ends only its own report (ADR-0006 decision 14).
 #[test]
 fn every_order_takes_an_ended_feed_s_report_along_with_the_purchase() {
