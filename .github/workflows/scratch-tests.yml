@@ -1,11 +1,9 @@
 name: Scratch tests
 
 # Runs chosen unit tests or engine tests on a pushed commit plus a patch, for a developer or a reviewer who does not want to compile on their own machine. It is started by hand only, is no required check and judges no pull request. THE LOG OF A RUN IS PUBLIC, the patch included in what the tests print: never a real name, key or bank datum.
-run-name: scratch tests ${{ inputs.token || 'proof' }}
+run-name: scratch tests ${{ inputs.token }}
 
 on:
-  push:
-    branches: [chore/628-scratch-tests]
   workflow_dispatch:
     inputs:
       commit:
@@ -49,9 +47,9 @@ jobs:
       - name: Check the form of the inputs
         shell: bash
         env:
-          COMMIT: ${{ inputs.commit || github.sha }}
-          FILTERS: ${{ inputs.filters || 'skill::' }}
-          TOKEN: ${{ inputs.token || 'proof' }}
+          COMMIT: ${{ inputs.commit }}
+          FILTERS: ${{ inputs.filters }}
+          TOKEN: ${{ inputs.token }}
         run: |
           export LC_ALL=C
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit is not a full hash"; exit 1; }
@@ -59,7 +57,7 @@ jobs:
           [[ "$TOKEN" =~ ^[A-Za-z0-9]+$ ]] || { echo "::error::token holds more than letters and digits"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.commit || github.sha }}
+          ref: ${{ inputs.commit }}
           persist-credentials: false
       - name: Apply the patch
         shell: bash
@@ -85,8 +83,8 @@ jobs:
       - name: Run the tests
         shell: bash
         env:
-          FILTERS: ${{ inputs.filters || 'skill::' }}
-          SUITE: ${{ inputs.suite || 'engine' }}
+          FILTERS: ${{ inputs.filters }}
+          SUITE: ${{ inputs.suite }}
         run: |
           case "$SUITE" in
             lib) tests=(--lib) ;;
