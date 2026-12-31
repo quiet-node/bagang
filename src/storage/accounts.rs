@@ -2,6 +2,7 @@
 
 use super::journal::Record;
 use super::{ConnectionId, Journal, Reader, StorageError};
+use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,7 +75,7 @@ impl Journal<'_> {
         )
     }
 
-    /// Opens or closes `account`, and gives it the feed `feed`, a connection and the provider's identifier for the account, or none. Journals each field that changes.
+    /// Opens or closes `account`, and gives it the feed `feed`, a connection and the provider's identifier for the account, or none. An account with a feed counts as listed by the bank now. Journals each field that changes.
     pub(super) fn set_feed(
         &mut self,
         account: AccountId,
@@ -90,8 +91,14 @@ impl Journal<'_> {
             .map(|(connection, account)| (connection.0, account))
             .unzip();
         self.tx.execute(
-            "UPDATE accounts SET closed = ?1, provider_connection_id = ?2, provider_account = ?3 WHERE id = ?4",
-            params![closed, connection, provider_account, account.0],
+            "UPDATE accounts SET closed = ?1, provider_connection_id = ?2, provider_account = ?3, last_listed_at = ?4 WHERE id = ?5",
+            params![
+                closed,
+                connection,
+                provider_account,
+                connection.map(|_| self.now),
+                account.0
+            ],
         )?;
         for (field, old, new) in [
             ("closed", json!(old.0), json!(closed)),
@@ -125,7 +132,7 @@ impl Journal<'_> {
         Ok(account)
     }
 
-    /// Marks an account closed, and journals the change. The row is kept. Closing a closed account changes nothing and returns false. An account whose provider connection exists, not removed, is refused: removing the connection closes it (ADR-0024 decision 13).
+    /// Marks an account closed, and journals the change. The row is kept. Closing a closed account changes nothing and returns false. An account whose provider connection exists, not removed, is refused, because the bank still sends its purchases, unless [`Reader::unlisted_accounts`] names it: removing the connection closes the others (ADR-0024 decision 13). Whether Plaid keys are stored makes no difference here, because without them the last sync ages like the last list.
     pub(crate) fn close_account(&mut self, account: AccountId) -> Result<bool, StorageError> {
         let (closed, connected): (bool, bool) = self
             .tx
@@ -141,7 +148,7 @@ impl Journal<'_> {
         if closed {
             return Ok(false);
         }
-        if connected {
+        if connected && !self.unlisted(account)? {
             return Err(StorageError::AccountConnected);
         }
         self.tx.execute(
@@ -155,6 +162,43 @@ impl Journal<'_> {
             Some(&json!(true)),
         )?;
         Ok(true)
+    }
+
+    /// Whether the bank's list has not named `account` for so long that the status warns about it.
+    fn unlisted(&self, account: AccountId) -> Result<bool, StorageError> {
+        let now = Timestamp::from_millisecond(self.now)
+            .map_err(|error| StorageError::Internal(Box::new(error)))?;
+        let reader = Reader { conn: self.tx };
+        let live = reader.live_connections(true, now)?;
+        let unlisted = reader.unlisted_accounts(&live, now)?;
+        Ok(unlisted.iter().any(|(unlisted, _)| *unlisted == account))
+    }
+
+    /// Opens each closed account of `connection` whose provider's identifier is in `listed`, because the bank's list names it again and its purchases arrive (ADR-0013 decision 8). A connection that is removed, or is no longer `provider_item`, opens none.
+    pub(super) fn open_listed(
+        &mut self,
+        connection: ConnectionId,
+        provider_item: &str,
+        listed: &str,
+    ) -> Result<(), StorageError> {
+        let closed: Vec<(AccountId, String)> = {
+            let mut statement = self.tx.prepare(
+                "SELECT accounts.id, provider_account
+                 FROM accounts JOIN provider_connections ON provider_connections.id = provider_connection_id
+                 WHERE provider_connections.id = ?1 AND provider_item = ?2 AND removed_at IS NULL
+                     AND closed = 1 AND provider_account IN (SELECT value FROM json_each(?3))
+                 ORDER BY accounts.id",
+            )?;
+            let rows = statement
+                .query_map(params![connection.0, provider_item, listed], |row| {
+                    Ok((AccountId(row.get(0)?), row.get(1)?))
+                })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (account, provider_account) in closed {
+            self.set_feed(account, Some((connection, &provider_account)), false)?;
+        }
+        Ok(())
     }
 }
 

@@ -368,6 +368,42 @@ impl Database {
         )
     }
 
+    /// Stores `now` as the time the bank last listed each account of a connection whose provider's identifier is in `listed`, and opens the closed ones among them again, in one batch with the engine as actor (ADR-0013 decision 8). The time is bookkeeping with no journal entry, and is refused to the same connections as in [`Self::record_consent_expiry`]. Returns the batch, or `None` when no account was opened.
+    pub(crate) fn record_listed(
+        &self,
+        connection: ConnectionId,
+        provider_item: String,
+        listed: Vec<String>,
+        now: Timestamp,
+    ) -> Reply<Result<Option<BatchId>, StorageError>> {
+        let batch = NewBatch {
+            actor: Actor::Engine,
+            operation: Operation::ProviderSync,
+            now,
+        };
+        let listed = json!(listed).to_string();
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            let written = journal::write_batch_keeping(
+                conn,
+                &batch,
+                |journal| journal.open_listed(connection, &provider_item, &listed),
+                |tx| {
+                    tx.execute(
+                        "UPDATE accounts SET last_listed_at = ?1
+                         WHERE provider_connection_id = ?2 AND provider_account IN (SELECT value FROM json_each(?4))
+                             AND EXISTS (SELECT 1 FROM provider_connections
+                                 WHERE id = ?2 AND provider_item = ?3 AND removed_at IS NULL)",
+                        params![now.as_millisecond(), connection.0, provider_item, listed],
+                    )?;
+                    Ok(())
+                },
+            );
+            let _ = reply.send(written.map(|(batch, ())| batch));
+        }));
+        receiver
+    }
+
     /// Runs `update`, which stores the reported value ?1 on the connection ?2 that holds the item ?3, in its own transaction.
     fn record_reported(
         &self,

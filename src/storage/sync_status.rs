@@ -66,7 +66,7 @@ pub(crate) struct LoadingConnection {
     pub(crate) warning: &'static str,
 }
 
-/// A connection that is not removed, has its whole history, and is not read as planned or not reached by Plaid itself, so totals can be too low (ADR-0004 decision 8).
+/// A connection that is not removed, has its whole history, and is not read as planned or not reached by Plaid itself, or one account that the bank's list no longer names, so totals can be too low (ADR-0004 decision 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct StoppedConnection {
     pub(crate) connection: ConnectionId,
@@ -79,7 +79,7 @@ pub(crate) struct StoppedConnection {
     pub(crate) warning: &'static str,
 }
 
-/// What the overview lists beside its totals because it can leave them wrong. A connection is in one of the first two lists at most, and only while it is not removed.
+/// What the overview lists beside its totals because it can leave them wrong. A connection is in one of the first two lists at most, and only while it is not removed. The second list also names each account the bank no longer lists, whether or not its connection still loads.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Notices {
     pub(crate) still_loading: Vec<LoadingConnection>,
@@ -105,6 +105,12 @@ const NOT_SYNCED: &str = "This bank has had no successful sync in the last 24 ho
 
 /// The warning for a connection whose bank Plaid itself last reached further away than [`REACHED_FOR`].
 const NOT_REACHED: &str = "Plaid has reported no successful update from this bank in the last 48 hours, so the totals can be too low even when the syncs with Plaid succeed. Say so when you give them.";
+
+/// The warning for an account that the bank's list last named further away than [`LISTED_FOR`]. Plaid leaves an account out for each of the three reasons, and does not say which.
+const NOT_LISTED: &str = "The bank has not listed this account for more than 24 hours, so its new purchases can be missing and the totals can be too low. Say so when you give them. The account may be unticked, closed or replaced at the bank.";
+
+/// How long an account counts as shared by the bank after its list named it.
+const LISTED_FOR: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
 
 /// How long a connection counts as read after a successful sync.
 const CURRENT_FOR: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
@@ -134,7 +140,7 @@ fn stopped(
 }
 
 /// The state of a connection that is not removed, as the overview and sync status both judge it.
-struct LiveConnection {
+pub(super) struct LiveConnection {
     id: ConnectionId,
     loading: bool,
     last_sync_failed: bool,
@@ -203,6 +209,7 @@ impl RawStatus {
     fn into_status(
         self,
         live: &[LiveConnection],
+        unlisted: &[(AccountId, &LiveConnection)],
         now: Timestamp,
     ) -> Result<AccountStatus, StorageError> {
         let connection = match self.connection {
@@ -228,9 +235,13 @@ impl RawStatus {
                 })
             }
         };
+        let not_listed_warning = unlisted
+            .iter()
+            .any(|(account, _)| *account == self.account.id)
+            .then_some(NOT_LISTED);
         Ok(AccountStatus {
             account: self.account,
-            not_listed_warning: None,
+            not_listed_warning,
             connection,
             latest_posted_date: self.latest_posted_date.as_deref().map(date).transpose()?,
         })
@@ -239,7 +250,7 @@ impl RawStatus {
 
 impl Reader<'_> {
     /// Every connection that is not removed, in the order made, judged at `now` and by whether Plaid keys are stored. The overview's notices and the state in sync status both come from here, so they cannot disagree.
-    fn live_connections(
+    pub(super) fn live_connections(
         &self,
         keys_stored: bool,
         now: Timestamp,
@@ -276,6 +287,33 @@ impl Reader<'_> {
             });
         }
         Ok(live)
+    }
+
+    /// The open accounts, in the order made, that the bank's list last named further away from `now` than [`LISTED_FOR`], each with its connection of `live`. A connection with a warning of its own has none: its list can be old because it is not read, which says nothing about its accounts. The overview, the status and the close of an account all judge by this.
+    pub(super) fn unlisted_accounts<'l>(
+        &self,
+        live: &'l [LiveConnection],
+        now: Timestamp,
+    ) -> Result<Vec<(AccountId, &'l LiveConnection)>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, provider_connection_id, last_listed_at FROM accounts
+             WHERE closed = 0 AND provider_connection_id IS NOT NULL AND last_listed_at IS NOT NULL ORDER BY id",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut unlisted = Vec::new();
+        while let Some(row) = rows.next()? {
+            let connection = ConnectionId(row.get(1)?);
+            let listed = Timestamp::from_millisecond(row.get(2)?)
+                .map_err(|error| StorageError::Internal(Box::new(error)))?;
+            if now.duration_since(listed).abs() > LISTED_FOR
+                && let Some(live) = live
+                    .iter()
+                    .find(|live| live.id == connection && live.stopped.is_none())
+            {
+                unlisted.push((AccountId(row.get(0)?), live));
+            }
+        }
+        Ok(unlisted)
     }
 
     /// How many connections are not removed.
@@ -321,6 +359,16 @@ impl Reader<'_> {
                         warning,
                     })
                 })
+                .chain(
+                    self.unlisted_accounts(&live, now)?
+                        .into_iter()
+                        .map(|(account, live)| StoppedConnection {
+                            connection: live.id,
+                            account: Some(account),
+                            last_ok_at: live.last_ok_at,
+                            warning: NOT_LISTED,
+                        }),
+                )
                 .collect(),
             refused: self.refused_counts(Some((from, to)))?,
         })
@@ -368,6 +416,7 @@ impl Reader<'_> {
         // One read transaction, so an account's import and the rest of its state are from the same moment.
         let snapshot = self.conn.unchecked_transaction()?;
         let live = self.live_connections(keys_stored, now)?;
+        let unlisted = self.unlisted_accounts(&live, now)?;
         let mut statement = snapshot.prepare(
             "SELECT accounts.id, accounts.name, accounts.institution, accounts.last_four, accounts.closed,
                     provider_connections.id, provider_connections.last_ok_at, provider_connections.last_error,
@@ -381,7 +430,10 @@ impl Reader<'_> {
         let limit =
             i64::try_from(limit).map_err(|error| StorageError::Internal(Box::new(error)))?;
         let rows = statement.query_map(params![from, limit], RawStatus::read)?;
-        rows.map(|row| row.map_err(StorageError::from)?.into_status(&live, now))
-            .collect()
+        rows.map(|row| {
+            row.map_err(StorageError::from)?
+                .into_status(&live, &unlisted, now)
+        })
+        .collect()
     }
 }

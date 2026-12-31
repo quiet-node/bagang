@@ -183,6 +183,10 @@ Besides the fields in [step 5](../README.md#5-watch-the-first-sync), each `conne
 | `consent_warning` | A warning in words, from 14 days before that end. Repair the connection before then. |
 | `removed_at` | When the connection ended, or `null`. Either you removed it, or Plaid no longer knows it. The bank is then no longer read. |
 
+In versions after `v0.0.4`, each account also has `not_listed_warning`. It is `null`, or a warning that the bank has not listed this account for more than 24 hours. Its new purchases can then be missing, and the totals can be too low. The account may be unticked, closed, or replaced at the bank. What Bagang already has stays counted. The warning goes away by itself when the bank lists the account again.
+
+If you no longer use that account, close it in Bagang: `bagang account close <account>`, with the account's own `id`. Its purchases stay counted. If the bank lists it again later, Bagang opens it again.
+
 After the accounts you see:
 
 - `backups`: the last backup that worked, and the last one that failed.
@@ -194,7 +198,7 @@ After the accounts you see:
 
 **With `v0.0.4`, do this only with the practice bank, not with a real one:** see [Status](../README.md#status).
 
-A repair cannot add an account yet ([#328](https://github.com/quiet-node/bagang/issues/328)). Do not connect the bank a second time. The way today is to remove the connection and connect again.
+A repair cannot add an account yet ([#643](https://github.com/quiet-node/bagang/issues/643)). Do not connect the bank a second time. The way today is to remove the connection and connect again.
 
 **Read this first.** The removal cannot be undone. Purchases can count twice in the cases named below.
 

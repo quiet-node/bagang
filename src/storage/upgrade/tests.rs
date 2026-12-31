@@ -1754,3 +1754,39 @@ fn step_26_keeps_every_refusal_and_its_journal_entries() {
         assert!(conn.execute_batch(refused).is_err(), "{refused}");
     }
 }
+
+/// Step 27 adds when the bank's list last named an account. An account of a connection starts at the connection's last successful sync, or at the upgrade before the first one, so an upgrade alone never warns about it; an account with no connection has no such time.
+#[test]
+fn step_27_fills_last_listed_at_from_the_last_successful_sync() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(27)).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id, last_ok_at)
+             VALUES (1, 'sandbox', 'item-1', 'token', 1, 5), (2, 'sandbox', 'item-2', 'token', 1, NULL);
+         INSERT INTO accounts (id, name, closed, provider_connection_id, provider_account)
+             VALUES (1, 'Checking', 0, 1, 'account-1'), (2, 'Card', 1, 1, 'account-2'), (3, 'Savings', 0, 2, 'account-1'), (4, 'Cash', 0, NULL, NULL);",
+    )
+    .unwrap();
+    let kept = |conn: &Connection| {
+        rows(
+            conn,
+            "SELECT id, name, closed, provider_connection_id, provider_account FROM accounts ORDER BY id",
+        )
+    };
+    let before = kept(&conn);
+    let start = jiff::Timestamp::now().as_second() * 1000;
+    run(&mut conn, STEPS).unwrap();
+    let end = jiff::Timestamp::now().as_millisecond();
+    assert_eq!(kept(&conn), before);
+    let listed: Vec<Option<i64>> = conn
+        .prepare("SELECT last_listed_at FROM accounts ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!((listed[0], listed[1], listed[3]), (Some(5), Some(5), None));
+    let unsynced = listed[2].unwrap();
+    assert!((start..=end).contains(&unsynced), "{unsynced}");
+}

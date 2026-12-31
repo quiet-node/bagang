@@ -907,21 +907,22 @@ impl super::Journal<'_> {
         })
     }
 
-    /// Creates an open account of `connection`, and journals the new row.
+    /// Creates an open account of `connection`, listed by the bank now, and journals the new row.
     pub(super) fn connected_account(
         &mut self,
         connection: ConnectionId,
         account: &NewAccount,
     ) -> Result<AccountId, StorageError> {
         self.tx.execute(
-            "INSERT INTO accounts (name, institution, last_four, provider_connection_id, provider_account)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO accounts (name, institution, last_four, provider_connection_id, provider_account, last_listed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 account.name,
                 account.institution,
                 account.last_four,
                 connection.0,
-                account.provider_account
+                account.provider_account,
+                self.now
             ],
         )?;
         let id = AccountId(self.tx.last_insert_rowid());

@@ -1897,7 +1897,7 @@ fn the_hint_of_a_removed_connection_says_what_its_purchases_and_a_new_connection
 fn the_hint_of_a_connected_account_says_that_a_removal_closes_every_account() {
     assert_eq!(
         OpError::AccountConnected.hint(),
-        "an account of a connected bank cannot be closed on its own, and its posted purchases stay counted; removing the bank is not the way to close one account: it closes all of that bank's accounts and cannot be undone"
+        "an account of a connected bank cannot be closed on its own, unless sync status shows a `not_listed_warning` for it, and its posted purchases stay counted; removing the bank is not the way to close one account: it closes all of that bank's accounts and cannot be undone"
     );
 }
 

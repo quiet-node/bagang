@@ -384,7 +384,7 @@ fn the_help_of_a_removal_and_of_closing_an_account_says_that_a_removal_cannot_be
         ),
         (
             ["account", "close"],
-            "An account of a connected bank cannot be closed on its own: removing the bank closes all its accounts and cannot be undone".to_owned(),
+            "An account of a connected bank cannot be closed on its own, unless sync-status shows a not_listed_warning for it: removing the bank closes all its accounts and cannot be undone".to_owned(),
         ),
     ] {
         let output = folders.command(&command).arg("--help").output().unwrap();

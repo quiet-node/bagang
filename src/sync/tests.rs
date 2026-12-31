@@ -3,18 +3,20 @@
 use super::{Outcome, due, next_poll_in, poll, sync, sync_and_note_consent};
 use crate::captured_log::capture;
 use crate::ops::{
-    Agent, Caller, OverviewRequest, SyncStatusRequest, accounts_and_sync_status, overview,
+    Agent, Caller, CloseAccountRequest, OpError, OverviewRequest, OwnerUndoRequest,
+    SyncStatusRequest, accounts_and_sync_status, close_account, overview, owner_undo,
 };
-use crate::plaid::tests::{Fake, Reply, fixture, page_of, serve};
+use crate::plaid::tests::{Fake, Reply, fixture, page_of, serve_polls};
 use crate::plaid::{History, Skipped};
 use crate::secret::Secret;
 use crate::storage::testing::{
     account_closed, add_account, add_connection, add_spending_category, batches, classify,
-    connection, entries, item_and_consent, links, refusals, repair_times, transactions,
+    connection, entries, item_and_consent, last_listed, links, refusals, repair_times,
+    set_last_listed, transactions,
 };
 use crate::storage::{
-    AccountId, Applied, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, NewSignIn, Opened,
-    PolledConnection, RepairEnd, SignInKind, open,
+    AccountId, Applied, BatchId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, NewSignIn,
+    Opened, PolledConnection, RepairEnd, SignInKind, open,
 };
 use jiff::Timestamp;
 use std::path::{Path, PathBuf};
@@ -89,6 +91,27 @@ impl Setup {
                 .await;
         (report, fake)
     }
+}
+
+/// The `/accounts/get` answer of the connection `item` that names `accounts`.
+fn list_of(item: &str, accounts: &[&str]) -> Reply {
+    let mut body: serde_json::Value = serde_json::from_str(&fixture("accounts_get.json")).unwrap();
+    let account = body["accounts"][0].clone();
+    body["accounts"] = accounts
+        .iter()
+        .map(|id| {
+            let mut account = account.clone();
+            account["account_id"] = (*id).into();
+            account
+        })
+        .collect();
+    body["item"]["item_id"] = item.into();
+    Reply::ok(body.to_string())
+}
+
+/// A stand-in for polls whose bank lists the setup's account.
+async fn serve(replies: Vec<Reply>) -> Fake {
+    serve_polls(list_of("item-1", &["account-checking-1"]), replies).await
 }
 
 /// The cursor each request to the stand-in sent, none for a first fetch.
@@ -712,10 +735,12 @@ async fn a_poll_syncs_every_connection_and_one_failure_never_stops_the_others() 
         [
             TOKEN,
             TOKEN,
+            TOKEN,
+            "sentinel-second-token",
             "sentinel-second-token",
             "sentinel-second-token"
         ],
-        "each connection's sync is followed by its state read"
+        "each connection's sync is followed by the reads of its state and its account list"
     );
 }
 
@@ -764,15 +789,16 @@ async fn a_retry_syncs_and_reads_the_state_of_only_the_connection_that_failed() 
             (request.path, token)
         })
         .collect();
-    let sync_and_state = |token: &str| {
-        ["/transactions/sync", "/item/get"].map(|path| (path.to_owned(), token.to_owned()))
+    let polled = |token: &str| {
+        ["/transactions/sync", "/item/get", "/accounts/get"]
+            .map(|path| (path.to_owned(), token.to_owned()))
     };
     assert_eq!(
         sent,
         [
-            sync_and_state(TOKEN),
-            sync_and_state("sentinel-second-token"),
-            sync_and_state("sentinel-second-token"),
+            polled(TOKEN),
+            polled("sentinel-second-token"),
+            polled("sentinel-second-token"),
         ]
         .concat(),
         "the healthy connection is neither synced nor read again"
@@ -825,8 +851,8 @@ async fn a_connection_waiting_for_a_repair_is_synced_again_after_4_hours() {
     }
     assert_eq!(
         fake.requests().len(),
-        4,
-        "two syncs, each with a state read"
+        6,
+        "two syncs, each with a state read and a list read"
     );
 }
 
@@ -1199,7 +1225,7 @@ async fn a_state_read_after_a_sync_that_began_before_a_repair_does_not_undo_the_
         .unwrap();
     let fake = serve(vec![page("history_complete.json"), state_needs_repair()]).await;
     sync_and_note_consent(&setup.database, &fake.client(), read, at(0)).await;
-    assert_eq!(fake.requests().len(), 2, "the state was read");
+    assert_eq!(fake.requests().len(), 3, "the state and the list were read");
     assert_eq!(
         repair_times(setup.path(), setup.connection),
         (None, Some(repaired))
@@ -1524,8 +1550,8 @@ async fn a_sync_stores_when_the_consent_ends_and_the_next_one_clears_it_when_pla
         .collect();
     assert_eq!(
         paths,
-        ["/transactions/sync", "/item/get"],
-        "one state read per sync"
+        ["/transactions/sync", "/item/get", "/accounts/get"],
+        "one state read and one list read per sync"
     );
     let (ends, warning) = consent_in_status(&setup, 0).await;
     assert_eq!(ends, "2025-12-15T00:00:00Z");
@@ -2269,7 +2295,7 @@ async fn a_sync_stores_when_plaid_last_reached_the_bank_from_the_one_state_read_
             .into_iter()
             .map(|request| request.path)
             .collect();
-        assert_eq!(paths, ["/transactions/sync", "/item/get"]);
+        assert_eq!(paths, ["/transactions/sync", "/item/get", "/accounts/get"]);
         assert_eq!(reached_in_status(&setup).await, time);
     }
 }
@@ -2399,4 +2425,455 @@ async fn a_reached_time_that_cannot_be_saved_is_logged_and_leaves_the_sync_and_t
     let log = captured.text();
     let line = "the time Plaid last reached a bank could not be recorded";
     assert!(log.contains(line), "{line} missing in: {log}");
+}
+
+/// The warning for an account that the bank's list has not named for more than 24 hours.
+const NOT_LISTED: &str = "The bank has not listed this account for more than 24 hours, so its new purchases can be missing and the totals can be too low. Say so when you give them. The account may be unticked, closed or replaced at the bank.";
+
+/// Minutes in 24 hours.
+const DAY: i64 = 24 * 60;
+
+impl Setup {
+    /// Polls once at `minute`: the bank sends `added` for the setup's account, its state is healthy and as new, and the read of its account list gets `list`. Returns the stand-in.
+    async fn list_poll(&self, added: &[(&str, &str)], list: Reply, minute: i64) -> Fake {
+        let next = format!("cursor-{minute}");
+        let replies = vec![
+            Reply::ok(page_of(added, &[], &[], &next, false)),
+            item_get_reached(at(minute).to_string()),
+        ];
+        let fake = serve_polls(list, replies).await;
+        let reports = poll(&self.database, &fake.client(), at(minute))
+            .await
+            .unwrap();
+        assert_eq!(reports.len(), 1, "at minute {minute}");
+        assert!(!reports[0].failed(), "{}", reports[0].summary());
+        fake
+    }
+
+    /// The overview's `not_updating` and the accounts of sync status, read at `minute`.
+    async fn warnings(&self, keys_stored: bool, minute: i64) -> [serde_json::Value; 2] {
+        let reader = || {
+            Caller::Agent(Agent {
+                id: KeyId(1),
+                name: "reader".to_owned(),
+                kind: KeyKind::ReadOnly,
+            })
+        };
+        let request = OverviewRequest {
+            from: "2026-12-01".parse().unwrap(),
+            to: "2026-12-31".parse().unwrap(),
+            cursor: None,
+        };
+        let read = overview(&self.database, reader(), request, keys_stored, at(minute))
+            .await
+            .unwrap();
+        let status = accounts_and_sync_status(
+            &self.database,
+            reader(),
+            SyncStatusRequest::default(),
+            keys_stored,
+            at(minute),
+        )
+        .await
+        .unwrap();
+        let read = serde_json::to_value(&read).unwrap();
+        let status = serde_json::to_value(&status).unwrap();
+        [read["not_updating"].clone(), status["accounts"].clone()]
+    }
+
+    /// The accounts the list warning names at `minute`, after a check that the overview and sync status name the same ones.
+    async fn unlisted(&self, keys_stored: bool, minute: i64) -> Vec<i64> {
+        let [overview, accounts] = self.warnings(keys_stored, minute).await;
+        let overview: Vec<_> = overview
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|notice| notice["warning"] == NOT_LISTED)
+            .map(|notice| notice["account"].as_i64().unwrap())
+            .collect();
+        let status: Vec<_> = accounts
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|account| !account["not_listed_warning"].is_null())
+            .map(|account| {
+                assert_eq!(account["not_listed_warning"], NOT_LISTED);
+                account["id"].as_i64().unwrap()
+            })
+            .collect();
+        assert_eq!(overview, status, "at minute {minute}");
+        overview
+    }
+
+    async fn close(&self, account: AccountId, minute: i64) -> Result<bool, OpError> {
+        let request = CloseAccountRequest { id: account };
+        close_account(&self.database, Caller::Owner, request, at(minute))
+            .await
+            .map(|answer| answer.closed)
+    }
+}
+
+#[tokio::test]
+async fn the_account_list_is_read_once_per_poll() {
+    let setup = setup();
+    let mut written = Vec::new();
+    for minute in [0, 4 * 60] {
+        let fake = setup
+            .list_poll(&[], list_of("item-1", &["account-checking-1"]), minute)
+            .await;
+        let asked: Vec<_> = fake
+            .requests()
+            .into_iter()
+            .map(|request| (request.path, request.body["access_token"].clone()))
+            .collect();
+        assert_eq!(
+            asked,
+            ["/transactions/sync", "/item/get", "/accounts/get"]
+                .map(|path| (path.to_owned(), TOKEN.into()))
+        );
+        assert_eq!(
+            last_listed(setup.path(), setup.account),
+            Some(at(minute).as_millisecond())
+        );
+        written.push(entries(setup.path()).len());
+    }
+    assert_eq!(written[0], written[1], "the time writes no journal entry");
+    let fake = serve(vec![]).await;
+    let reports = poll(&setup.database, &fake.client(), at(5 * 60))
+        .await
+        .unwrap();
+    assert_eq!((reports.len(), fake.requests().len()), (0, 0));
+}
+
+#[tokio::test]
+async fn an_account_the_list_has_not_named_for_24_hours_is_warned_about_and_stays_counted() {
+    let setup = setup();
+    let card = add_account(setup.path(), setup.connection, "account-card-1");
+    let both = list_of("item-1", &["account-checking-1", "account-card-1"]);
+    setup.list_poll(&[("t-1", "5.00")], both, 0).await;
+    let synced = DAY - 60;
+    setup
+        .list_poll(&[], list_of("item-1", &["account-card-1"]), synced)
+        .await;
+
+    assert_eq!(
+        setup.unlisted(true, DAY).await,
+        [0_i64; 0],
+        "exactly 24 hours"
+    );
+    assert_eq!(setup.unlisted(true, DAY + 1).await, [setup.account.0]);
+    let [notices, accounts] = setup.warnings(true, DAY + 1).await;
+    assert_eq!(
+        notices,
+        serde_json::json!([{
+            "connection": setup.connection.0,
+            "account": setup.account.0,
+            "last_ok_at": at(synced).to_string(),
+            "warning": NOT_LISTED,
+        }])
+    );
+    assert_eq!(accounts[0]["closed"], false);
+    assert_eq!(
+        accounts[0]["connection"]["not_updating_warning"],
+        serde_json::Value::Null
+    );
+    assert_eq!(accounts[1]["id"], card.0);
+    assert_eq!(accounts[1]["not_listed_warning"], serde_json::Value::Null);
+    assert_eq!(setup.counted(), [500]);
+}
+
+#[tokio::test]
+async fn an_unlisted_account_of_a_bank_that_still_loads_is_named_beside_the_load() {
+    let setup = setup();
+    set_last_listed(setup.path(), setup.account, at(0));
+    let (report, _) = setup.sync(vec![page("first_loading.json")], DAY).await;
+    assert!(!report.failed());
+    assert_eq!(setup.unlisted(true, DAY).await, [0_i64; 0]);
+    assert_eq!(setup.unlisted(true, DAY + 1).await, [setup.account.0]);
+}
+
+#[tokio::test]
+async fn the_warning_leaves_when_the_account_is_listed_again() {
+    let setup = setup();
+    let listed = || list_of("item-1", &["account-checking-1"]);
+    setup.list_poll(&[], listed(), 0).await;
+    setup.list_poll(&[], list_of("item-1", &[]), 2 * DAY).await;
+    assert_eq!(setup.unlisted(true, 2 * DAY).await, [setup.account.0]);
+    let again = 2 * DAY + 4 * 60;
+    setup.list_poll(&[], listed(), again).await;
+    assert_eq!(setup.unlisted(true, again).await, [0_i64; 0]);
+}
+
+#[tokio::test]
+async fn a_failed_list_read_changes_no_account_and_warns_after_24_hours() {
+    for list in [
+        Reply::status(500, "{\"error_code\":\"INTERNAL_SERVER_ERROR\"}"),
+        Reply::status(400, "{\"error_code\":\"NO_ACCOUNTS\"}"),
+        Reply::status(400, fixture("error_item_login_required.json")),
+        Reply::status(400, fixture("error_item_not_found.json")),
+        Reply::ok("{\"accounts\": 7}"),
+        list_of("item-of-another-connection", &["account-checking-1"]),
+    ] {
+        let setup = setup();
+        setup
+            .list_poll(
+                &[("t-1", "5.00")],
+                list_of("item-1", &["account-checking-1"]),
+                0,
+            )
+            .await;
+        let before = entries(setup.path()).len();
+        let (captured, _guard) = capture();
+        setup.list_poll(&[], list, DAY - 60).await;
+        assert_eq!(entries(setup.path()).len(), before);
+        assert_eq!(
+            last_listed(setup.path(), setup.account),
+            Some(at(0).as_millisecond())
+        );
+        let stored = connection(setup.path(), setup.connection);
+        assert_eq!(stored.last_error, None);
+        assert_eq!(repair_times(setup.path(), setup.connection), (None, None));
+        assert_eq!(setup.unlisted(true, DAY).await, [0_i64; 0]);
+        assert_eq!(setup.unlisted(true, DAY + 1).await, [setup.account.0]);
+        assert!(!account_closed(setup.path(), setup.account));
+        assert_eq!(setup.counted(), [500]);
+        let log = captured.text();
+        for hidden in [TOKEN, "account-checking-1", "item-1"] {
+            assert!(!log.contains(hidden), "{hidden} is logged: {log}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_list_is_read_also_when_the_state_cannot_be_read() {
+    let setup = setup();
+    setup
+        .poll_once(
+            vec![page("history_complete.json"), Reply::status(500, "{}")],
+            1,
+        )
+        .await;
+    assert_eq!(
+        last_listed(setup.path(), setup.account),
+        Some(at(1).as_millisecond())
+    );
+}
+
+#[tokio::test]
+async fn a_closed_account_and_a_removed_connection_are_never_warned_about() {
+    let setup = setup();
+    let card = add_account(setup.path(), setup.connection, "account-card-1");
+    for account in [setup.account, card] {
+        set_last_listed(setup.path(), account, at(0));
+    }
+    setup.list_poll(&[], list_of("item-1", &[]), 2 * DAY).await;
+    assert_eq!(
+        setup.unlisted(true, 2 * DAY).await,
+        [setup.account.0, card.0]
+    );
+    assert!(setup.close(card, 2 * DAY).await.unwrap());
+    assert_eq!(setup.unlisted(true, 2 * DAY).await, [setup.account.0]);
+    setup
+        .database
+        .remove_connection(setup.connection, at(2 * DAY))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(setup.unlisted(true, 2 * DAY).await, [0_i64; 0]);
+}
+
+/// An account is judged by a list that was read, so while its connection has a warning of its own, which says already that the bank is not read, no account of it is called unticked, closed or replaced.
+#[tokio::test]
+async fn no_account_is_warned_about_or_closed_while_its_connection_has_a_warning() {
+    let setup = setup();
+    setup
+        .list_poll(&[], list_of("item-1", &["account-checking-1"]), 0)
+        .await;
+    assert_eq!(
+        setup.unlisted(true, 3 * DAY).await,
+        [0_i64; 0],
+        "a stopped engine"
+    );
+    assert!(matches!(
+        setup.close(setup.account, 3 * DAY).await,
+        Err(OpError::AccountConnected)
+    ));
+
+    setup.list_poll(&[], list_of("item-1", &[]), 3 * DAY).await;
+    assert_eq!(setup.unlisted(true, 3 * DAY).await, [setup.account.0]);
+    assert_eq!(
+        setup.unlisted(false, 3 * DAY).await,
+        [0_i64; 0],
+        "no Plaid keys"
+    );
+    setup
+        .database
+        .record_repair_needed(setup.connection, SIGN_IN_AGAIN.to_owned(), at(3 * DAY))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(setup.unlisted(true, 3 * DAY).await, [0_i64; 0], "a repair");
+    assert!(matches!(
+        setup.close(setup.account, 3 * DAY).await,
+        Err(OpError::AccountConnected)
+    ));
+    assert!(!account_closed(setup.path(), setup.account));
+}
+
+#[tokio::test]
+async fn an_unlisted_account_can_be_closed_and_a_listed_one_cannot() {
+    let setup = setup();
+    let card = add_account(setup.path(), setup.connection, "account-card-1");
+    let both = list_of("item-1", &["account-checking-1", "account-card-1"]);
+    setup.list_poll(&[("t-1", "5.00")], both, 0).await;
+    let only_card = || list_of("item-1", &["account-card-1"]);
+    setup.list_poll(&[], only_card(), DAY - 60).await;
+    setup.list_poll(&[], only_card(), DAY + 3 * 60).await;
+    assert!(matches!(
+        setup.close(setup.account, DAY).await,
+        Err(OpError::AccountConnected)
+    ));
+
+    let now = DAY + 3 * 60;
+    assert!(matches!(
+        setup.close(card, now).await,
+        Err(OpError::AccountConnected)
+    ));
+    assert!(setup.close(setup.account, now).await.unwrap());
+    assert!(account_closed(setup.path(), setup.account));
+    assert!(!account_closed(setup.path(), card));
+    assert_eq!(setup.counted(), [500], "its purchases stay counted");
+    let last = batches(setup.path()).len();
+    assert!(
+        !setup.close(setup.account, now).await.unwrap(),
+        "a second close changes nothing"
+    );
+    assert_eq!(batches(setup.path()).len(), last);
+
+    let undo = OwnerUndoRequest {
+        batch: BatchId(entries(setup.path()).last().unwrap().batch),
+    };
+    owner_undo(&setup.database, Caller::Owner, undo, at(now))
+        .await
+        .unwrap();
+    assert!(!account_closed(setup.path(), setup.account));
+    assert_eq!(setup.unlisted(true, now).await, [setup.account.0]);
+}
+
+/// The removal of a connection writes no entry for an account that is closed already, so the undo of that close must see the removal itself: an account of a removed connection gets no purchases and is offered to a new one only while it is closed.
+#[tokio::test]
+async fn the_close_of_an_unlisted_account_is_not_undone_after_its_bank_was_removed() {
+    let setup = setup();
+    set_last_listed(setup.path(), setup.account, at(0));
+    setup
+        .list_poll(&[("t-1", "5.00")], list_of("item-1", &[]), 2 * DAY)
+        .await;
+    assert!(setup.close(setup.account, 2 * DAY).await.unwrap());
+    let undo = OwnerUndoRequest {
+        batch: BatchId(entries(setup.path()).last().unwrap().batch),
+    };
+    setup
+        .database
+        .remove_connection(setup.connection, at(2 * DAY))
+        .await
+        .unwrap()
+        .unwrap();
+    let batch = undo.batch;
+    let written = entries(setup.path()).len();
+    let refused = owner_undo(&setup.database, Caller::Owner, undo, at(2 * DAY))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "batch_not_undoable");
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "batch {} cannot be undone: it closed an account whose bank was removed since, so an open account would get no purchases; the account's posted purchases stay counted while it is closed, and to use it again, connect the bank again and say that its account is this one",
+            batch.0
+        )
+    );
+    assert_eq!(entries(setup.path()).len(), written);
+    assert!(account_closed(setup.path(), setup.account));
+    assert_eq!(setup.counted(), [500], "the refused undo loses no purchase");
+}
+
+/// A closed account that the bank lists again takes purchases again, so it is open (ADR-0013 decision 8).
+#[tokio::test]
+async fn a_closed_account_that_a_later_list_names_is_opened_again_through_the_journal() {
+    let setup = setup();
+    let listed = || list_of("item-1", &["account-checking-1"]);
+    set_last_listed(setup.path(), setup.account, at(0));
+    setup
+        .list_poll(&[("t-1", "5.00")], list_of("item-1", &[]), 2 * DAY)
+        .await;
+    assert!(setup.close(setup.account, 2 * DAY).await.unwrap());
+    let closed = entries(setup.path()).len();
+    setup
+        .list_poll(&[], list_of("item-1", &[]), 2 * DAY + 4 * 60)
+        .await;
+    assert!(account_closed(setup.path(), setup.account));
+    assert_eq!(entries(setup.path()).len(), closed);
+
+    let again = 2 * DAY + 8 * 60;
+    setup.list_poll(&[], listed(), again).await;
+    assert!(!account_closed(setup.path(), setup.account));
+    assert_eq!(setup.unlisted(true, again).await, [0_i64; 0]);
+    let written = entries(setup.path());
+    assert_eq!(written.len(), closed + 1);
+    let entry = written.last().unwrap();
+    assert_eq!(entry.record, ("account_id", setup.account.0));
+    assert_eq!(
+        (
+            entry.field.as_deref(),
+            entry.old.as_deref(),
+            entry.new.as_deref()
+        ),
+        (Some("closed"), Some("true"), Some("false"))
+    );
+    let batch = batches(setup.path()).pop().unwrap();
+    assert_eq!(
+        (batch.actor.as_str(), batch.operation.as_str()),
+        ("engine", "provider_sync")
+    );
+
+    setup.list_poll(&[], listed(), again + 4 * 60).await;
+    assert_eq!(
+        entries(setup.path()).len(),
+        closed + 1,
+        "a second list that names it changes nothing"
+    );
+    assert_eq!(setup.counted(), [500]);
+}
+
+/// A list that arrives after the owner removed the connection says nothing about the accounts stored now.
+#[tokio::test]
+async fn a_list_that_arrives_after_the_owner_removed_the_connection_opens_no_account() {
+    let setup = setup();
+    set_last_listed(setup.path(), setup.account, at(0));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let list = list_of("item-1", &["account-checking-1"]).once(&gate);
+    let fake = serve_polls(
+        list,
+        vec![page("history_complete.json"), item_get_with_consent(None)],
+    )
+    .await;
+    let client = fake.client();
+    let remove = async {
+        while fake.received() < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        setup
+            .database
+            .remove_connection(setup.connection, at(1))
+            .await
+            .unwrap()
+            .unwrap();
+        gate.notify_one();
+    };
+    let (reports, ()) = tokio::join!(poll(&setup.database, &client, at(1)), remove);
+    assert!(!reports.unwrap()[0].failed());
+    assert!(account_closed(setup.path(), setup.account));
+    assert_eq!(
+        last_listed(setup.path(), setup.account),
+        Some(at(0).as_millisecond())
+    );
 }

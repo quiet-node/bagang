@@ -20,6 +20,9 @@ const OWNER_UNDOABLE: [Operation; 3] = [
 /// Why the owner's undo refuses a batch that no record lets the owner undo.
 pub(crate) const NOT_AN_OWNER_UNDO: &str = "the owner undoes only a batch that excluded an import, closed an account, or applied an approved category change";
 
+/// Why the close of an account is not undone after its bank was removed, and what the owner can do.
+const BANK_REMOVED: &str = "it closed an account whose bank was removed since, so an open account would get no purchases; the account's posted purchases stay counted while it is closed, and to use it again, connect the bank again and say that its account is this one";
+
 /// Why the owner's undo refuses a correction of the stored account a bank's account belongs to: the same command gives the earlier account back (issue #329).
 pub(crate) const ACCOUNT_CORRECTED: &str = "a correction of a bank account is changed back with the command that made it: run bagang bank accounts <connection> again and choose the earlier account";
 
@@ -202,6 +205,14 @@ impl Journal<'_> {
             if self.changed_since(target, &flag)? {
                 undone.left.push(flag.record().0);
                 continue;
+            }
+            if let Flag::Closed(account) = flag
+                && self.bank_removed(account)?
+            {
+                return Err(StorageError::BatchNotUndoable {
+                    batch: target,
+                    reason: BANK_REMOVED,
+                });
             }
             // Read before the import is live again, because it depends on which transactions count without it.
             let mut settled = match flag {
@@ -635,6 +646,16 @@ impl Journal<'_> {
             });
         }
         Ok(flags)
+    }
+
+    /// Whether the provider connection of `account` is removed. Its removal writes no entry for an account that was closed already, so [`Self::changed_since`] does not see it.
+    fn bank_removed(&self, account: AccountId) -> Result<bool, StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM accounts JOIN provider_connections ON provider_connections.id = provider_connection_id
+                 WHERE accounts.id = ?1 AND removed_at IS NOT NULL)",
+            params![account.0],
+            |row| row.get(0),
+        )?)
     }
 
     /// Whether a batch after `target` wrote an entry on the record and field of `flag`. A value changed and changed back since still counts as changed, so a record closed again by a removed connection is never reopened.

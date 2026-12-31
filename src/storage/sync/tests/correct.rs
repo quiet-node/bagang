@@ -8,7 +8,8 @@ use proptest::{strategy::ValueTree, test_runner::TestRunner};
 use crate::storage::sync::correct::{BankAccount, Corrected, REPLACED_COMPARED, REPORTS_READ};
 
 use crate::storage::testing::{
-    account_rows, add_category, add_closed_account, earlier_connection, journal_feed, name_as,
+    account_rows, add_category, add_closed_account, earlier_connection, journal_feed, last_listed,
+    name_as,
 };
 
 use crate::storage::{
@@ -1097,6 +1098,24 @@ fn withdrawn() -> (Setup, AccountId) {
     setup.apply(update(vec![waiting], vec![], &[], "c1"), 0);
     setup.apply(update(vec![], vec![], &["waiting"], "c2"), 1);
     (setup, other)
+}
+
+#[test]
+fn an_account_that_a_correction_gives_a_feed_counts_as_listed_and_one_without_a_feed_does_not() {
+    let (setup, second, wrong) = wrong_new();
+    let (batch, joined) = setup
+        .correct(second, AGAIN, wrong, Some(setup.account))
+        .unwrap();
+    let corrected: i64 = setup
+        .raw()
+        .query_row(
+            "SELECT created_at FROM batches WHERE id = ?1",
+            [batch.unwrap().0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(last_listed(&setup.path, joined), Some(corrected));
+    assert_eq!(last_listed(&setup.path, wrong), None);
 }
 
 #[test]
