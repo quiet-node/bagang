@@ -64,7 +64,10 @@ impl Reader<'_> {
         now: Timestamp,
     ) -> Result<(Totals, Notices), StorageError> {
         let _snapshot = self.conn.unchecked_transaction()?;
-        Ok((self.overview(from, to)?, self.notices(keys_stored, now)?))
+        Ok((
+            self.overview(from, to)?,
+            self.notices(from, to, keys_stored, now)?,
+        ))
     }
 
     /// The overview's lines for the transactions posted from `from` to `to`, both included. Spending, income, transfers, and uncategorized read `counted_transactions`, and pending reads `live_pending_transactions`, both built on the one predicate (ADR-0023 decision 29). A transaction goes to a line by the kind of its category, never by the sign of its amount, so a refund reduces its category.
