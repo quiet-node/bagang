@@ -10,11 +10,13 @@ tests of a file are those that `cargo test -- --list` puts under the module path
 of the file, so a `#[path]` attribute anywhere in `src` or `tests` is refused.
 
 When no such file changed, the script ends at once. Otherwise it builds the
-tests, starts two busy loops for each CPU core, and runs the tests of each file
-in one process, one after the other, RUNS times, pinned to the first two cores
-where `taskset` exists, so that it shares those cores with the loops. Property
-tests run only PROPERTY_CASES cases each. A failure names the test and the run
-number. With --select-only, the script prints the selected files and runs
+tests, starts two busy loops for each CPU core, and runs rounds. One round runs
+the tests of each file once, in one process per file with THREADS test threads,
+pinned to the first two cores where `taskset` exists, so that it shares those
+cores with the loops. Up to RUNS rounds run, and no round starts TIME_LIMIT
+seconds or more after the first one began; fewer than RUNS rounds print a warning
+and do not fail the check. Property tests run only PROPERTY_CASES cases each. A
+failure names the test and the round, and leaves its file out of later rounds. With --select-only, the script prints the selected files and runs
 nothing, so that a caller can skip the build when there are none.
 
 Environment: CARGO names the cargo program, `cargo` by default.
@@ -33,6 +35,9 @@ import time
 from fail_before_pass import CheckError, git, say
 
 RUNS = 20
+THREADS = 8
+# The job stops after 30 minutes, and a correct change must end before that.
+TIME_LIMIT = 15 * 60
 PROPERTY_CASES = "8"
 KEYWORDS = re.compile(r"tokio::time|thread::sleep|\bInstant\b|\breqwest\b|\bTcpListener\b")
 TEST_ATTRIBUTE = re.compile(r"#\s*\[\s*(?:\w+\s*::\s*)*test\s*[(\]]")
@@ -145,8 +150,8 @@ def pinned(command):
 
 
 def run_once(target, names):
-    """Run the tests in one process, one after the other, and return (passed, output, ran)."""
-    command = [CARGO, "test", "--locked", *target, "--", "--exact", *names, "--test-threads=1", "--color", "never"]
+    """Run the tests in one process and return (passed, output, ran)."""
+    command = [CARGO, "test", "--locked", *target, "--", "--exact", *names, f"--test-threads={THREADS}", "--color", "never"]
     result = subprocess.run(
         pinned(command), capture_output=True, text=True, encoding="utf-8", errors="replace",
         env={**os.environ, "PROPTEST_CASES": PROPERTY_CASES},
@@ -155,21 +160,42 @@ def run_once(target, names):
     return result.returncode == 0, output, re.search(r"\b[1-9]\d* passed", output) is not None
 
 
-def rerun(path, target, names):
-    """Run the tests of one file RUNS times and return whether every run passed."""
-    started = time.monotonic()
-    for run in range(1, RUNS + 1):
+def run_round(number, groups):
+    """Run the tests of each file once. Return the files to leave out of later rounds, and whether all passed."""
+    done, all_passed = [], True
+    for path, (target, names) in groups.items():
+        started = time.monotonic()
         passed, output, ran = run_once(target, names)
         if not passed:
             say("| ", output)
             failed = [name for name in names if re.search(rf"^test {re.escape(name)}(?: - should panic)? \.\.\. FAILED", output, re.M)]
-            print(f"::error::{', '.join(failed) or 'A test of ' + path} failed on run {run} of {RUNS} under CPU load.")
-            return False
-        if not ran:
+            print(f"::error::{', '.join(failed) or 'A test of ' + path} failed in round {number} of {RUNS} under CPU load.")
+            done.append(path)
+            all_passed = False
+        elif not ran:
             print(f"::warning::{path}: ran no test (they may be ignored), so it is not rerun.")
-            return True
-    print(f"{path}: {RUNS} runs of {len(names)} test(s) passed under CPU load in {time.monotonic() - started:.0f} s.")
-    return True
+            done.append(path)
+        else:
+            print(f"Round {number}: {path}: {len(names)} test(s) passed in {time.monotonic() - started:.0f} s.")
+    return done, all_passed
+
+
+def rerun(groups):
+    """Run up to RUNS rounds within TIME_LIMIT and return whether every run passed."""
+    left = dict(groups)
+    rounds, all_passed = 0, True
+    started = time.monotonic()
+    while left and rounds < RUNS and (not rounds or time.monotonic() - started < TIME_LIMIT):
+        rounds += 1
+        done, passed = run_round(rounds, left)
+        all_passed = all_passed and passed
+        for path in done:
+            del left[path]
+    if left and rounds < RUNS:
+        print(f"::warning::{rounds} of {RUNS} rounds ran: no round starts after {TIME_LIMIT // 60} minutes.")
+    elif left:
+        print(f"{rounds} of {RUNS} rounds ran.")
+    return all_passed
 
 
 def main(argv):
@@ -200,12 +226,12 @@ def main(argv):
         return 2
     load = start_load()
     try:
-        passed = [rerun(path, *group) for path, group in groups.items()]
+        passed = rerun(groups)
     finally:
         for process in load:
             process.kill()
             process.wait()
-    return 0 if all(passed) else 1
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
