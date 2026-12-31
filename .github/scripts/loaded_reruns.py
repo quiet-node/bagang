@@ -6,22 +6,26 @@ Usage: loaded_reruns.py [--select-only] BASE HEAD
 A changed `.rs` file is timing sensitive when its text at HEAD, or at the merge
 base of BASE and HEAD, names `tokio::time`, `thread::sleep`, `Instant`,
 `reqwest`, or `TcpListener`, comments and strings included. No Rust is read: the
-tests of a file are those that `cargo test -- --list` puts under the module path
-of the file, so a `#[path]` attribute anywhere in `src` or `tests` is refused. A
-file that no target holds by its path, such as a helper in a folder under `tests`
-that has no `main.rs`, is named in a warning, and the tests that use it are not
-rerun. A target that `Cargo.toml` declares by hand is not read.
+tests of a file are those that the built test binaries report as written in it or
+in its module folder. A selected file with none is named in a warning. This check
+finds unstable tests; it is no defense against somebody who hides one on purpose.
+
+The listing with the file of each test is an experimental output of the test
+harness, allowed by RUSTC_BOOTSTRAP for that call alone. The compiler is pinned,
+and an upgrade that changes the output stops this check with exit code 2.
 
 When no such file changed, the script ends at once. Otherwise it builds the
 tests, starts two busy loops for each CPU core, and runs rounds. One round runs
-the tests of each file once, in one process per file with THREADS test threads,
-pinned to the first two cores where `taskset` exists, so that it shares those
-cores with the loops. Up to RUNS rounds run. No round starts when, as long as the
-longest one so far, it would end more than TIME_LIMIT seconds after the first one
-began. Fewer than RUNS rounds print a warning, and fewer than MIN_ROUNDS fail the
-check: split such a change into smaller pull requests. Property tests run only PROPERTY_CASES cases each. A
-failure names the test and the round, and leaves its file out of later rounds. With --select-only, the script prints the selected files and runs
-nothing, so that a caller can skip the build when there are none.
+the tests of each file once, in one process per file and binary with THREADS
+test threads, pinned to the first two cores where `taskset` exists, so that it
+shares those cores with the loops. Up to RUNS rounds run. No round starts when,
+as long as the longest one so far, it would end more than TIME_LIMIT seconds
+after the first one began. Fewer than RUNS rounds print a warning, and fewer
+than MIN_ROUNDS fail the check: split such a change into smaller pull requests.
+Property tests run only PROPERTY_CASES cases each. A failure names the test and
+the round, and leaves its file out of later rounds. With --select-only, the
+script prints the selected files and runs nothing, so that a caller can skip the
+build when there are none.
 
 Environment: CARGO names the cargo program, `cargo` by default.
 
@@ -29,6 +33,7 @@ Exit codes: 0 when every run passed or no file was selected, 1 when a run
 failed or fewer than MIN_ROUNDS rounds fit, 2 when the check could not run.
 """
 
+import json
 import os
 import re
 import shutil
@@ -36,7 +41,7 @@ import subprocess
 import sys
 import time
 
-from fail_before_pass import CheckError, git, say
+from fail_before_pass import BuildError, CheckError, build, git, say
 
 RUNS = 20
 # E08 failed 12 of 70 loaded runs, so 10 rounds catch such a fault in 85 of 100 cases and 20 in 98.
@@ -46,35 +51,8 @@ THREADS = 8
 TIME_LIMIT = 15 * 60
 PROPERTY_CASES = "8"
 KEYWORDS = re.compile(r"tokio::time|thread::sleep|\bInstant\b|\breqwest\b|\bTcpListener\b")
-TEST_ATTRIBUTE = re.compile(r"#\s*\[\s*(?:\w+\s*::\s*)*test\s*[(\]]")
-# A `path` attribute, also inside `cfg_attr`, with any blanks, line breaks, and comments between its parts.
-GAP = r"(?:\s|//[^\n]*\n|/\*.*?\*/)*"
-PATH_ATTRIBUTE = re.compile(rf"#{GAP}!?{GAP}\[{GAP}(?:cfg_attr\b[^\]]*?[(,]{GAP})?path{GAP}=", re.DOTALL)
-TARGET = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
-RESULT = re.compile(r"test result: \w+\. (\d+) passed; \d+ failed; (\d+) ignored")
-MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-TEST_PATH = re.compile(r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*(?:::(?:r#)?[A-Za-z_][A-Za-z0-9_]*)*")
-CARGO = os.environ.get("CARGO", "cargo")
-
-
-def target_of(path):
-    """Return the cargo target that holds the file and the start of the names of its tests, or None."""
-    parts = path[: -len(".rs")].split("/")
-    if path == "src/lib.rs":
-        target, modules = ("--lib",), []
-    elif path == "src/main.rs":
-        target, modules = ("--bins",), []
-    elif parts[0] == "src":
-        target, modules = ("--lib",), parts[1:]
-    elif parts[0] == "tests" and TARGET.fullmatch(parts[1]):
-        target, modules = ("--test", parts[1]), [] if parts[2:] == ["main"] else parts[2:]
-    else:
-        return None
-    if modules[-1:] == ["mod"]:
-        modules = modules[:-1]
-    if not all(MODULE.fullmatch(module) for module in modules):
-        return None
-    return target, "".join(module + "::" for module in modules)
+RESULT = re.compile(r"test result: \w+\. (\d+) passed")
+CHANGED_OUTPUT = "the compiler changed this experimental output"
 
 
 def changed_files(merge_base, head):
@@ -89,67 +67,65 @@ def changed_files(merge_base, head):
             yield paths[-1], None if status == "A" else paths[0]
 
 
-def refuse_path_attributes(head):
-    """Raise CheckError for a `path` attribute in `src` or `tests`, which breaks the link between a file and its module."""
-    found = subprocess.run(["git", "grep", "-lzw", "path", head, "--", "src", "tests"], capture_output=True, text=True, errors="replace")
-    if found.returncode not in (0, 1):
-        raise CheckError(f"git grep failed: {found.stderr}")
-    for name in filter(None, found.stdout.split("\0")):
-        if name.endswith(".rs") and PATH_ATTRIBUTE.search(git(".", "show", name)):
-            raise CheckError(f"write no #[path] attribute, because the tests of a file are found by its path: {name}")
-
-
 def selected_files(base, head):
-    """Return {path: (whether it holds a test, its target)} for each changed timing-sensitive file."""
+    """Return each changed timing-sensitive file."""
     merge_base = git(".", "merge-base", base, head).strip()
-    selected = {}
+    selected = []
     for path, old_path in changed_files(merge_base, head):
         source = git(".", "show", f"{head}:{path}")
         before = git(".", "show", f"{merge_base}:{old_path}") if old_path else ""
         if KEYWORDS.search(source) or KEYWORDS.search(before):
-            target = target_of(path)
-            if target is None and (path.startswith(("src/", "tests/")) or not path.isascii()):
-                raise CheckError(f"the module path of this file is not plain ASCII: {path}")
-            folder = path.rsplit("/", path.count("/") - 1)[0]
-            if path.startswith("tests/") and path.count("/") > 1 and not git(".", "ls-tree", "--name-only", head, f"{folder}/main.rs"):
-                target = None  # A helper that test targets share, such as tests/common/mod.rs.
-            selected[path] = (bool(TEST_ATTRIBUTE.search(source)), target)
-    if selected:
-        refuse_path_attributes(head)
+            selected.append(path)
     return selected
 
 
-def listed_tests(target):
-    """Return the full path of every test that `cargo test -- --list` finds in the target."""
+def listed_tests(binary):
+    """Return (name, file it is written in, whether it is ignored) for each test of the built binary."""
     result = subprocess.run(
-        [CARGO, "test", "--locked", *target, "--", "--list"], capture_output=True, text=True, encoding="utf-8", errors="replace"
+        [binary, "--list", "--format", "json", "-Z", "unstable-options"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env={**os.environ, "RUSTC_BOOTSTRAP": "1"},
     )
-    if result.returncode != 0:
-        say("| ", result.stdout + result.stderr)
-        raise RuntimeError("the tests could not be built or listed")
-    return [line[: -len(": test")] for line in result.stdout.split("\n") if line.endswith(": test")]
+    tests, total = [], None
+    try:
+        if result.returncode != 0:
+            raise ValueError
+        for line in filter(None, result.stdout.split("\n")):
+            message = json.loads(line)
+            if message["type"] == "test":
+                name, source, ignored = message["name"], message["source_path"], message["ignore"]
+                if source.startswith("/"):
+                    raise ValueError
+                tests.append((name, source, ignored))
+            elif message["event"] == "completed":
+                total = message["total"]
+        if total != len(tests):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError):
+        say("| ", result.stdout[-2000:] + result.stderr[-2000:])
+        raise RuntimeError(f"the tests could not be listed: {CHANGED_OUTPUT}") from None
+    return tests
 
 
 def tests_of(selected):
-    """Return {path: (target, names of its tests)}, and raise RuntimeError where a test could be missed."""
-    lists = {}
+    """Build the tests and return {(path, binary): names of the tests written in the file or its module folder}."""
+    binaries = build(".", None)
+    listed = {binary: listed_tests(binary) for _, binary in sorted(binaries.items())}
     groups = {}
-    for path, (holds_test, place) in selected.items():
-        names = []
-        if place:
-            target, prefix = place
-            if target not in lists:
-                lists[target] = listed_tests(target)
-            names = [name for name in lists[target] if name.startswith(prefix)]
-        if not names and holds_test:
-            raise RuntimeError(f"{path} holds a test, but the test list has none under its module path")
-        # The list comes from the change's own test binaries, and a name is printed and passed on.
-        if not all(TEST_PATH.fullmatch(name) for name in names):
-            raise RuntimeError(f"cannot read this test path of {path}; write it plainly, in ASCII")
-        if names:
-            groups[path] = (target, names)
-        else:
-            say("Holds no test: " if place else "::warning::No test target holds this file, so the tests that use it are not rerun: ", path)
+    for path in selected:
+        parent, _, name = path.rpartition("/")
+        folder = (parent if name in ("lib.rs", "main.rs", "mod.rs") else path[: -len(".rs")]) + "/"
+        found = ignored = 0
+        for binary, tests in listed.items():
+            written = [(name, skip) for name, source, skip in tests if source == path or source.startswith(folder)]
+            found += len(written)
+            names = [name for name, skip in written if not skip]
+            ignored += len(written) - len(names)
+            if names:
+                groups[path, binary] = names
+        if ignored:
+            say(f"::warning::{path}: {ignored} test(s) are ignored, so they are not rerun.")
+        if not found:
+            say("::warning::No test is written in or under this file, so nothing is rerun for it: ", path)
     return groups
 
 
@@ -167,9 +143,9 @@ def pinned(command):
     return command
 
 
-def run_once(target, names):
+def run_once(binary, names):
     """Run the tests in one process and return (passed, output)."""
-    command = [CARGO, "test", "--locked", *target, "--", "--exact", *names, f"--test-threads={THREADS}", "--color", "never"]
+    command = [binary, "--exact", *names, f"--test-threads={THREADS}", "--color", "never"]
     result = subprocess.run(
         pinned(command), capture_output=True, text=True, encoding="utf-8", errors="replace",
         env={**os.environ, "PROPTEST_CASES": PROPERTY_CASES},
@@ -181,25 +157,22 @@ def run_once(target, names):
 def run_round(number, groups):
     """Run the tests of each file once. Return the files to leave out of later rounds, and whether all passed."""
     done, all_passed = [], True
-    for path, (target, names) in groups.items():
+    for (path, binary), names in groups.items():
         started = time.monotonic()
-        passed, output = run_once(target, names)
+        passed, output = run_once(binary, names)
         if not passed:
             say("| ", output)
             failed = [name for name in names if re.search(rf"^test {re.escape(name)}(?: - should panic)? \.\.\. FAILED", output, re.M)]
-            print(f"::error::{', '.join(failed) or 'A test of ' + path} failed in round {number} of {RUNS} under CPU load.")
-            done.append(path)
+            say("::error::", f"{', '.join(failed) or 'A test of ' + path} failed in round {number} of {RUNS} under CPU load.")
+            done.append((path, binary))
             all_passed = False
             continue
         result = RESULT.search(output)
-        count, ignored = (int(result[1]), int(result[2])) if result else (0, 0)
-        if ignored and number == 1:
-            print(f"::warning::{path}: {ignored} test(s) are ignored, so they are not rerun.")
-        if not count:
-            print(f"::warning::{path}: ran no test, so it is not rerun.")
-            done.append(path)
+        if result and int(result[1]):
+            say(f"Round {number}: ", f"{path}: {result[1]} test(s) passed in {time.monotonic() - started:.0f} s.")
         else:
-            print(f"Round {number}: {path}: {count} test(s) passed in {time.monotonic() - started:.0f} s.")
+            say("::warning::", f"{path}: ran no test, so it is not rerun.")
+            done.append((path, binary))
     return done, all_passed
 
 
@@ -214,8 +187,8 @@ def rerun(groups):
         done, passed = run_round(rounds, left)
         longest = max(longest, time.monotonic() - before)
         all_passed = all_passed and passed
-        for path in done:
-            del left[path]
+        for key in done:
+            del left[key]
     minutes = TIME_LIMIT // 60
     if left and rounds < MIN_ROUNDS:
         print(f"::error::Only {rounds} of {RUNS} rounds fit in {minutes} minutes, fewer than {MIN_ROUNDS}: split the change into smaller pull requests.")
@@ -240,6 +213,9 @@ def main(argv):
         say("::error::The loaded rerun could not read the change: ", str(error), sys.stderr)
     except RuntimeError as error:
         say("::error::The loaded rerun could not run: ", str(error))
+    except BuildError as error:
+        say("| ", str(error))
+        print("::error::The loaded rerun could not build the tests.")
     except OSError as error:
         say("::error::The loaded rerun could not start a program: ", str(error), sys.stderr)
     return 2

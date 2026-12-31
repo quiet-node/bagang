@@ -26,21 +26,38 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 CHECK = Path(__file__).resolve().with_name("loaded_reruns.py")
 
-# The stand-in cargo lists the tests of the target from LISTED, appends each other run to `runs.log`, and fails on run number FAIL_AT of the process that holds the test FAIL_TEST.
+# The stand-in cargo builds nothing: it reports one stand-in test binary for each target in TESTS.
 FAKE_CARGO = """#!/usr/bin/env python3
 import json, os, sys
+if "RUSTC_BOOTSTRAP" in os.environ or "BUILD_FAILS" in os.environ:
+    sys.stderr.write("::error::forged\\n")
+    sys.exit(101)
+here = os.path.dirname(os.path.abspath(sys.argv[0]))
+for label in json.loads(os.environ["TESTS"]):
+    kind, name = label.split(":")
+    message = {"reason": "compiler-artifact", "profile": {"test": True}, "target": {"kind": [kind], "name": name}}
+    print(json.dumps({**message, "executable": os.path.join(here, label)}))
+"""
+# The stand-in test binary lists its tests of TESTS, appends each other run to `runs.log`, and fails on run number FAIL_AT of the process that holds the test FAIL_TEST.
+FAKE_BINARY = """#!/usr/bin/env python3
+import json, os, sys
+label = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
-split = args.index("--")
-target = " ".join(args[2:split])
-tail = args[split + 1:]
-if "--list" in tail:
-    if "LIST_FAILS" in os.environ:
-        print(os.environ["LIST_FAILS"])
-        sys.exit(1)
-    print("\\n".join(path + ": test" for path in json.loads(os.environ["LISTED"]).get(target, [])))
+if "--list" in args:
+    if os.environ.get("RUSTC_BOOTSTRAP") != "1" or "LIST_FAILS" in os.environ:
+        sys.stderr.write("::error::forged\\n")
+        sys.exit(101)
+    if "LIST_OUTPUT" in os.environ:
+        print(os.environ["LIST_OUTPUT"])
+        sys.exit(0)
+    tests = json.loads(os.environ["TESTS"])[label]
+    print(json.dumps({"type": "suite", "event": "discovery"}))
+    for name, source, ignore in tests:
+        print(json.dumps({"type": "test", "event": "discovered", "name": name, "ignore": ignore, "source_path": source}))
+    print(json.dumps({"type": "suite", "event": "completed", "total": len(tests)}))
     sys.exit(0)
-names = [a for a in tail[tail.index("--exact") + 1:tail.index("--color")] if a != "--test-threads=8"]
-entry = [target, names, "--test-threads=8" in tail, os.environ.get("PROPTEST_CASES")]
+names = [a for a in args[args.index("--exact") + 1:args.index("--color")] if a != "--test-threads=8"]
+entry = [label, names, "--test-threads=8" in args, os.environ.get("PROPTEST_CASES")]
 with open("runs.log", "a") as log:
     log.write(json.dumps(entry) + "\\n")
 sys.stdout.write(os.environ.get("PRINTS", ""))
@@ -73,59 +90,71 @@ BASE = {
     "tests/one.rs": "// reqwest\n" + PLAIN,
 }
 
-LISTED = {
-    "--lib": ["a::tests::waits", "a::other::tests::more", "ab::tests::not_of_a", "plain::adds", "b::t", "c::t"],
-    "--test engine": ["flows::adds", "start::adds"],
-    "--test one": ["adds"],
-    "--bins": ["starts"],
+# The tests of each binary as [name, the file it is written in, whether it is ignored].
+TESTS = {
+    "lib:demo": [
+        ["a::tests::waits", "src/a/tests.rs", False],
+        ["a::other::more", "src/a/other.rs", False],
+        ["ab::not_of_a", "src/ab.rs", False],
+        ["b::t", "src/b.rs", False],
+    ],
+    "bin:demo": [["starts", "src/main.rs", False]],
+    "test:engine": [["flows::adds", "tests/engine/flows.rs", False], ["start::adds", "tests/engine/start.rs", False]],
+    "test:one": [["adds", "tests/one.rs", False]],
 }
+# One test of the file that the stand-in compiler makes ignored.
+WITH_IGNORED = {**TESTS, "lib:demo": [["a::tests::waits", "src/a/tests.rs", False], ["a::tests::slow", "src/a/tests.rs", True]]}
+ALL_IGNORED = {**TESTS, "lib:demo": [["a::tests::slow", "src/a/tests.rs", True]]}
 
-A = ("--lib", ("a::tests::waits", "a::other::tests::more"))
-TESTS_OF_A = ("--lib", ("a::tests::waits",))
-FLOWS = ("--test engine", ("flows::adds",))
+A = ("lib:demo", ("a::tests::waits", "a::other::more"))
+TESTS_OF_A = ("lib:demo", ("a::tests::waits",))
+EVERY_SOURCE = {("lib:demo", ("a::tests::waits", "a::other::more", "ab::not_of_a", "b::t")): 20, ("bin:demo", ("starts",)): 20}
 CHANGED = TIMED.replace("(1)", "(2)")
+CHANGE = {"src/a/tests.rs": CHANGED}
+NONE_WRITTEN = "::warning::No test is written in or under this file, so nothing is rerun for it: "
 
-# Each case: name, files of the change ({path: text, or None to delete}), environment, expected exit code, processes as {(target, names): runs}, and text the output must hold.
+
+def listed(*tests):
+    """Return the environment in which the library binary prints these lines as its test list."""
+    return {"LIST_OUTPUT": "\n".join(json.dumps(line) for line in tests)}
+
+
+COMPLETED = {"type": "suite", "event": "completed", "total": 1}
+CHANGED_OUTPUT = "the compiler changed this experimental output"
+
+# Each case: name, files of the change ({path: text, or None to delete}), environment, expected exit code, processes as {(binary, names): runs}, and text the output must hold.
 CASES = [
     ("no change reruns nothing", {}, {}, 0, {}, "Nothing to rerun"),
-    ("a changed test file reruns its module", {"src/a/tests.rs": CHANGED}, {}, 0, {TESTS_OF_A: 20}, "20 of 20 rounds"),
-    ("a changed file reruns everything under its module", {"src/a.rs": "// Instant\nmod tests;\n"}, {}, 0, {A: 20}, "Round 20: src/a.rs: 2 test(s) passed in "),
+    ("a changed test file reruns its tests", CHANGE, {}, 0, {TESTS_OF_A: 20}, "20 of 20 rounds"),
+    ("a changed file reruns the tests of its module folder", {"src/a.rs": "// Instant\nmod tests;\n"}, {}, 0, {A: 20}, "Round 20: src/a.rs: 2 test(s) passed in "),
     ("a mod.rs stands for its directory", {"src/a/mod.rs": "// thread::sleep\n"}, {}, 0, {A: 20}, "passed"),
-    ("a file under tests picks its binary and module", {"tests/engine/flows.rs": "use std::time::Instant;\n" + PLAIN + "\n"}, {}, 0, {FLOWS: 20}, "passed"),
-    ("the main file of a test binary picks the whole binary", {"tests/engine/main.rs": "// TcpListener\n"}, {}, 0, {("--test engine", tuple(LISTED["--test engine"])): 20}, "passed"),
-    ("a single test file picks its binary", {"tests/one.rs": "// reqwest!\n" + PLAIN}, {}, 0, {("--test one", ("adds",)): 20}, "passed"),
-    ("the crate root picks the whole library", {"src/lib.rs": "// Instant\n"}, {}, 0, {("--lib", tuple(LISTED["--lib"])): 20}, "passed"),
+    ("the crate root reruns every test under src", {"src/lib.rs": "// Instant\n"}, {}, 0, EVERY_SOURCE, "passed"),
+    ("a file under tests reruns its tests", {"tests/engine/flows.rs": "use std::time::Instant;\n" + PLAIN + "\n"}, {}, 0, {("test:engine", ("flows::adds",)): 20}, "passed"),
+    ("the main file of a test binary reruns its folder", {"tests/engine/main.rs": "// TcpListener\n"}, {}, 0, {("test:engine", ("flows::adds", "start::adds")): 20}, "passed"),
+    ("a single test file reruns its tests", {"tests/one.rs": "// reqwest!\n" + PLAIN}, {}, 0, {("test:one", ("adds",)): 20}, "passed"),
     ("a file that names no keyword is not selected", {"src/plain.rs": PLAIN + "\n// more\n"}, {}, 0, {}, "Nothing to rerun"),
     ("a removed keyword still selects", {"src/a/tests.rs": PLAIN}, {}, 0, {TESTS_OF_A: 20}, "passed"),
-    ("a renamed file is read under its old name", {"src/a/tests.rs": None, "src/b.rs": TIMED.replace("tokio::time::sleep", "pause")}, {}, 0, {("--lib", ("b::t",)): 20}, "passed"),
+    ("a renamed file is read under its old name", {"src/a/tests.rs": None, "src/b.rs": TIMED.replace("tokio::time::sleep", "pause")}, {}, 0, {("lib:demo", ("b::t",)): 20}, "passed"),
     ("a deleted file is not selected", {"src/a/tests.rs": None}, {}, 0, {}, "Nothing to rerun"),
-    ("a selected file without a test says so", {"src/c/helpers.rs": "// Instant\n"}, {}, 0, {}, "Holds no test: src/c/helpers.rs"),
-    ("a file whose tests are not listed is refused", {"src/d.rs": "// Instant\n" + PLAIN}, {}, 2, {}, "src/d.rs holds a test"),
-    ("a file that lost its tests to no list is fine", {"src/plain.rs": None, "src/e.rs": "// Instant\n"}, {}, 0, {}, "Holds no test: src/e.rs"),
-    ("a test outside src and tests is refused", {"build.rs": "// Instant\n" + PLAIN}, {}, 2, {}, "build.rs holds a test"),
-    ("a path attribute is refused", {"src/a/tests.rs": CHANGED, "src/f.rs": '#[path = "g.rs"]\nmod f;\n'}, {}, 2, {}, "#[path]"),
-    ("a path attribute inside cfg_attr is refused", {"src/a/tests.rs": CHANGED, "src/f.rs": '#[cfg_attr(unix, path = "g.rs")]\nmod f;\n'}, {}, 2, {}, "#[path]"),
-    ("a module name that is not ASCII is refused", {"src/n\u00e9.rs": "// Instant\n"}, {}, 2, {}, "not plain ASCII"),
-    ("a listed line that is no test path is refused", {"src/a/tests.rs": CHANGED}, {"LISTED": json.dumps({"--lib": ["a::tests::::error::forged"]})}, 2, {}, "cannot read this test path"),
-    ("a failed test list stops the check", {"src/a/tests.rs": CHANGED}, {"LIST_FAILS": "::error::forged"}, 2, {}, "| ::error::forged"),
-    ("a failure names the test and the run", {"src/a/tests.rs": CHANGED}, {"FAIL_TEST": "a::tests::waits", "FAIL_AT": "7"}, 1, {TESTS_OF_A: 7}, "a::tests::waits failed in round 7 of 20"),
-    ("what a failing test prints starts no GitHub command", {"src/a/tests.rs": CHANGED}, {"FAIL_TEST": "a::tests::waits", "FAIL_AT": "1", "PRINTS": "::error::forged\r::error::again\n"}, 1, {TESTS_OF_A: 1}, "| ::error::forged\n| ::error::again"),
-    ("the binary's main file picks the binaries", {"src/main.rs": "// Instant\n"}, {}, 0, {("--bins", ("starts",)): 20}, "passed"),
-    ("a failing should_panic test is named", {"src/a/tests.rs": CHANGED}, {"FAIL_TEST": "a::tests::waits", "FAIL_AT": "1", "SUFFIX": " - should panic"}, 1, {TESTS_OF_A: 1}, "::error::a::tests::waits failed"),
-    ("an ignored test is named as not rerun", {"src/a.rs": "// Instant\nmod tests;\n"}, {"RESULT": "1 passed; 0 failed; 1 ignored"}, 0, {A: 20}, "::warning::src/a.rs: 1 test(s) are ignored"),
-    ("a helper of tests alone passes with a warning", {"tests/common/mod.rs": "// Instant\n"}, {}, 0, {}, "::warning::No test target holds this file, so the tests that use it are not rerun: tests/common/mod.rs"),
-    ("a helper does not stop the rerun of a timing file", {"tests/common/mod.rs": "// Instant\n", "src/a/tests.rs": CHANGED}, {}, 0, {TESTS_OF_A: 20}, "are not rerun: tests/common/mod.rs"),
-    ("a file under src/bin has no target", {"src/bin/tool.rs": "// Instant\n"}, {}, 0, {}, "Holds no test: src/bin/tool.rs"),
-    ("a path attribute under tests is refused", {"src/a/tests.rs": CHANGED, "tests/engine/g.rs": '#[path = "h.rs"]\nmod g;\n'}, {}, 2, {}, "#[path]"),
-    ("an inner path attribute is refused", {"src/a/tests.rs": CHANGED, "src/f.rs": '#![path = "g.rs"]\n'}, {}, 2, {}, "#[path]"),
-    ("a path attribute over several lines is refused", {"src/a/tests.rs": CHANGED, "src/f.rs": '#[\n    path\n    = "g.rs"\n]\nmod f;\n'}, {}, 2, {}, "#[path]"),
-    ("a path attribute with comments is refused", {"src/a/tests.rs": CHANGED, "src/f.rs": '#/* a */[ // b\n path /* c */ = "g.rs"]\nmod f;\n'}, {}, 2, {}, "#[path]"),
-    ("a plain variable called path is no attribute", {"src/a/tests.rs": CHANGED, "src/f.rs": 'fn f() {\n    let path = "g.rs";\n}\n'}, {}, 0, {TESTS_OF_A: 20}, "passed"),
-    ("a module name with a dash is refused", {"src/a-b.rs": "// Instant\n"}, {}, 2, {}, "not plain ASCII"),
-    ("a name that is not ASCII outside src and tests is refused", {"n\u00e9.rs": "// Instant\n"}, {}, 2, {}, "not plain ASCII"),
+    ("a helper of tests passes with a warning", {"tests/common/mod.rs": "// Instant\n" + PLAIN}, {}, 0, {}, NONE_WRITTEN + "tests/common/mod.rs"),
+    ("a helper does not stop the rerun of a timing file", {"tests/common/mod.rs": "// Instant\n", **CHANGE}, {}, 0, {TESTS_OF_A: 20}, NONE_WRITTEN + "tests/common/mod.rs"),
+    ("a failure names the test and the round", CHANGE, {"FAIL_TEST": "a::tests::waits", "FAIL_AT": "7"}, 1, {TESTS_OF_A: 7}, "::error::a::tests::waits failed in round 7 of 20"),
+    ("a failing should_panic test is named", CHANGE, {"FAIL_TEST": "a::tests::waits", "FAIL_AT": "1", "SUFFIX": " - should panic"}, 1, {TESTS_OF_A: 1}, "::error::a::tests::waits failed"),
+    ("what a failing test prints starts no GitHub command", CHANGE, {"FAIL_TEST": "a::tests::waits", "FAIL_AT": "1", "PRINTS": "::error::forged\r::error::again\n"}, 1, {TESTS_OF_A: 1}, "| ::error::forged\n| ::error::again"),
+    ("an ignored test is named as not rerun", CHANGE, {"TESTS": json.dumps(WITH_IGNORED)}, 0, {TESTS_OF_A: 20}, "::warning::src/a/tests.rs: 1 test(s) are ignored"),
+    ("tests that are all ignored are not rerun", CHANGE, {"TESTS": json.dumps(ALL_IGNORED)}, 0, {}, "1 test(s) are ignored"),
+    ("the round line counts the tests that passed", {"src/a.rs": "// Instant\nmod tests;\n"}, {"RESULT": "1 passed; 0 failed; 1 ignored"}, 0, {A: 20}, "Round 1: src/a.rs: 1 test(s) passed"),
+    ("a process that ran no test is not rerun", CHANGE, {"RESULT": "0 passed; 0 failed; 1 ignored"}, 0, {TESTS_OF_A: 1}, "ran no test"),
     ("an added line that looks like a file header hides nothing", {"src/a/tests.rs": TIMED + "/*\n++ /dev/null\n*/\n"}, {}, 0, {TESTS_OF_A: 20}, "passed"),
-    ("an attribute that turns diffs off hides nothing", {"src/a/tests.rs": CHANGED, ".gitattributes": "*.rs -diff\n"}, {}, 0, {TESTS_OF_A: 20}, "passed"),
-    ("tests that are all ignored are not rerun", {"src/a/tests.rs": CHANGED}, {"RESULT": "0 passed; 0 failed; 1 ignored"}, 0, {TESTS_OF_A: 1}, "ran no test"),
+    ("an attribute that turns diffs off hides nothing", {**CHANGE, ".gitattributes": "*.rs -diff\n"}, {}, 0, {TESTS_OF_A: 20}, "passed"),
+    ("a failed build stops the check", CHANGE, {"BUILD_FAILS": "1"}, 2, {}, "| ::error::forged"),
+    ("a failed test list stops the check", CHANGE, {"LIST_FAILS": "1"}, 2, {}, CHANGED_OUTPUT),
+    ("a list that is no JSON stops the check", CHANGE, {"LIST_OUTPUT": "a::tests::waits: test"}, 2, {}, CHANGED_OUTPUT),
+    ("a test without its file stops the check", CHANGE, listed({"type": "test", "event": "discovered", "name": "t", "ignore": False}, COMPLETED), 2, {}, CHANGED_OUTPUT),
+    ("an absolute file path stops the check", CHANGE, listed({"type": "test", "event": "discovered", "name": "t", "ignore": False, "source_path": "/x/src/a.rs"}, COMPLETED), 2, {}, CHANGED_OUTPUT),
+    ("a list with fewer tests than it counts stops the check", CHANGE, listed(COMPLETED), 2, {}, CHANGED_OUTPUT),
+    ("a list that does not end stops the check", CHANGE, listed({"type": "suite", "event": "discovery"}), 2, {}, CHANGED_OUTPUT),
+    ("a missing cargo program is no failed run", CHANGE, {"CARGO": "/nonexistent/cargo"}, 2, {}, "could not start"),
 ]
 
 
@@ -149,6 +178,10 @@ def run_case(files, environment, base="main", flags=(), path=None):
         cargo = Path(folder, "cargo")
         cargo.write_text(FAKE_CARGO)
         cargo.chmod(cargo.stat().st_mode | stat.S_IXUSR)
+        for label in TESTS:
+            binary = Path(folder, label)
+            binary.write_text(FAKE_BINARY)
+            binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
         repo = Path(folder, "repo")
         repo.mkdir()
         git(repo, "init", "--initial-branch=main")
@@ -165,7 +198,7 @@ def run_case(files, environment, base="main", flags=(), path=None):
         result = subprocess.run(
             [sys.executable, "-B", str(CHECK), *flags, base, "change"],
             cwd=repo, capture_output=True, text=True, encoding="utf-8",
-            env={**os.environ, "CARGO": str(cargo), "LISTED": json.dumps(LISTED), **environment},
+            env={**os.environ, "CARGO": str(cargo), "TESTS": json.dumps(TESTS), **environment},
         )
         log = repo / "runs.log"
         entries = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -177,15 +210,15 @@ def run_timed(seconds, failing=""):
     clock = [0.0]
     started = []
 
-    def run_once(target, names):
+    def run_once(binary, names):
         clock[0] += seconds
         started.append(names[0])
         result = f"test {names[0]} ... FAILED\n" if names[0] in failing else "test result: ok. 1 passed; 0 failed; 0 ignored\n"
         return names[0] not in failing, result
 
     check = importlib.import_module("loaded_reruns")
-    check.selected_files = lambda base, head: {"src/a.rs": None, "src/b.rs": None}
-    check.tests_of = lambda selected: {"src/a.rs": (("--lib",), ["a::t"]), "src/b.rs": (("--lib",), ["b::t"])}
+    check.selected_files = lambda base, head: ["src/a.rs", "src/b.rs"]
+    check.tests_of = lambda selected: {("src/a.rs", "lib"): ["a::t"], ("src/b.rs", "lib"): ["b::t"]}
     check.start_load = lambda: []
     check.run_once = run_once
     check.time = types.SimpleNamespace(monotonic=lambda: clock[0])
@@ -205,25 +238,21 @@ def main():
 
     for name, files, environment, expected, processes, text in CASES:
         code, out, err, entries = run_case(files, environment)
-        runs = Counter((target, tuple(names)) for target, names, _, _ in entries)
+        runs = Counter((binary, tuple(names)) for binary, names, _, _ in entries)
         report(name, expected, code, out + err, code == expected and runs == processes and text in out + err)
         if entries:
             report(f"{name}: eight threads and few property cases", True, entries[0][2:], out, entries[0][2:] == [True, "8"])
-    code, out, err, entries = run_case({"src/a/tests.rs": CHANGED}, {}, flags=("--select-only",))
+    code, out, err, entries = run_case(CHANGE, {}, flags=("--select-only",))
     report("select-only prints the files and runs nothing", 0, code, out + err, code == 0 and out == "selected: src/a/tests.rs\n" and not entries)
-    code, out, err, _ = run_case({"src/n\u00e9.rs": "// Instant\n"}, {}, flags=("--select-only",))
-    report("a refused selection says why on standard error", 2, code, out + err, code == 2 and "not plain ASCII" in err)
     for flags in (("--select-only",), ()):
         code, out, err, _ = run_case({"::error::x.rs": "// Instant\n"}, {}, flags=flags)
-        forged = [line for line in (out + err).splitlines() if line.startswith("::") and not line.startswith("::warning::No test target")]
+        forged = [line for line in (out + err).splitlines() if line.startswith("::") and not line.startswith(NONE_WRITTEN)]
         report(f"a file name starts no GitHub command {flags}", 0, code, out + err, code == 0 and not forged and "x.rs" in out)
-    for folder in ("::error::forged", "-x", "a*"):
-        for flags in (("--select-only",), ()):
-            code, out, err, entries = run_case({f"tests/{folder}/main.rs": "// Instant\n"}, {}, flags=flags)
-            forged = [line for line in (out + err).splitlines() if line.startswith("::") and not line.startswith("::error::The loaded rerun")]
-            report(f"a folder under tests named {folder} is refused {flags}", 2, code, out + err, code == 2 and not forged and not entries)
-    code, out, err, _ = run_case({"src/a/tests.rs": CHANGED}, {"CARGO": "/nonexistent/cargo"})
-    report("a missing cargo program is no failed run", 2, code, out + err, code == 2 and "could not start" in out + err and "failed in round" not in out + err)
+    name = "a\n::error::forged"
+    forged_name = {**TESTS, "lib:demo": [[name, "src/a/tests.rs", False]]}
+    code, out, err, _ = run_case(CHANGE, {"TESTS": json.dumps(forged_name), "FAIL_TEST": name, "FAIL_AT": "1"})
+    lines = [line for line in (out + err).splitlines() if line.startswith("::error::forged")]
+    report("a test name starts no GitHub command", 1, code, out + err, code == 1 and not lines)
     broken = '#!/bin/sh\nfor a in "$@"; do [ "$a" = merge-base ] && { echo fatal >&2; echo "::error::forged" >&2; exit 128; }; done\nexec {} "$@"\n'
     with tempfile.TemporaryDirectory() as folder:
         stand_in = Path(folder, "git")
