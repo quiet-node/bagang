@@ -2804,7 +2804,7 @@ impl Setup {
 #[tokio::test]
 async fn a_second_sign_in_is_refused_at_a_bank_whose_connection_was_stored_without_its_identifier()
 {
-    // A connection that waits for a repair is polled only every 4 hours, so no poll would name its bank before this sign-in.
+    // A connection that waits for a repair is polled only every 4 hours, so the repair case covers a sign-in that comes before its next poll.
     for repair in [false, true] {
         let setup = setup();
         let first = setup.unnamed_connection();
