@@ -72,7 +72,7 @@ fn running(bank: ConnectionId) -> serde_json::Value {
     serde_json::json!({
         "connection": bank.0,
         "last_sync_failed": false,
-        "warning": "This bank is still sending its history, so the totals can still be too low. Say so when you give them.",
+        "warning": "This bank is still sending its history, so the totals can still be too low or too high. Say so when you give them.",
     })
 }
 
@@ -81,7 +81,7 @@ fn failed(bank: ConnectionId) -> serde_json::Value {
     serde_json::json!({
         "connection": bank.0,
         "last_sync_failed": true,
-        "warning": "This bank has not sent its whole history and its last sync failed, so the totals can be too low until a sync succeeds and the history is complete. Say so when you give them. Accounts and sync status shows the error.",
+        "warning": "This bank has not sent its whole history and its last sync failed, so the totals can be too low or too high until a sync succeeds and the history is complete. Say so when you give them. Accounts and sync status shows the error.",
     })
 }
 

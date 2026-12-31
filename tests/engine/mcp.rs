@@ -911,7 +911,7 @@ fn a_read_only_key_reads_the_overview_and_a_sorter_is_refused() {
     let description = tool["description"].as_str().unwrap();
     for words in [
         "`still_loading`",
-        "while it is not empty the totals can still be too low, so always pass that on with the totals.",
+        "while it is not empty the totals can still be too low or too high, so always pass that on with the totals.",
         "`not_updating`",
         "Plaid itself has not reached the bank in the last 48 hours",
         "While it is not empty the totals can be too low, so always pass that on with the totals too.",

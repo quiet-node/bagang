@@ -50,7 +50,7 @@ pub(crate) struct RemovableConnection {
     pub(crate) removed: bool,
 }
 
-/// A connection that is not removed and whose provider has not yet sent the whole history, so totals can be too low (ADR-0004 decision 8).
+/// A connection that is not removed and whose provider has not yet sent the whole history, so totals can be too low or too high (ADR-0004 decision 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct LoadingConnection {
     pub(crate) connection: ConnectionId,
@@ -80,10 +80,10 @@ pub(crate) struct Notices {
 }
 
 /// The warning for a load that still runs.
-const LOADING: &str = "This bank is still sending its history, so the totals can still be too low. Say so when you give them.";
+const LOADING: &str = "This bank is still sending its history, so the totals can still be too low or too high. Say so when you give them.";
 
 /// The warning for a load whose last sync failed.
-const LOAD_FAILED: &str = "This bank has not sent its whole history and its last sync failed, so the totals can be too low until a sync succeeds and the history is complete. Say so when you give them. Accounts and sync status shows the error.";
+const LOAD_FAILED: &str = "This bank has not sent its whole history and its last sync failed, so the totals can be too low or too high until a sync succeeds and the history is complete. Say so when you give them. Accounts and sync status shows the error.";
 
 /// The warning for a connection while no Plaid keys are stored.
 const NO_KEYS: &str = "No Plaid keys are stored, so this bank is not read and the totals can be too low. Say so when you give them. The owner stores the keys with bagang bank keys.";

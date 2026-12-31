@@ -189,7 +189,7 @@ You see one long line. For each account it holds a part like this one:
 |---|---|
 | `id` | The number of the connection. Step 8 needs it. It is not the account's own `id`. |
 | `last_ok_at` | When the bank was last read. `null` means not yet. |
-| `initial_import_running` | `true` while older purchases are still coming in. Totals can be too low until it is `false`. |
+| `initial_import_running` | `true` while older purchases are still coming in. Totals can be too low or too high until it is `false`. |
 | `error` | Why the last read failed or that the bank wants you to sign in again, or `null`. The engine tries again by itself after 15 minutes, or after 4 hours while `needs_repair` is `true`. |
 | `needs_repair` | `true` means the bank wants you to sign in again: see step 8. |
 | `provider_reached_at` | When Plaid last reached the bank, whether or not there was anything new. `null` means Plaid has not said, so it is not known. |
@@ -232,7 +232,7 @@ You see your newest purchases, at most 50, each with its date, its `amount` in c
 bagang overview --from 2026-12-01 --to 2026-12-31
 ```
 
-These totals can be too low while `still_loading` or `not_updating` names a bank, and too low or too high while `refused` counts bank transactions that Bagang refused. The `warning` there says why. Purchases that are not in US dollars are never counted.
+These totals can be too low or too high while `still_loading` names a bank or `refused` counts bank transactions that Bagang refused, and too low while `not_updating` names a bank. The `warning` there says why. Purchases that are not in US dollars are never counted.
 
 To set up your agent, see [For agents](#for-agents). `bagang key list` lists the keys without showing them, and `bagang key remove 1` stops the key with the `id` 1. A restore on a new machine can make a removed key work again: see [Restore a backup](docs/owner-guide.md#restore-a-backup).
 
