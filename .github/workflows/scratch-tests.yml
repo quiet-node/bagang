@@ -1,6 +1,6 @@
 name: Scratch tests
 
-# Runs chosen unit tests on a pushed commit plus a patch, for a developer or a reviewer who does not want to compile on their own machine. It is started by hand only, is no required check and judges no pull request. THE LOG OF A RUN IS PUBLIC, the patch included in what the tests print: never a real name, key or bank datum.
+# Runs chosen unit tests or engine tests on a pushed commit plus a patch, for a developer or a reviewer who does not want to compile on their own machine. It is started by hand only, is no required check and judges no pull request. THE LOG OF A RUN IS PUBLIC, the patch included in what the tests print: never a real name, key or bank datum.
 run-name: scratch tests ${{ inputs.token }}
 
 on:
@@ -18,6 +18,14 @@ on:
         description: Test name parts, separated by spaces
         required: true
         type: string
+      suite:
+        description: lib for the unit tests, engine for the tests in tests/engine
+        required: false
+        type: choice
+        options:
+          - lib
+          - engine
+        default: lib
       token:
         description: Letters and digits by which the caller finds its run
         required: true
@@ -76,11 +84,17 @@ jobs:
         shell: bash
         env:
           FILTERS: ${{ inputs.filters }}
+          SUITE: ${{ inputs.suite }}
         run: |
+          case "$SUITE" in
+            lib) tests=(--lib) ;;
+            engine) tests=(--test engine) ;;
+            *) echo "::error::suite is neither lib nor engine"; exit 1 ;;
+          esac
           read -ra names <<< "$FILTERS"
           log="$RUNNER_TEMP/scratch.log"
           rc=0
-          cargo test --locked --lib -- --color never "${names[@]}" 2>&1 | tee "$log" || rc=$?
+          cargo test --locked "${tests[@]}" -- --color never "${names[@]}" 2>&1 | tee "$log" || rc=$?
           ran="$(awk '/^test result:/ {n += $4 + $6} END {print n + 0}' "$log")"
           if [ "$rc" -ne 0 ]; then
             result=failed
