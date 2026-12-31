@@ -8,7 +8,8 @@ use proptest::{strategy::ValueTree, test_runner::TestRunner};
 use crate::storage::sync::correct::{BankAccount, Corrected, REPLACED_COMPARED, REPORTS_READ};
 
 use crate::storage::testing::{
-    account_rows, add_category, add_closed_account, earlier_connection, journal_feed, name_as,
+    account_rows, add_category, add_closed_account, earlier_connection, journal_feed, list_times,
+    name_as, set_left_out,
 };
 
 use crate::storage::{
@@ -1097,6 +1098,21 @@ fn withdrawn() -> (Setup, AccountId) {
     setup.apply(update(vec![waiting], vec![], &[], "c1"), 0);
     setup.apply(update(vec![], vec![], &["waiting"], "c2"), 1);
     (setup, other)
+}
+
+/// The lists said nothing yet about the feed that an account gets, or gives up, in a correction.
+#[test]
+fn a_correction_clears_since_when_the_lists_leave_out_its_accounts() {
+    let (setup, second, wrong) = wrong_new();
+    for account in [wrong, setup.account] {
+        set_left_out(&setup.path, second, account, now(0), now(3 * 24 * 60));
+    }
+    let (_, joined) = setup
+        .correct(second, AGAIN, wrong, Some(setup.account))
+        .unwrap();
+    for account in [joined, wrong] {
+        assert_eq!(list_times(&setup.path, account).0, None);
+    }
 }
 
 #[test]
@@ -11102,5 +11118,37 @@ fn the_check_of_a_correction_finds_a_category_that_was_there_already() {
 
         let case = (alone, brought, undone);
         assert_eq!(empty, [found, 0], "{case:?}");
+    }
+}
+
+/// A correction of a closed account writes no entry on its closing, so the undo of the close must see that the feed moved away: opened again, the account would get no purchases and no warning (ADR-0024 decision 13).
+#[test]
+fn the_close_of_an_account_is_not_undone_after_a_correction_moved_its_feed_away() {
+    for removed in [false, true] {
+        let (setup, second, wrong) = wrong_new();
+        set_left_out(&setup.path, second, wrong, now(-2 * 24 * 60), now(0));
+        let (closed, _) = setup
+            .owner(Operation::CloseAccount, move |journal| {
+                journal.close_account(wrong, true)
+            })
+            .unwrap();
+        if removed {
+            setup.remove(second, 3);
+        }
+        setup
+            .correct(second, AGAIN, wrong, Some(setup.account))
+            .unwrap();
+        let (feeds, total) = (setup.feeds(), setup.total());
+        assert_eq!(feeds[1], (true, None, None), "removed: {removed}");
+        let error = setup
+            .owner(Operation::Undo, move |journal| {
+                journal.owner_undo(closed.unwrap())
+            })
+            .unwrap_err();
+        let StorageError::BatchNotUndoable { reason, .. } = error else {
+            panic!("the account has no bank any more: {error:?}");
+        };
+        assert!(reason.contains("a correction moved the bank's account away"));
+        assert_eq!((setup.feeds(), setup.total()), (feeds, total));
     }
 }

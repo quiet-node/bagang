@@ -83,7 +83,7 @@ impl Setup {
     fn close(&self, account: AccountId) {
         self.database
             .write(owner(Operation::CloseAccount), Mode::Save, move |journal| {
-                journal.close_account(account)
+                journal.close_account(account, true)
             })
             .blocking_recv()
             .unwrap()

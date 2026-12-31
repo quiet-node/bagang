@@ -14,7 +14,7 @@ Plaid is the service that reads your bank for Bagang, and the Sandbox is its pra
 
 **Two limits hold for a real bank with `v0.0.4`:**
 
-- **Connect one bank, once, with every account you want counted.** You choose the accounts when you sign in. The purchases of an account you leave out, or open later, are missing from the totals. The same can happen when the bank replaces an account or a card with a new one. When the bank sends such purchases, `bagang sync-status --owner` counts them under `refused`, with the reason `unknown_account`. `v0.0.4` cannot add them afterwards.
+- **Connect one bank, once, with every account you want counted.** You choose the accounts when you sign in. The purchases of an account you leave out, or open later, are missing from the totals. The same can happen when the bank replaces an account or a card with a new one. When the bank sends such purchases, `bagang sync-status --owner` counts them under `refused`, with the reason `unknown_account`. `v0.0.4` cannot add them afterwards. In versions after `v0.0.4`, an account that you connected and that the bank's lists have left out for more than 24 hours gets a `not_listed_warning`, unless its connection has a `not_updating_warning`.
 - **Do not remove that bank and connect it again.** Totals can then be too high or too low. When the bank stops working, [repair](#8-repair-or-remove-a-connection) it and leave every account ticked: that is safe.
 
 The reason for both: Bagang cannot yet decide in every case which of your accounts a bank's account is ([#375](https://github.com/quiet-node/bagang/issues/375)). From `v0.0.4` on, `bagang bank accounts` [shows that decision and corrects a wrong one](#8-repair-or-remove-a-connection). The two limits stay all the same.
@@ -189,11 +189,12 @@ You see one long line. For each account it holds a part like this one:
 |---|---|
 | `id` | The number of the connection. Step 8 needs it. It is not the account's own `id`. |
 | `last_ok_at` | When the bank was last read. `null` means not yet. |
-| `initial_import_running` | `true` while older purchases are still coming in. Totals can be too low until it is `false`. |
+| `initial_import_running` | `true` while older purchases are still coming in. Totals can be too low or too high until it is `false`. |
 | `error` | Why the last read failed or that the bank wants you to sign in again, or `null`. The engine tries again by itself after 15 minutes, or after 4 hours while `needs_repair` is `true`. |
 | `needs_repair` | `true` means the bank wants you to sign in again: see step 8. |
 | `provider_reached_at` | When Plaid last reached the bank, whether or not there was anything new. `null` means Plaid has not said, so it is not known. |
-| `not_updating_warning` | Why the data can be old, or `null`: no Plaid keys are stored, the bank needs a new sign-in, no read has worked in the last 24 hours, or Plaid itself has not reached the bank in the last 48 hours. Totals can then be too low. |
+| `not_updating_warning` | Why the data can be old, or `null`: no Plaid keys are stored, the bank needs a new sign-in, no read has worked in the last 24 hours, or Plaid itself has not reached the bank in the last 48 hours. Totals can then be too low, or, while older purchases are still coming in, too low or too high. |
+| `not_listed_warning` | In versions after `v0.0.4`, and beside the account's own `id`, not in `connection`: a warning that the bank's lists have left this account out for more than 24 hours, or `null`. Its new purchases and refunds can be missing, and totals can be too low or too high. While the connection has a `not_updating_warning`, it is `null`, because the list itself can then be old. See [What sync-status shows](docs/owner-guide.md#what-sync-status-shows). |
 
 After the first import, the engine reads the bank about every 4 hours. The other fields are in [What sync-status shows](docs/owner-guide.md#what-sync-status-shows).
 
@@ -232,7 +233,7 @@ You see your newest purchases, at most 50, each with its date, its `amount` in c
 bagang overview --from 2026-12-01 --to 2026-12-31
 ```
 
-These totals can be too low while `still_loading` or `not_updating` names a bank, and too low or too high while `refused` counts bank transactions that Bagang refused. The `warning` there says why. Purchases that are not in US dollars are never counted.
+These totals can be too low or too high while `still_loading` names a bank, `not_updating` names an account, or `refused` counts bank transactions that Bagang refused, and too low while `not_updating` names a bank. The `warning` there says why. Purchases that are not in US dollars are in no total: `refused` counts them with the reason `not_usd` when they were posted in the period or their date is not known. When a purchase was taken in as US dollars and the bank changes its currency later, its earlier amount is still counted, and `refused` counts it in the period of that amount too.
 
 To set up your agent, see [For agents](#for-agents). `bagang key list` lists the keys without showing them, and `bagang key remove 1` stops the key with the `id` 1. A restore on a new machine can make a removed key work again: see [Restore a backup](docs/owner-guide.md#restore-a-backup).
 

@@ -1048,3 +1048,60 @@ async fn an_answer_refused_for_a_connected_bank_removes_the_second_connection_wi
         assert_eq!(asked[2].body["access_token"], "sentinel-second-token");
     }
 }
+
+/// The owner's command closes an account of a connected bank that its lists have left out for more than 24 hours, and not while no Plaid keys are stored, because the status then names no such account (ADR-0024 decision 13).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_route_closes_an_unlisted_account_only_while_plaid_keys_are_stored() {
+    use crate::plaid::Bank;
+    use crate::plaid::tests::serve;
+    use crate::sign_in::SignIns;
+    use crate::storage::{self, Opened, testing};
+    use std::sync::Arc;
+    use tokio::io::AsyncReadExt;
+
+    let fake = serve(vec![]).await;
+    for (client, status, answer) in [
+        (Some(fake.client()), "200", "\"closed\":true"),
+        (None, "409", "\"account_connected\""),
+    ] {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join(DATABASE_FILE);
+        let Opened::Ready(database) = storage::open(&path).unwrap() else {
+            panic!("a new database is never newer");
+        };
+        let database = Arc::new(database);
+        let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
+        let account = testing::add_account(&path, connection, "account-1");
+        let now = jiff::Timestamp::now();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE provider_connections SET history_complete = 1, last_ok_at = ?1",
+                [now.as_millisecond()],
+            )
+            .unwrap();
+        let since = now - jiff::SignedDuration::from_hours(25);
+        testing::set_left_out(&path, connection, account, since, now);
+        let bank = Arc::new(Bank::new(client));
+        let sign_ins = Arc::new(SignIns::new(
+            Arc::clone(&database),
+            Arc::clone(&bank),
+            std::time::Duration::from_secs(60),
+        ));
+        let (address, serving) = owner_server(&database, data.path(), &bank, &sign_ins).await;
+        let body = serde_json::json!({ "id": account }).to_string();
+        let mut stream = sent(address, "/owner/close_account", &body).await;
+        let mut response = Vec::new();
+        // The server keeps the connection open, and the answer ends with its JSON object.
+        while !response.ends_with(b"}") {
+            assert_ne!(stream.read_buf(&mut response).await.unwrap(), 0);
+        }
+        let response = String::from_utf8(response).unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")) && response.contains(answer),
+            "{response}"
+        );
+        assert_eq!(testing::account_closed(&path, account), status == "200");
+        serving.abort();
+    }
+}

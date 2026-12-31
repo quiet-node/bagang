@@ -72,7 +72,7 @@ fn running(bank: ConnectionId) -> serde_json::Value {
     serde_json::json!({
         "connection": bank.0,
         "last_sync_failed": false,
-        "warning": "This bank is still sending its history, so the totals can still be too low. Say so when you give them.",
+        "warning": "This bank is still sending its history, so the totals can still be too low or too high. Say so when you give them.",
     })
 }
 
@@ -81,7 +81,7 @@ fn failed(bank: ConnectionId) -> serde_json::Value {
     serde_json::json!({
         "connection": bank.0,
         "last_sync_failed": true,
-        "warning": "This bank has not sent its whole history and its last sync failed, so the totals can be too low until a sync succeeds and the history is complete. Say so when you give them. Accounts and sync status shows the error.",
+        "warning": "This bank has not sent its whole history and its last sync failed, so the totals can be too low or too high until a sync succeeds and the history is complete. Say so when you give them. Accounts and sync status shows the error.",
     })
 }
 
@@ -89,7 +89,18 @@ const NO_KEYS: &str = "No Plaid keys are stored, so this bank is not read and th
 const SIGN_IN: &str = "This bank needs the owner to sign in again, so it is tried only every 4 hours and the totals can be too low. Say so when you give them. The owner signs in again with bagang bank repair and the number of the connection.";
 const OLD: &str = "This bank has had no successful sync in the last 24 hours, so the totals can be too low. Say so when you give them. Accounts and sync status shows any error.";
 const NOT_REACHED: &str = "Plaid has reported no successful update from this bank in the last 48 hours, so the totals can be too low even when the syncs with Plaid succeed. Say so when you give them.";
-const STOPPED: [&str; 4] = [NO_KEYS, SIGN_IN, OLD, NOT_REACHED];
+const LOADING_NO_KEYS: &str = "No Plaid keys are stored, so this bank is not read and the totals can be too low or too high. Say so when you give them. The owner stores the keys with bagang bank keys.";
+const LOADING_SIGN_IN: &str = "This bank needs the owner to sign in again, so it is tried only every 4 hours and the totals can be too low or too high. Say so when you give them. The owner signs in again with bagang bank repair and the number of the connection.";
+const LOADING_OLD: &str = "This bank has had no successful sync in the last 24 hours, so the totals can be too low or too high. Say so when you give them. Accounts and sync status shows any error.";
+const STOPPED: [&str; 7] = [
+    NO_KEYS,
+    SIGN_IN,
+    OLD,
+    NOT_REACHED,
+    LOADING_NO_KEYS,
+    LOADING_SIGN_IN,
+    LOADING_OLD,
+];
 
 /// The notice for a bank that has its whole history, last synced at `last_ok_at`, and is not read as planned.
 fn stopped(bank: ConnectionId, last_ok_at: jiff::Timestamp, warning: &str) -> serde_json::Value {
@@ -349,7 +360,7 @@ impl Setup {
         self.read(march(None)).await
     }
 
-    /// The answer to `request` as an agent receives it, after a check that sync status lists the same refused transactions.
+    /// The answer to `request` as an agent receives it, after a check that sync status lists the same refused transactions, but for those not in US dollars: of these the overview counts by date, and never more than sync status does.
     async fn read(&self, request: OverviewRequest) -> serde_json::Value {
         let read = overview(
             &self.database,
@@ -371,7 +382,22 @@ impl Setup {
         .await
         .unwrap();
         let status = serde_json::to_value(&status).unwrap();
-        assert_eq!(read["refused"], status["refused"]);
+        let split = |answer: &serde_json::Value| -> (Vec<_>, Vec<_>) {
+            let refused = answer["refused"].as_array().unwrap().iter().cloned();
+            refused.partition(|count| count["reason"] == "not_usd")
+        };
+        let (foreign, others) = split(&read);
+        let (all_foreign, all_others) = split(&status);
+        assert_eq!(others, all_others);
+        for mut listed in foreign {
+            let all = all_foreign
+                .iter()
+                .find(|all| all["connection"] == listed["connection"])
+                .unwrap();
+            assert!(listed["count"].as_u64() <= all["count"].as_u64());
+            listed["count"] = all["count"].clone();
+            assert_eq!(&listed, all);
+        }
         read
     }
 
@@ -623,12 +649,39 @@ async fn a_load_whose_last_sync_failed_is_told_apart_until_a_sync_succeeds() {
 }
 
 #[tokio::test]
+async fn both_notices_of_an_incomplete_history_say_the_totals_can_be_too_low_or_too_high() {
+    let setup = setup();
+    let running = setup.still_loading().await;
+    setup.fail(setup.bank).await;
+    let failed = setup.still_loading().await;
+
+    for notice in [running, failed] {
+        let warning = notice[0]["warning"].as_str().unwrap();
+        assert!(warning.contains("too low or too high"), "{warning}");
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_load_says_the_totals_can_be_too_low_or_too_high() {
+    let setup = setup();
+    let [old, _] = setup.notices(true, at(25)).await;
+    setup.need_sign_in(setup.bank).await;
+    let [sign_in, _] = setup.notices(true, at(26)).await;
+    let [no_keys, _] = setup.notices(false, at(26)).await;
+
+    for notice in [old, sign_in, no_keys] {
+        let warning = notice[0]["warning"].as_str().unwrap();
+        assert!(warning.contains("too low or too high"), "{warning}");
+    }
+}
+
+#[tokio::test]
 async fn a_load_stopped_by_an_expired_sign_in_runs_again_after_the_repair() {
     let setup = setup();
     setup.need_sign_in(setup.bank).await;
     assert_eq!(
         setup.still_loading().await,
-        serde_json::json!([stuck(setup.bank, true, SIGN_IN)])
+        serde_json::json!([stuck(setup.bank, true, LOADING_SIGN_IN)])
     );
     setup.sign_in_again(setup.bank).await;
     assert_eq!(
@@ -816,7 +869,7 @@ async fn while_no_keys_are_stored_every_live_bank_is_named_at_once() {
     assert_eq!(
         setup.notices(false, at(1)).await,
         [
-            serde_json::json!([stuck(loading, false, NO_KEYS)]),
+            serde_json::json!([stuck(loading, false, LOADING_NO_KEYS)]),
             serde_json::json!([
                 stopped(setup.bank, at(1), NO_KEYS),
                 stopped(second, at(1), NO_KEYS)
@@ -882,7 +935,7 @@ async fn a_load_that_is_stuck_says_why_in_the_one_notice_it_has() {
     assert_eq!(
         setup.notices(true, at(25)).await,
         [
-            serde_json::json!([stuck(setup.bank, false, OLD)]),
+            serde_json::json!([stuck(setup.bank, false, LOADING_OLD)]),
             none.clone()
         ],
         "25 hours after the connect, before the first sync"
@@ -904,7 +957,7 @@ async fn a_load_that_is_stuck_says_why_in_the_one_notice_it_has() {
     assert_eq!(
         setup.notices(true, at(26)).await,
         [
-            serde_json::json!([stuck(setup.bank, true, OLD)]),
+            serde_json::json!([stuck(setup.bank, true, LOADING_OLD)]),
             none.clone()
         ],
         "25 hours after a sync, and a failure since"
@@ -913,13 +966,16 @@ async fn a_load_that_is_stuck_says_why_in_the_one_notice_it_has() {
     assert_eq!(
         setup.notices(true, at(26)).await,
         [
-            serde_json::json!([stuck(setup.bank, true, SIGN_IN)]),
+            serde_json::json!([stuck(setup.bank, true, LOADING_SIGN_IN)]),
             none.clone()
         ]
     );
     assert_eq!(
         setup.notices(false, at(26)).await,
-        [serde_json::json!([stuck(setup.bank, true, NO_KEYS)]), none]
+        [
+            serde_json::json!([stuck(setup.bank, true, LOADING_NO_KEYS)]),
+            none
+        ]
     );
 }
 
@@ -1175,6 +1231,205 @@ async fn every_page_and_every_period_lists_the_refused_transactions() {
             serde_json::json!([refused_entry(setup.bank, "unreadable", 1)])
         );
     }
+}
+
+/// A hotel bill in euros is in no total of any period. The overview counts it only where its posted date is in the period or not known, while a refusal for another reason is counted in every period (ADR-0025 decision 27).
+#[tokio::test]
+async fn the_overview_counts_a_skipped_currency_only_in_its_period_or_without_a_date() {
+    let setup = setup();
+    setup
+        .sync(
+            setup.bank,
+            "item-1",
+            vec![purchase("t-1", 2000)],
+            History::Complete,
+        )
+        .await;
+    let before = setup.march().await;
+    let foreign = |id: &str, day: Option<&str>| Refusal {
+        account_id: None,
+        amount_text: None,
+        date: day.map(|day| day.parse().unwrap()),
+        ..refusal(id, Refused::NotUsd)
+    };
+    let refused = vec![
+        foreign("f-1", Some("2026-02-28")),
+        foreign("f-2", Some("2026-03-01")),
+        foreign("f-3", Some("2026-03-31")),
+        foreign("f-4", Some("2026-04-01")),
+        foreign("f-5", Some("2026-04-02")),
+        foreign("f-6", None),
+        refusal("r-1", Refused::Unreadable),
+    ];
+    setup
+        .sync_refusing(setup.bank, "item-1", Vec::new(), &[], refused)
+        .await;
+    let listed = |count: u64| {
+        serde_json::json!([
+            {
+                "connection": setup.bank.0,
+                "reason": "not_usd",
+                "count": count,
+                "warning": "These bank transactions are not in US dollars, so Bagang does not take them in and no total includes them. Say so when you give the totals. If one was taken in as US dollars before, that earlier amount is still counted. One leaves this count when the bank removes it or sends it in US dollars. For a removed connection it stays, and a new connection may have sent the same transaction again.",
+            },
+            refused_entry(setup.bank, "unreadable", 1),
+        ])
+    };
+    let mut march = setup.march().await;
+    assert_eq!(march["refused"], listed(3));
+    march["refused"] = before["refused"].clone();
+    assert_eq!(march, before, "no total changes");
+    for (from, to, count) in [
+        ("2026-04-01", "2026-04-01", 2),
+        ("2020-01-01", "2020-12-31", 1),
+        ("2026-01-01", "2026-12-31", 6),
+    ] {
+        let read = setup
+            .read(OverviewRequest {
+                from: from.parse().unwrap(),
+                to: to.parse().unwrap(),
+                cursor: None,
+            })
+            .await;
+        assert_eq!(read["refused"], listed(count), "{from} to {to}");
+    }
+}
+
+/// A purchase that the bank changes to another currency keeps its earlier amount in the totals. The overview then counts it in the period of the stored purchase as well as in the period of the bank's new date, and in no other one (ADR-0025 decision 27).
+#[tokio::test]
+async fn a_counted_purchase_changed_to_another_currency_is_listed_where_its_amount_is_counted() {
+    let setup = setup();
+    let other = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    let stored = vec![purchase("t-1", 2000), purchase("t-2", 500)];
+    setup
+        .sync(setup.bank, "item-1", stored, History::Complete)
+        .await;
+    let foreign = |id: &str| Refusal {
+        account_id: None,
+        amount_text: None,
+        date: Some("2026-04-02".parse().unwrap()),
+        ..refusal(id, Refused::NotUsd)
+    };
+    let unreadable_amount = refusal("t-2", Refused::MoreThanTwoDecimals);
+    setup
+        .sync_refusing(
+            setup.bank,
+            "item-1",
+            Vec::new(),
+            &[],
+            vec![unreadable_amount],
+        )
+        .await;
+    let refused = vec![foreign("t-1"), foreign("t-2"), foreign("f-1")];
+    setup
+        .sync_refusing(setup.bank, "item-1", Vec::new(), &[], refused)
+        .await;
+    setup
+        .sync_refusing(other, "item-2", Vec::new(), &[], vec![foreign("t-1")])
+        .await;
+    let march = setup.march().await;
+    assert_eq!(march["uncategorized"]["total"], 2500);
+    let counts = |read: &serde_json::Value| -> Vec<_> {
+        let refused = read["refused"].as_array().unwrap().iter();
+        refused
+            .map(|entry| {
+                assert_eq!(entry["reason"], "not_usd");
+                (entry["connection"].clone(), entry["count"].clone())
+            })
+            .collect()
+    };
+    let bank =
+        |bank: ConnectionId, count: u64| (serde_json::json!(bank.0), serde_json::json!(count));
+    assert_eq!(counts(&march), [bank(setup.bank, 2)]);
+    for (from, to, listed) in [
+        (
+            "2026-04-01",
+            "2026-04-30",
+            vec![bank(setup.bank, 3), bank(other, 1)],
+        ),
+        ("2026-05-01", "2026-05-31", vec![]),
+    ] {
+        let read = setup
+            .read(OverviewRequest {
+                from: from.parse().unwrap(),
+                to: to.parse().unwrap(),
+                cursor: None,
+            })
+            .await;
+        assert_eq!(counts(&read), listed, "{from} to {to}");
+    }
+}
+
+/// Removing a bank ends the link of its pending purchase, so no total holds the earlier amount any more, and the period of that amount no longer lists the copy in another currency.
+#[tokio::test]
+async fn a_changed_currency_is_not_listed_where_its_earlier_amount_is_no_longer_counted() {
+    let setup = setup();
+    let pending = Transaction {
+        pending: true,
+        ..purchase("t-1", 2000)
+    };
+    setup
+        .sync(setup.bank, "item-1", vec![pending], History::Complete)
+        .await;
+    let foreign = Refusal {
+        account_id: None,
+        amount_text: None,
+        date: Some("2026-04-02".parse().unwrap()),
+        ..refusal("t-1", Refused::NotUsd)
+    };
+    setup
+        .sync_refusing(setup.bank, "item-1", Vec::new(), &[], vec![foreign])
+        .await;
+    let march = setup.march().await;
+    assert_eq!(march["pending"]["total"], 2000);
+    assert_eq!(march["refused"][0]["count"], 1);
+    setup.remove(setup.bank).await;
+    let march = setup.march().await;
+    assert_eq!(march["pending"]["total"], 0);
+    assert_eq!(march["refused"], serde_json::json!([]));
+    let april = setup
+        .read(OverviewRequest {
+            from: "2026-04-01".parse().unwrap(),
+            to: "2026-04-30".parse().unwrap(),
+            cursor: None,
+        })
+        .await;
+    assert_eq!(april["refused"][0]["count"], 1);
+}
+
+/// The purchases of a removed bank stay counted, so its transactions in another currency stay listed. The bank connected again sends them once more, and nothing proves that they are the same ones, so each connection lists its own: one warning too many, never one too few (ADR-0023 decision 25).
+#[tokio::test]
+async fn a_skipped_currency_of_a_removed_bank_stays_listed_beside_the_one_sent_after_a_reconnect() {
+    let setup = setup();
+    let foreign = |id: &str| Refusal {
+        account_id: None,
+        amount_text: None,
+        ..refusal(id, Refused::NotUsd)
+    };
+    setup
+        .sync_refusing(
+            setup.bank,
+            "item-1",
+            Vec::new(),
+            &[],
+            vec![foreign("old-1")],
+        )
+        .await;
+    setup.remove(setup.bank).await;
+    let again = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    setup
+        .sync_refusing(again, "item-2", Vec::new(), &[], vec![foreign("new-1")])
+        .await;
+    let march = setup.march().await;
+    let listed: Vec<_> = march["refused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| (&entry["connection"], &entry["reason"], &entry["count"]))
+        .collect();
+    let (old, new) = (serde_json::json!(setup.bank.0), serde_json::json!(again.0));
+    let (reason, one) = (serde_json::json!("not_usd"), serde_json::json!(1));
+    assert_eq!(listed, [(&old, &reason, &one), (&new, &reason, &one)]);
 }
 
 #[tokio::test]

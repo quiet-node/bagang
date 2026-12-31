@@ -255,6 +255,45 @@ pub(crate) fn add_account(
     super::AccountId(conn.last_insert_rowid())
 }
 
+/// Stores that the lists of `connection` have left out `account` since `since`, and that the newest one came at `answered`.
+pub(crate) fn set_left_out(
+    path: &Path,
+    connection: super::ConnectionId,
+    account: super::AccountId,
+    since: jiff::Timestamp,
+    answered: jiff::Timestamp,
+) {
+    let conn = Connection::open(path).unwrap();
+    for (update, at, id) in [
+        (
+            "UPDATE accounts SET unlisted_since = ?1 WHERE id = ?2",
+            since,
+            account.0,
+        ),
+        (
+            "UPDATE provider_connections SET list_answered_at = ?1 WHERE id = ?2",
+            answered,
+            connection.0,
+        ),
+    ] {
+        assert_eq!(conn.execute(update, [at.as_millisecond(), id]).unwrap(), 1);
+    }
+}
+
+/// Since when the lists of its bank leave out `account`, and when the newest list came, in milliseconds since the Unix epoch.
+pub(crate) fn list_times(path: &Path, account: super::AccountId) -> (Option<i64>, Option<i64>) {
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT unlisted_since, list_answered_at FROM accounts
+             LEFT JOIN provider_connections ON provider_connections.id = provider_connection_id
+             WHERE accounts.id = ?1",
+            [account.0],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
 /// Adds a closed account named `name` of `institution` ending in `last_four`, with no connection, as a removed connection or an owner's close leaves one.
 pub(crate) fn add_closed_account(
     path: &Path,

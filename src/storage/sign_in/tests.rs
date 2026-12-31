@@ -5,7 +5,8 @@ use super::{
 use crate::plaid::Environment;
 use crate::secret::Secret;
 use crate::storage::testing::{
-    StoredBatch, add_connection, batches, entries, journal_feed, repair_times, stored_token,
+    StoredBatch, add_connection, batches, entries, journal_feed, list_times, repair_times,
+    stored_token,
 };
 use crate::storage::{
     AccountId, ConnectionId, DATABASE_FILE, Database, Opened, StorageError, open,
@@ -448,6 +449,9 @@ fn a_closed_account_the_owner_names_is_reopened_and_joined_to_the_new_connection
         )
         .unwrap();
     assert_eq!(connected.accounts, [from_removed, unjoined]);
+    for account in [from_removed, unjoined] {
+        assert_eq!(list_times(&setup.path, account), (None, None));
+    }
     let connection = connected.connection.0;
     assert_eq!(
         setup.account_row(from_removed),

@@ -173,6 +173,8 @@ If it did not work, find your case below. **"The same command"** is `bagang bank
 
 `bagang sync-status --owner` needs no key. An agent reads the same with `bagang sync-status` and a `read-only` or `full` key. It lists 50 accounts at a time.
 
+Each account has `latest_posted_date`: the newest posted date among its counted transactions, or `null` when it has none. A pending transaction does not set it. Compare it with what your bank's app shows: an old date can mean that purchases are missing, or only that the account had none.
+
 Besides the fields in [step 5](../README.md#5-watch-the-first-sync), each `connection` has:
 
 | Field | What it means |
@@ -181,10 +183,14 @@ Besides the fields in [step 5](../README.md#5-watch-the-first-sync), each `conne
 | `consent_warning` | A warning in words, from 14 days before that end. Repair the connection before then. |
 | `removed_at` | When the connection ended, or `null`. Either you removed it, or Plaid no longer knows it. The bank is then no longer read. |
 
+In versions after `v0.0.4`, each account also has `not_listed_warning`. It is `null`, or a warning that the bank's lists have left this account out for more than 24 hours. Its new purchases and refunds can then be missing, and the totals can be too low or too high. While the connection has a `not_updating_warning`, this field is `null`, because the list itself can then be old. The account may be unticked, closed, or replaced at the bank. What Bagang already has stays counted. The warning goes away by itself when the bank lists the account again.
+
+If you no longer use that account, close it in Bagang: `bagang account close <account>`, with the account's own `id`. Its purchases stay counted. If the bank lists it again later, Bagang opens it again.
+
 After the accounts you see:
 
 - `backups`: the last backup that worked, and the last one that failed.
-- `refused`: transactions from the bank that Bagang could not take in. Each, also a refund or a deposit, can be missing from the totals or counted with an earlier amount and date, so totals can be too low or too high. Normally this list is empty. Purchases that are not in US dollars are left out too, and are not listed here.
+- `refused`: transactions from the bank that Bagang could not take in. Each, also a refund or a deposit, can be missing from the totals or counted with an earlier amount and date, so totals can be too low or too high. Normally this list is empty. The reason `not_usd` counts transactions that are not in US dollars, or that the bank sent without a currency code. No total includes them, except for the earlier amount of one that was taken in as US dollars before. An entry of a bank you removed stays in this list, and after you connect that bank again it may have sent the same transaction once more.
 
 **When a bank is read:** within about a minute after you connect it, every 2 minutes while its older purchases come in, and then about every 4 hours. After a failure, that bank alone is tried again after 15 minutes. A bank that needs a repair is tried again every 4 hours, in case the sign-in works again without a repair, for example after you signed in again in another app.
 
@@ -192,7 +198,7 @@ After the accounts you see:
 
 **With `v0.0.5`, do this only with the practice bank, not with a real one:** see [Status](../README.md#status).
 
-A repair cannot add an account yet ([#328](https://github.com/quiet-node/bagang/issues/328)). Do not connect the bank a second time. The way today is to remove the connection and connect again.
+A repair cannot add an account yet ([#643](https://github.com/quiet-node/bagang/issues/643)). Do not connect the bank a second time. The way today is to remove the connection and connect again.
 
 **Read this first.** The removal cannot be undone. Purchases can count twice in the cases named below.
 

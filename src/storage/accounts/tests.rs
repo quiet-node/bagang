@@ -46,7 +46,7 @@ fn close(conn: &mut Connection, id: AccountId) -> Result<bool, StorageError> {
         conn,
         &batch(Operation::CloseAccount),
         Mode::Save,
-        |journal| journal.close_account(id),
+        |journal| journal.close_account(id, true),
     )
     .map(|(_, closed)| closed)
 }
@@ -229,7 +229,7 @@ fn an_account_the_owner_closed_keeps_its_transactions_counted() {
     remove_connection_only(&path, connection.0);
     database
         .write(batch(Operation::CloseAccount), Mode::Save, move |journal| {
-            journal.close_account(account)
+            journal.close_account(account, true)
         })
         .blocking_recv()
         .unwrap()
@@ -262,7 +262,7 @@ fn accounts_list_in_the_order_made_from_the_cursor_closed_ones_included() {
     }
     database
         .write(batch(Operation::CloseAccount), Mode::Save, |journal| {
-            journal.close_account(AccountId(2))
+            journal.close_account(AccountId(2), true)
         })
         .blocking_recv()
         .unwrap()
@@ -381,7 +381,7 @@ proptest! {
                         Step::Create(name) => {
                             journal.create_account(&format!("Account {name}"))?;
                         }
-                        Step::Close(id) => match journal.close_account(AccountId(i64::from(*id))) {
+                        Step::Close(id) => match journal.close_account(AccountId(i64::from(*id)), true) {
                             Ok(_) | Err(StorageError::AccountNotFound) => {}
                             Err(error) => return Err(error),
                         },

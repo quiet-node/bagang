@@ -727,6 +727,86 @@ fn a_later_update_resolves_a_refusal_by_the_bank_s_latest_word() {
     );
 }
 
+/// An update that sends the transaction `id` in another currency, as the client reads it.
+fn foreign(id: &str, cursor: &str) -> Changes {
+    let mut changes = update(vec![], vec![], &[], cursor);
+    changes.refused = vec![Refusal {
+        account_id: None,
+        amount_text: None,
+        ..refusal(Some(id), Refused::NotUsd)
+    }];
+    changes
+}
+
+/// A transaction not in US dollars is kept as one open refusal, however often the bank sends it. The update's count of refusals leaves it out, as the client counts it as skipped.
+#[test]
+fn a_skipped_currency_sent_again_is_counted_once() {
+    let setup = setup();
+    for (minute, cursor) in (0..).zip(["c1", "c2"]) {
+        let applied = setup.apply(foreign("t-1", cursor), minute);
+        assert_eq!((applied.added, applied.refused), (0, 0));
+        assert!(applied.batch.is_some());
+    }
+    assert_eq!(
+        refusal_states(&setup),
+        [
+            state_of(Some("t-1"), "not_usd", Some("refused_again")),
+            state_of(Some("t-1"), "not_usd", None),
+        ]
+    );
+    let kept = refusals(path(&setup)).remove(1);
+    assert_eq!(kept.posted_date.as_deref(), Some("2026-12-01"));
+    assert_eq!((kept.account, kept.amount_text), (None, None));
+    assert!(transactions(path(&setup)).is_empty());
+    // One entry for each refusal and one for the resolution of the first.
+    assert_eq!(entries(path(&setup)).len(), 3);
+}
+
+#[test]
+fn a_skipped_currency_withdrawn_leaves_the_count() {
+    let setup = setup();
+    setup.apply(foreign("t-1", "c1"), 0);
+    setup.apply(update(vec![], vec![], &["t-1"], "c2"), 1);
+    assert_eq!(
+        refusal_states(&setup),
+        [state_of(Some("t-1"), "not_usd", Some("removed"))]
+    );
+}
+
+#[test]
+fn a_skipped_currency_sent_in_us_dollars_is_counted_and_leaves_the_refusals() {
+    let setup = setup();
+    setup.apply(foreign("t-1", "c1"), 0);
+    let dollars = posted("t-1", 8000, "2026-12-01", "HOTEL");
+    let applied = setup.apply(update(vec![], vec![dollars], &[], "c2"), 1);
+    assert_eq!(applied.added, 1);
+    let stored = transactions(path(&setup));
+    assert_eq!(stored.len(), 1);
+    assert_eq!((stored[0].amount, stored[0].counted), (8000, true));
+    assert_eq!(
+        refusal_states(&setup),
+        [state_of(Some("t-1"), "not_usd", Some("readable"))]
+    );
+}
+
+/// The bank's new currency changes no stored fact: the purchase stays counted with its amount in US dollars, and the refusal beside it says so.
+#[test]
+fn a_stored_purchase_changed_to_another_currency_keeps_its_amount_and_is_counted_as_skipped() {
+    let setup = setup();
+    let dollars = posted("t-1", 8000, "2026-12-01", "HOTEL");
+    setup.apply(update(vec![dollars], vec![], &[], "c1"), 0);
+    let before = transactions(path(&setup));
+    setup.apply(foreign("t-1", "c2"), 1);
+    let after = transactions(path(&setup));
+    assert_eq!(after.len(), 1);
+    assert_eq!((after[0].amount, after[0].counted), (8000, true));
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!(
+        refusal_states(&setup),
+        [state_of(Some("t-1"), "not_usd", None)]
+    );
+}
+
 /// An update that only refuses writes a batch for its refusals; an update that resolves nothing and refuses nothing writes none.
 #[test]
 fn an_update_that_only_refuses_still_writes_its_batch() {
@@ -4786,6 +4866,20 @@ impl Sender {
         .map(|count| conn.query_row(count, [], |row| row.get(0)).unwrap())
     }
 
+    /// The journal entries of what ended a report, in order: the link of the report, and the old and the new value.
+    fn journaled_endings(&self) -> Vec<(i64, Option<String>, Option<String>)> {
+        self.setup
+            .raw()
+            .prepare(
+                "SELECT transaction_link_id, old_value, new_value FROM journal_entries WHERE field = 'ended_by' ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
     /// Applies one update of the live feed, on one page, or on two of which the second one withdraws.
     fn send_on(&mut self, pages: usize, sent: &[(&str, i64)], withdrawn: &[&str]) {
         if pages == 1 {
@@ -5463,20 +5557,7 @@ fn a_withdrawal_stores_what_ended_each_report_and_the_return_empties_it() {
     assert_eq!(ended.len(), 2, "{links:?}");
     assert!(ended.contains(&(withdrawn, withdrawn)), "{ended:?}");
     assert!(ended.iter().all(|(_, by)| *by == withdrawn), "{ended:?}");
-    let journaled = |sender: &Sender| -> Vec<(i64, Option<String>, Option<String>)> {
-        let conn = sender.setup.raw();
-        let mut statement = conn
-            .prepare(
-                "SELECT transaction_link_id, old_value, new_value FROM journal_entries WHERE field = 'ended_by' ORDER BY id",
-            )
-            .unwrap();
-        statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
-    };
-    let mut stored = journaled(&sender);
+    let mut stored = sender.journaled_endings();
     stored.sort_unstable();
     let by = Some(withdrawn.to_string());
     let expected: Vec<_> = ended
@@ -5491,7 +5572,7 @@ fn a_withdrawal_stores_what_ended_each_report_and_the_return_empties_it() {
         endings(path(&sender.setup)),
         other.copied().collect::<Vec<_>>()
     );
-    assert_eq!(journaled(&sender)[2..], [(withdrawn, by, None)]);
+    assert_eq!(sender.journaled_endings()[2..], [(withdrawn, by, None)]);
 }
 
 /// The bank withdraws `c` and `a`, an earlier name of it, in one update. The list has no order that means anything, so `c` comes back with `a` whichever stands first, also when it was withdrawn and sent again before.
@@ -5503,6 +5584,138 @@ fn two_names_withdrawn_in_one_update_end_together_in_either_order() {
             &format!("a, b | NEW | c | x c | c | {withdrawn} | c"),
             &[2, 2, 1, 2, 1, 2],
         );
+    }
+}
+
+/// `a` is taken for a new name of `b`, and its withdrawal ends both. The next update sends `a` again and withdraws the earlier name itself, so only the other reports that ended with `a` come back (issue #562). The same update a second time changes nothing, and `b` stays withdrawn when `a` is withdrawn and sent once more.
+#[test]
+fn an_earlier_name_that_the_update_withdraws_stays_withdrawn_when_a_later_one_comes_back() {
+    for (before, update, counted, live) in [
+        (
+            "b, d | NEW | a | x a",
+            "a, x b",
+            1,
+            &["account-1-0 d", "account-1-1 a"][..],
+        ),
+        ("b | NEW | a | x a", "a, x b", 1, &["account-1-1 a"]),
+        // The bank had withdrawn `b` before, together with `a`.
+        (
+            "b, d | NEW | a | x b, x a",
+            "a, x b",
+            1,
+            &["account-1-0 d", "account-1-1 a"],
+        ),
+        // The two words come on two pages of one update.
+        (
+            "b, d | NEW | a | x a",
+            "a & x b",
+            1,
+            &["account-1-0 d", "account-1-1 a"],
+        ),
+        (
+            "b, d | NEW | a | x a",
+            "x b & a",
+            1,
+            &["account-1-0 d", "account-1-1 a"],
+        ),
+        // Two feeds reported `b`.
+        (
+            "b, d | NEW | b, d | NEW | a | x a",
+            "a, x b",
+            1,
+            &["account-1-0 d", "account-1-1 d", "account-1-2 a"],
+        ),
+        // The bank never withdrew `p`, an earlier name of both.
+        (
+            "p, q | NEW | b | NEW | a | x a",
+            "a, x b",
+            2,
+            &["account-1-0 p", "account-1-0 q", "account-1-2 a"],
+        ),
+        // The update also sends and withdraws `t-2`, and `t-0` ends along with it.
+        (
+            "t-0, t-1 | NEW | t-2, t-3 | x t-3",
+            "t-2, t-3, x t-2, x t-1",
+            1,
+            &["account-1-1 t-3"],
+        ),
+    ] {
+        let mut sender = Sender::new();
+        sender.play(before);
+        assert_eq!(sender.play(update), [counted], "{before} | {update}");
+        assert_eq!(sender.amounts(), vec![500; counted], "{before} | {update}");
+        assert_eq!(sender.live_reports(), live, "{before} | {update}");
+        let written = sender.written();
+        assert_eq!(sender.play(update), [counted], "{before} | {update} twice");
+        assert_eq!(sender.live_reports(), live, "{before} | {update} twice");
+        assert_eq!(sender.written(), written, "{before} | {update} twice");
+        let later = live.last().unwrap().rsplit(' ').next().unwrap();
+        sender.play(&format!("x {later} | {later}"));
+        assert_eq!(sender.live_reports(), live, "{before} | {update} | {later}");
+    }
+}
+
+/// The bank sends `b` again after it stayed withdrawn. It is a purchase of its own beside `a`, whose feed sends both.
+#[test]
+fn an_earlier_name_that_stayed_withdrawn_is_counted_when_the_bank_sends_it_again() {
+    let sender = assert_counted("b, d | NEW | a | x a | a, x b | b", &[2, 2, 1, 1, 2]);
+    assert_eq!(
+        sender.live_reports(),
+        [
+            "account-1-0 b",
+            "account-1-0 d",
+            "account-1-1 a",
+            "account-1-1 b"
+        ]
+    );
+}
+
+/// The journal keeps what had ended `b`, the withdrawal of `a`, beside what ends it now, its own. The links are `b`, `d` and `a`, in this order.
+#[test]
+fn an_earlier_name_that_the_update_withdraws_journals_what_had_ended_it_before() {
+    let mut sender = Sender::new();
+    sender.play("b, d | NEW | a | x a");
+    let (b, a) = (Some("1".to_owned()), Some("3".to_owned()));
+    let before = sender.journaled_endings();
+    assert!(before.contains(&(1, None, a.clone())), "{before:?}");
+    sender.play("a, x b");
+    let written = sender.journaled_endings().split_off(before.len());
+    assert_eq!(written, [(1, a, b)]);
+}
+
+/// `b` of the removed connection ended with `a`. An identifier belongs to its connection, so the new connection withdraws only a `b` of its own, and the other one comes back with `a`.
+#[test]
+fn a_report_of_a_removed_connection_comes_back_when_the_new_one_withdraws_an_equal_identifier() {
+    for before in [
+        "b, d | REMOVE | a | x a",
+        "b, d | REMOVE | b, d | NEW | a | x a",
+    ] {
+        let mut sender = Sender::new();
+        sender.play(before);
+        assert!(!sender.live_reports().contains(&"account-1-0 b".to_owned()));
+        assert_eq!(sender.play("a, x b"), [2], "{before}");
+        let live = sender.live_reports();
+        assert!(live.contains(&"account-1-0 b".to_owned()), "{live:?}");
+        assert!(!live.contains(&"account-2-0 b".to_owned()), "{live:?}");
+    }
+}
+
+/// The owner moves the feed that sent `z` to an account of its own, and the correction says every update again. `b`, which the bank withdrew in the update that sent `a` again, stays withdrawn, also when it had been withdrawn together with `a` before, and when `a` comes back once more after the correction.
+#[test]
+fn an_earlier_name_that_an_update_withdrew_stays_withdrawn_after_a_correction() {
+    for history in [
+        "z | NEW | b, d | NEW | a | x a | a, x b",
+        "z | NEW | b, d | NEW | a | x b, x a | a, x b",
+        "z | NEW | b, d | NEW | a | x a | a, x b | x a | a",
+    ] {
+        let mut sender = Sender::named();
+        sender.play_named(history);
+        assert_eq!(sender.amounts(), [500], "{history}");
+        assert_eq!(sender.move_feed(0), [500, 500], "{history}");
+        let live = ["account-1-0 z", "account-1-1 d", "account-1-2 a"];
+        assert_eq!(sender.live_reports(), live, "{history}");
+        sender.play("x a | a");
+        assert_eq!(sender.live_reports(), live, "{history} | x a | a");
     }
 }
 

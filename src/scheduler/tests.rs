@@ -318,6 +318,11 @@ fn item_page() -> crate::plaid::tests::Reply {
     crate::plaid::tests::Reply::ok(crate::plaid::tests::fixture("item_get_healthy.json"))
 }
 
+/// The answer to the account list read that follows each state read.
+fn list_page() -> crate::plaid::tests::Reply {
+    crate::plaid::tests::Reply::ok(crate::plaid::tests::fixture("accounts_get.json"))
+}
+
 #[tokio::test]
 async fn the_bank_poll_runs_every_4_hours_and_a_failed_poll_again_after_15_minutes() {
     use crate::plaid::tests::Reply;
@@ -420,8 +425,13 @@ async fn a_loading_connection_is_read_again_after_2_minutes_and_a_failed_one_sti
         let connection = testing::add_connection(&path, item, token);
         testing::add_account(&path, connection, "account-checking-1");
     }
-    // The first connection's fetch, then its state read, then the second connection's fetch.
-    let replies = vec![sync_page(), item_page(), Reply::status(500, "{}")];
+    // The first connection's fetch, then the reads of its state and its account list, then the second connection's fetch.
+    let replies = vec![
+        sync_page(),
+        item_page(),
+        list_page(),
+        Reply::status(500, "{}"),
+    ];
     check_with_bank(&setup, replies, 0).await;
     let record = setup.job(Job::BankPoll).await.unwrap();
     assert!(!record.last_ok);
@@ -445,8 +455,8 @@ async fn a_loading_connection_never_makes_a_complete_one_be_read_again() {
         let connection = testing::add_connection(&path, item, token);
         testing::add_account(&path, connection, "account-checking-1");
     }
-    // The first connection's fetch, then its state read, then the second connection's fetch.
-    let replies = vec![sync_page(), item_page(), complete_page()];
+    // The first connection's fetch, then the reads of its state and its account list, then the second connection's fetch.
+    let replies = vec![sync_page(), item_page(), list_page(), complete_page()];
     check_with_bank(&setup, replies, 0).await;
     let record = setup.job(Job::BankPoll).await.unwrap();
     assert!(record.last_ok);
