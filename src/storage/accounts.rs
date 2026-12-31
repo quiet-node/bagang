@@ -167,7 +167,7 @@ impl Journal<'_> {
         Ok(true)
     }
 
-    /// Whether the bank's list has not named `account` for so long that the status warns about it.
+    /// Whether the bank's lists have left `account` out for so long that the status warns about it.
     fn unlisted(&self, account: AccountId, keys_stored: bool) -> Result<bool, StorageError> {
         let now = Timestamp::from_millisecond(self.now)
             .map_err(|error| StorageError::Internal(Box::new(error)))?;

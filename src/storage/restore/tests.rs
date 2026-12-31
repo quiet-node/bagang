@@ -1711,6 +1711,20 @@ fn names_in(folder: &Path) -> Vec<String> {
     names(folder)
 }
 
+/// A list that came after the backup can have named the account, and the restore loses it.
+#[tokio::test]
+async fn a_restore_forgets_since_when_the_lists_leave_out_an_account() {
+    let setup = Setup::new().await;
+    let file = setup.file();
+    let connection = testing::add_connection(&file, "item-1", "sentinel-access-token");
+    let account = testing::add_account(&file, connection, "account-1");
+    testing::set_left_out(&file, connection, account, at(0), at(5));
+    let saved = setup.dir.path().join("left-out");
+    let backup = back_up(&file, &saved, Kind::Daily, at(6)).unwrap();
+    setup.restore(&backup).await.unwrap();
+    assert_eq!(testing::list_times(&file, account).0, None);
+}
+
 #[tokio::test]
 async fn restoring_the_same_backup_twice_leaves_the_same_keys() {
     let setup = Setup::new().await;

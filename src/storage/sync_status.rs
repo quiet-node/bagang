@@ -11,7 +11,7 @@ use rusqlite::{OptionalExtension, Row, params};
 pub(crate) struct AccountStatus {
     #[serde(flatten)]
     pub(crate) account: Account,
-    /// In words, that the bank's list has not named this open account for more than 24 hours, so its new purchases and refunds can be missing. The overview gives the same warning. None while the account's connection has a warning of its own.
+    /// In words, that the bank's lists have left this open account out for more than 24 hours, so its new purchases and refunds can be missing. The overview gives the same warning. None while the account's connection has a warning of its own.
     pub(crate) not_listed_warning: Option<&'static str>,
     pub(crate) connection: Option<ConnectionStatus>,
     /// The newest posted date among the account's counted transactions, or none when it has none.
@@ -66,7 +66,7 @@ pub(crate) struct LoadingConnection {
     pub(crate) warning: &'static str,
 }
 
-/// A connection that is not removed, has its whole history, and is not read as planned or not reached by Plaid itself, or one account that the bank's list no longer names, so totals can be too low (ADR-0004 decision 8).
+/// A connection that is not removed, has its whole history, and is not read as planned or not reached by Plaid itself, or one account that the bank's lists have left out for more than 24 hours, so totals can be too low (ADR-0004 decision 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct StoppedConnection {
     pub(crate) connection: ConnectionId,
@@ -79,7 +79,7 @@ pub(crate) struct StoppedConnection {
     pub(crate) warning: &'static str,
 }
 
-/// What the overview lists beside its totals because it can leave them wrong. A connection is in one of the first two lists at most, and only while it is not removed. The second list also names each account the bank no longer lists, whether or not its connection still loads.
+/// What the overview lists beside its totals because it can leave them wrong. A connection is in one of the first two lists at most, and only while it is not removed. The second list also names each account that the bank's lists have left out for more than 24 hours, whether or not its connection still loads.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Notices {
     pub(crate) still_loading: Vec<LoadingConnection>,

@@ -660,6 +660,15 @@ fn holds_table(conn: &Connection, name: &str) -> Result<bool, StorageError> {
     )?)
 }
 
+/// Whether `conn` has the column `column` in the table `table`, which an engine with fewer upgrade steps does not make.
+fn holds_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StorageError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table, column],
+        |row| row.get(0),
+    )?)
+}
+
 /// Reads the keys, the highest batch identifier, the open bank sign-in, the connections still to be removed, and the cancelled connects not set aside of the database at `path`, on a read-only connection.
 fn carried(path: &Path) -> Result<Carried, StorageError> {
     let conn = connection::open(path, Role::Reader)?;
@@ -718,7 +727,7 @@ fn carried(path: &Path) -> Result<Carried, StorageError> {
     })
 }
 
-/// Upgrades the restored copy at `file` with `steps` and carries forward what the replaced database held, then leaves write-ahead mode, so the copy is one file with no write-ahead file beside it. A bank sign-in open in the backup is cancelled and its token dropped: its result belonged to the database the backup was made from. It is set aside as well, so the engine never removes its connection at Plaid, which may be one the replaced database holds. Whether a cancelled connect is settled is then taken from the replaced database when that holds it and did not set it aside, as it knows what became of it since the backup.
+/// Upgrades the restored copy at `file` with `steps` and carries forward what the replaced database held, then leaves write-ahead mode, so the copy is one file with no write-ahead file beside it. A bank sign-in open in the backup is cancelled and its token dropped: its result belonged to the database the backup was made from. It is set aside as well, so the engine never removes its connection at Plaid, which may be one the replaced database holds. Since when the bank's lists leave out an account is forgotten. Whether a cancelled connect is settled is then taken from the replaced database when that holds it and did not set it aside, as it knows what became of it since the backup.
 fn prepare(
     file: &Path,
     carried: &Carried,
@@ -771,6 +780,10 @@ fn upgrade_and_carry(
              WHERE state IN ('waiting', 'answering')",
             params![now.as_millisecond()],
         )?;
+    }
+    // The lists that came after the backup are lost, and one of them can have named the account, so one new answer must not count beside an old one (ADR-0013 decision 8).
+    if holds_column(&tx, "accounts", "unlisted_since")? {
+        tx.execute("UPDATE accounts SET unlisted_since = NULL", [])?;
     }
     for connect in &carried.cancelled {
         let held = tx.execute(

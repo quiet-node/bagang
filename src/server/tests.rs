@@ -1049,7 +1049,7 @@ async fn an_answer_refused_for_a_connected_bank_removes_the_second_connection_wi
     }
 }
 
-/// The owner's command closes an account of a connected bank that its list has not named for more than 24 hours, and not while no Plaid keys are stored, because the status then names no such account (ADR-0024 decision 13).
+/// The owner's command closes an account of a connected bank that its lists have left out for more than 24 hours, and not while no Plaid keys are stored, because the status then names no such account (ADR-0024 decision 13).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_route_closes_an_unlisted_account_only_while_plaid_keys_are_stored() {
     use crate::plaid::Bank;

@@ -2602,7 +2602,7 @@ enum Gets {
     NoAccounts,
     /// A list that cannot be read, beside a sync that works.
     NoList,
-    /// A list that names the account and cannot be stored.
+    /// A list that leaves it out and cannot be stored.
     NotStored,
     /// An error for every request.
     Outage,
@@ -2615,8 +2615,8 @@ impl Gets {
     fn replies(self, minute: i64) -> (Reply, Vec<Reply>) {
         let fails = || Reply::status(500, "{\"error_code\":\"INTERNAL_SERVER_ERROR\"}");
         let list = match self {
-            Self::Named | Self::NotStored => list_of("item-1", &["account-checking-1"]),
-            Self::LeftOut => list_of("item-1", &[]),
+            Self::Named => list_of("item-1", &["account-checking-1"]),
+            Self::LeftOut | Self::NotStored => list_of("item-1", &[]),
             Self::NoAccounts => Reply::status(400, "{\"error_code\":\"NO_ACCOUNTS\"}"),
             Self::NoList | Self::Outage => fails(),
             Self::Repair => login_required(),
@@ -2728,6 +2728,26 @@ const LIST_CASES: &[(&str, &[ListPoll])] = &[
             (DAY + 4 * 60, Gets::LeftOut, [false, true]),
         ],
     ),
+    (
+        "the clock is set back after the account is unlisted",
+        &[
+            (0, Gets::LeftOut, [false, false]),
+            (DAY + 60, Gets::LeftOut, [false, true]),
+            (5 * 60, Gets::LeftOut, [true, true]),
+            (9 * 60, Gets::LeftOut, [true, true]),
+            (13 * 60, Gets::Named, [true, false]),
+            (17 * 60, Gets::LeftOut, [false, false]),
+        ],
+    ),
+    (
+        "the clock was ahead when a list named the account",
+        &[
+            (10 * DAY, Gets::Named, [false, false]),
+            (0, Gets::LeftOut, [false, false]),
+            (DAY, Gets::LeftOut, [false, false]),
+            (DAY + 4 * 60, Gets::LeftOut, [false, true]),
+        ],
+    ),
 ];
 
 impl Setup {
@@ -2765,6 +2785,7 @@ async fn only_two_lists_a_day_apart_make_an_account_unlisted() {
                 )
                 .unwrap();
             }
+            let times = list_times(setup.path(), setup.account);
             let gate = Arc::new(tokio::sync::Notify::new());
             let (list, others) = gets.replies(minute);
             let fake = serve_polls(list.once(&gate), others).await;
@@ -2789,6 +2810,10 @@ async fn only_two_lists_a_day_apart_make_an_account_unlisted() {
                 expected,
                 "{case}, minute {minute}, {gets:?}"
             );
+            if !matches!(gets, Gets::Named | Gets::LeftOut | Gets::NoAccounts) {
+                let kept = list_times(setup.path(), setup.account);
+                assert_eq!(kept, times, "{case}, minute {minute}, {gets:?}");
+            }
             raw.execute_batch("DROP TRIGGER IF EXISTS refuse").unwrap();
         }
     }
