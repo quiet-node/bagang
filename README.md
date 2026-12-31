@@ -15,7 +15,7 @@ Plaid is the service that reads your bank for Bagang, and the Sandbox is its pra
 **Two limits hold for a real bank with `v0.0.4`:**
 
 - **Connect one bank, once, with every account you want counted.** You choose the accounts when you sign in. The purchases of an account you leave out, or open later, are missing from the totals. The same can happen when the bank replaces an account or a card with a new one. When the bank sends such purchases, `bagang sync-status --owner` counts them under `refused`, with the reason `unknown_account`. `v0.0.4` cannot add them afterwards.
-- **Do not remove that bank and connect it again.** Totals can then be too high or too low. When the bank stops working, [repair](#8-repair-or-remove-a-connection) it: that is safe.
+- **Do not remove that bank and connect it again.** Totals can then be too high or too low. When the bank stops working, [repair](#8-repair-or-remove-a-connection) it and leave every account ticked: that is safe.
 
 The reason for both: Bagang cannot yet decide in every case which of your accounts a bank's account is ([#375](https://github.com/quiet-node/bagang/issues/375)). From `v0.0.4` on, `bagang bank accounts` [shows that decision and corrects a wrong one](#8-repair-or-remove-a-connection). The two limits stay all the same.
 
@@ -264,7 +264,7 @@ bagang restore "/full/path/of/the/backup.db"
 bagang bank repair 1
 ```
 
-You see an address, as in step 4. Open it and sign in. When it worked, you see `"state":"finished"`. The connection is kept, so no new one is used. If it did not finish, see [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish).
+You see an address, as in step 4. Open it and sign in. For a real bank, leave every account ticked. When it worked, you see `"state":"finished"`. Then, for a real bank, compare each account's new purchases with your bank's app, because `bagang account list` does not change when the bank stops sharing an account. The connection is kept, so no new one is used. If it did not finish, see [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish).
 
 **To stop reading a bank for good.** This cannot be undone. Do not use it to connect a real bank again: see [Status](#status). Check first that `echo "$BAGANG_DATA_DIR"` still shows the practice folder: in any other window, this names your real bank. Skip it if you only try the steps:
 
