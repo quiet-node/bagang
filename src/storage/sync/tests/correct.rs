@@ -5,7 +5,7 @@ use crate::storage::journal::Journal;
 use crate::storage::rules::Setter;
 use proptest::{strategy::ValueTree, test_runner::TestRunner};
 
-use crate::storage::sync::correct::{BankAccount, Corrected, REPORTS_READ};
+use crate::storage::sync::correct::{BankAccount, Corrected, REPLACED_COMPARED, REPORTS_READ};
 
 use crate::storage::testing::{
     account_rows, add_category, add_closed_account, earlier_connection, journal_feed, name_as,
@@ -4193,6 +4193,117 @@ fn the_journal_is_read_in_proportion_to_the_reports_of_a_batch() {
     assert!(read[1] <= 10 * read[0], "reports read: {read:?}");
 }
 
+/// Purchases of one bank account, which an agent sorts into two categories.
+struct Sorting {
+    setup: Setup,
+    agent: KeyId,
+    all: Vec<TransactionId>,
+    food: CategoryId,
+    rent: CategoryId,
+}
+
+impl Sorting {
+    fn new(count: i64) -> Self {
+        let setup = setup();
+        let amounts: Vec<_> = (1..=count).collect();
+        let sent = bought(FIRST_FEED, "first", &amounts);
+        setup.apply(update(sent, vec![], &[], "c1"), 0);
+        let rows = transactions(&setup.path).into_iter();
+        let all = rows.map(|row| row.id).collect();
+        let [food, rent] =
+            ["Food", "Rent"].map(|name| CategoryId(add_spending_category(&setup.path, name)));
+        let (_, agent) = setup
+            .owner(Operation::CreateKey, |journal| {
+                journal.create_key("claude", KeyKind::Full, &[1; 32])
+            })
+            .unwrap();
+        Self {
+            setup,
+            agent,
+            all,
+            food,
+            rent,
+        }
+    }
+
+    /// Gives `transactions`, which have the category `old` or none, the category `new` by one call. Returns the batch.
+    fn set(
+        &self,
+        transactions: &[TransactionId],
+        old: Option<CategoryId>,
+        new: CategoryId,
+    ) -> BatchId {
+        let transactions = transactions.to_vec();
+        let agent = Actor::Agent(self.agent);
+        let operation = old.map_or(Operation::Classify, |_| Operation::Correct);
+        let set = self.setup.by(agent, operation, move |journal| {
+            for transaction in transactions {
+                if let Some(old) = old {
+                    journal.correct_transaction(transaction, old, new)?;
+                } else {
+                    journal.classify(transaction, new, None)?;
+                }
+            }
+            Ok(())
+        });
+        set.unwrap().0.unwrap()
+    }
+
+    /// Undoes `batch`. Returns the batch that did it.
+    fn undo(&self, batch: BatchId) -> BatchId {
+        let agent = Actor::Agent(self.agent);
+        let undo = self
+            .setup
+            .by(agent, Operation::Undo, move |journal| journal.undo(batch));
+        undo.unwrap().0.unwrap()
+    }
+}
+
+/// Checks that `bank_accounts` compares replaced categories less than 25 times as often for 500 purchases as for 50, after `change`. Lookups alone stay well below that, and one search through the batch for each purchase goes well above it.
+fn assert_replaced_read_in_proportion(change: impl Fn(&Sorting)) {
+    let read = [50, 500].map(|count| {
+        let sorting = Sorting::new(count);
+        change(&sorting);
+        let conn = sorting.setup.raw();
+        REPLACED_COMPARED.set(0);
+        let accounts = Reader { conn: &conn }.bank_accounts(sorting.setup.connection);
+        assert_eq!(accounts.unwrap().len(), 1);
+        REPLACED_COMPARED.get()
+    });
+    assert!(read[0] > 0);
+    assert!(read[1] < 25 * read[0], "categories compared: {read:?}");
+}
+
+/// One call gives every purchase a category, it is undone, and the undo is undone.
+#[test]
+fn the_undo_of_an_undo_is_read_in_proportion_to_its_batch() {
+    assert_replaced_read_in_proportion(|sorting| {
+        let set = sorting.set(&sorting.all, None, sorting.food);
+        sorting.undo(sorting.undo(set));
+    });
+}
+
+/// One call gives every purchase a category, another call gives them another one, and that call is undone.
+#[test]
+fn the_undo_of_a_second_category_is_read_in_proportion_to_its_batch() {
+    assert_replaced_read_in_proportion(|sorting| {
+        sorting.set(&sorting.all, None, sorting.food);
+        sorting.undo(sorting.set(&sorting.all, Some(sorting.food), sorting.rent));
+    });
+}
+
+/// Two calls give every purchase a category, and a third one gives another one to all but one. The second call is undone, and then the third, which gives back the category from before the second.
+#[test]
+fn the_undo_of_a_category_after_that_of_the_one_before_is_read_in_proportion_to_its_batch() {
+    assert_replaced_read_in_proportion(|sorting| {
+        sorting.set(&sorting.all, None, sorting.food);
+        let second = sorting.set(&sorting.all, Some(sorting.food), sorting.rent);
+        let third = sorting.set(&sorting.all[1..], Some(sorting.rent), sorting.food);
+        sorting.undo(second);
+        sorting.undo(third);
+    });
+}
+
 /// Two purchases with different categories are one transaction, and one sync withdraws both and sends a new one, which takes their place. It has the category of the one that the newer feed reported.
 #[test]
 fn a_purchase_that_takes_the_place_of_two_has_the_category_of_the_newer_report() {
@@ -4770,6 +4881,26 @@ fn an_undone_undo_gives_each_copy_its_own_category_back() {
 
         assert_eq!(copies.names(there), ["Gifts"], "moves: {moves}");
     }
+}
+
+/// Both copies share one Food, one call gives each its own Gifts, and that is undone. The older copy moves to a new account before the undo is undone, so no entry of the undo names its new row, which gets the Gifts that the undo took first, that of the older copy. This Gifts leaves the row with the copy.
+#[test]
+fn an_undone_undo_gives_a_moved_copy_the_category_that_the_undo_took_first() {
+    let copies = Copies::new();
+    let (account, wrong) = (copies.setup.account, copies.wrong);
+    copies.join();
+    copies.set(account, copies.food);
+    copies.part();
+    let undo = copies.undo(copies.set_both(copies.food, copies.gifts));
+    let moved = copies.older(account, None);
+    let row = copies.setup.counted(moved, 500)[0];
+    copies.undo(undo);
+    assert_eq!(copies.setup.category_of(row), Some(copies.gifts.0));
+
+    copies.older(moved, Some(wrong));
+
+    assert_eq!(copies.names(wrong), ["Gifts"]);
+    assert_eq!(copies.setup.category_of(row), None);
 }
 
 /// The row of a file showed the Food of the older copy for a while. The bank then changes the newer copy to the purchase of that row, which gets its Food. A later category of the older copy does not count for it. It is the same whether one call for each set Food, or one call or one rule set both.
