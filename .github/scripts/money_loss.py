@@ -59,7 +59,7 @@ import sys
 import tomllib
 
 LABEL = "money-loss"
-# These open tickets do not stop a release (ADR-0026 decision 29), by four decisions of the owner in chat.
+# These open tickets do not stop a release (ADR-0026 decision 29), by three decisions of the owner in chat.
 # 2026-12-25: the work on removing a bank and connecting it again comes after the first real bank (#311, #432, #436).
 # 2026-12-26: so does a counting bug that the first bank cannot reach. #454 and #462 need an imported file, and version
 # 0.0.3 refuses file imports (#324). #477 needs a new provider identifier for an account whose bank stays connected, and
@@ -68,14 +68,9 @@ LABEL = "money-loss"
 # account to hold reports under two provider identifiers of a connection that stays connected. Nothing does that today:
 # an identifier the engine does not know is refused (`unknown_account`), and a correction of a bank account moves a known
 # identifier with all its reports. #375 adds the case, and both are repaired before it.
-# 2026-12-30: version 0.0.4 is released while #534, #562 and #573 are open, and they are repaired after it. This covers
-# that version and these three only. #534 and #562 need two names of one purchase from one connection on one transaction,
-# which nothing brings about for the same reasons as above, and a correction also refuses a second account of one
-# connection in one stored account. #573 needs a bank that was removed and connected again. Version 0.0.3 has it too, and
-# the README tells the owner not to do that. A bank that was never removed does not have it.
 # Only a ticket about one diagnosed bug belongs here, never the issue that the nightly run extends: a new bug would land
 # in that issue and pass too.
-ACCEPTED_FOR_RELEASE = frozenset({311, 432, 436, 454, 462, 477, 534, 544, 545, 562, 573})
+ACCEPTED_FOR_RELEASE = frozenset({311, 432, 436, 454, 462, 477, 544, 545})
 HELPER = "src/testing.rs"
 HELPER_TESTS = "src/testing/tests.rs"
 HELPER_TESTS_SHA256 = "234f4d77f5557455a42711dcdc652dfd0d481e7e9da687c7b76741ebfac447d2"
