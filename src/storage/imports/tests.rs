@@ -6463,8 +6463,11 @@ fn categories(path: &Path) -> std::collections::BTreeMap<i64, Held> {
     categories_on(&rusqlite::Connection::open(path).unwrap())
 }
 
+/// Each transaction's category, by the transaction's identifier.
+type Categories = std::collections::BTreeMap<i64, Held>;
+
 /// [`categories`], read on `conn`.
-fn categories_on(conn: &rusqlite::Connection) -> std::collections::BTreeMap<i64, Held> {
+fn categories_on(conn: &rusqlite::Connection) -> Categories {
     transactions_on(conn)
         .into_iter()
         .map(|stored| {
@@ -7909,8 +7912,44 @@ fn every_order_parts_a_purchase_nobody_sorted_from_the_withdrawn_one_whose_place
         Step::Exclude(0),
         Step::CorrectAccount(0),
     ];
-    for steps in [changed_by_the_bank, moved_from_a_copy] {
+    // The bank gives the purchase a new identifier after it took the place.
+    let mut replaced = moved_from_a_copy.clone();
+    replaced.insert(4, Step::Replace(0, 0));
+    for steps in [changed_by_the_bank, moved_from_a_copy, replaced] {
         every_order(steps).unwrap();
+    }
+}
+
+/// The category that was set on a purchase itself goes with it when its account is corrected (ADR-0006 decision 14). Without a fault the checks pass, and they fail when the corrected purchase has lost that category: one set after the purchase took the place of a withdrawn one, and one it had from its arrival (issue #649).
+#[test]
+fn every_order_sees_that_a_correction_lost_a_category_set_on_the_purchase_itself() {
+    let mut sorted_in_its_place = unsorted_in_the_place_of_a_sorted_one();
+    sorted_in_its_place.extend([Step::Correct(0), Step::CorrectAccount(1)]);
+    let had_from_its_arrival = vec![
+        Step::Import(vec![(0, 1)]),
+        Step::Classify(0, false),
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Exclude(0),
+        Step::CorrectAccount(0),
+    ];
+    for steps in [sorted_in_its_place, had_from_its_arrival] {
+        every_order(steps.clone()).unwrap();
+        let lost = |conn: &rusqlite::Connection| {
+            // The corrected purchase is in the newest account.
+            conn.execute(
+                "UPDATE transactions SET category_id = NULL, category_set_by_batch_id = NULL, category_set_by_rule_id = NULL
+                 WHERE account_id = (SELECT max(id) FROM accounts)",
+                [],
+            )
+            .unwrap();
+        };
+        let error = every_order_where_a_correction_also(lost, steps).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("started being counted with no category while"),
+            "{error}"
+        );
     }
 }
 
@@ -8278,8 +8317,101 @@ fn sent_by(provided: &[Provided], feed: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Applies `steps` in order. After each step, for each account, amount and date, exactly as many transactions are counted as the live source of that account that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6, 11 and 13); no exclusion is refused (ADR-0006 decision 17), and an undo the engine refuses changes nothing, and its hint counts each purchase as often (ADR-0006 decision 13); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, except the older reports of the same purchase, by a removed connection or an ended feed, which go along at the corrected facts, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). For the link a correction moves off a transaction another source links, the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update (ADR-0006 decision 14). A transaction any other link of the provider moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). A purchase the feed removes takes its older reports along, and one it sends again brings them back (ADR-0006 decision 14). The count also keeps within the bounds of [`check_bounds`], which do not depend on the engine's links as the exact count does: which older reports belong to a purchase is read from them. No pending transaction has a link from a file. Returns whether an exclusion moved a link that its undo moved back.
+/// The provider's links, as [`provider_links_on`] reads them.
+type ProviderLinks = [(i64, String, bool)];
+
+/// The place in `links` of the provider's report under `identifier`: its live link, or else its last one.
+fn place_of<'a>(links: &'a ProviderLinks, identifier: &str) -> Option<&'a (i64, String, bool)> {
+    let mut own = links.iter().filter(|(_, name, _)| name == identifier);
+    own.clone().find(|(_, _, live)| *live).or(own.next_back())
+}
+
+/// Whose purchase a category was set on: the one a provider reports under an identifier, or the one a file reports on a transaction.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Sorted {
+    Provider(String),
+    File(i64),
+}
+
+/// The categories set on each purchase, read from the steps and not from the engine's own notes, so that they can judge what a correction does with them (ADR-0006 decision 14).
+#[derive(Default)]
+struct SetOn(std::collections::BTreeMap<Sorted, Vec<Held>>);
+
+impl SetOn {
+    /// Notes what a step set that is not a correction of an account, by the provider's links and the categories before and after it.
+    fn note(
+        &mut self,
+        (links_before, links): (&ProviderLinks, &ProviderLinks),
+        (before, after): (&Categories, &Categories),
+    ) {
+        // A purchase that arrives on a transaction, new or sent again after it was withdrawn from another one, has what that one shows, or, when it replaces one withdrawn there in the same step, what was set on that one.
+        for (transaction, identifier, live) in links {
+            let arrives = match place_of(links_before, identifier) {
+                Some((left, _, lived)) => !lived && left != transaction,
+                None => true,
+            };
+            if !live || !arrives {
+                continue;
+            }
+            let replaced = links_before.iter().rfind(|(on, name, lived)| {
+                *lived && on == transaction && place_of(links, name).is_some_and(|(.., live)| !live)
+            });
+            let set = if let Some((_, name, _)) = replaced {
+                self.0.get(&Sorted::Provider(name.clone())).cloned()
+            } else {
+                let shown = before.get(transaction).filter(|held| held.0.is_some());
+                shown.map(|held| vec![*held])
+            };
+            self.0.insert(
+                Sorted::Provider(identifier.clone()),
+                set.unwrap_or_default(),
+            );
+        }
+        for (transaction, held) in after {
+            if held.0.is_none() || before.get(transaction) == Some(held) {
+                continue;
+            }
+            // A withdrawn purchase is still where it was reported last.
+            let reported = links.iter().filter(|(on, name, _)| {
+                on == transaction && place_of(links, name).is_some_and(|(now, ..)| now == on)
+            });
+            let there: Vec<Sorted> = reported
+                .map(|(_, name, _)| Sorted::Provider(name.clone()))
+                .chain([Sorted::File(*transaction)])
+                .collect();
+            // One of them brought the category, or an undo gives it back to it: it is not set on the others.
+            let known = |sorted| self.0.get(sorted).is_some_and(|set| set.contains(held));
+            if !there.iter().any(known) {
+                for sorted in there {
+                    self.0.entry(sorted).or_default().push(*held);
+                }
+            }
+        }
+    }
+
+    /// Whether a category was set on the purchase that a provider reports under `identifier`, and the batch that set it is not one of the `undone` ones.
+    fn holds(
+        &self,
+        identifier: &str,
+        undone: &std::collections::BTreeSet<crate::storage::BatchId>,
+    ) -> bool {
+        let set = self.0.get(&Sorted::Provider(identifier.to_owned()));
+        set.into_iter()
+            .flatten()
+            .any(|(_, batch, _)| batch.is_none_or(|batch| !undone.contains(&batch)))
+    }
+}
+
+/// Applies `steps` in order. After each step, for each account, amount and date, exactly as many transactions are counted as the live source of that account that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6, 11 and 13); no exclusion is refused (ADR-0006 decision 17), and an undo the engine refuses changes nothing, and its hint counts each purchase as often (ADR-0006 decision 13); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, except the older reports of the same purchase, by a removed connection or an ended feed, which go along at the corrected facts, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). For the link a correction moves off a transaction another source links, the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update (ADR-0006 decision 14). A transaction any other link of the provider moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day, except a correction of an account that moves only purchases no category was set on (ADR-0006 decision 14); and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). A purchase the feed removes takes its older reports along, and one it sends again brings them back (ADR-0006 decision 14). The count also keeps within the bounds of [`check_bounds`], which do not depend on the engine's links as the exact count does: which older reports belong to a purchase is read from them. No pending transaction has a link from a file. Returns whether an exclusion moved a link that its undo moved back.
 fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
+    every_order_where_a_correction_also(|_| {}, steps)
+}
+
+/// [`every_order`], with `fault` applied to the data after each correction of an account and before the checks of that step. A test shows with it that the checks see the fault.
+fn every_order_where_a_correction_also(
+    fault: impl Fn(&rusqlite::Connection),
+    steps: Vec<Step>,
+) -> Result<bool, TestCaseError> {
     let mut moved_back = false;
     let setup = setup();
     let mut bank = setup.bank();
@@ -8315,6 +8447,7 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
     let mut can_stand_at: Vec<std::collections::BTreeSet<(i64, u8)>> = Vec::new();
     let mut removed_itself: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut rule_made = false;
+    let mut set_on = SetOn::default();
     // The exclusions since the last other step, each with the state before it.
     let mut standing: Vec<(crate::storage::BatchId, CountedState)> = Vec::new();
     for (done, step) in steps.into_iter().enumerate() {
@@ -8698,6 +8831,9 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
             // Until #375 no operation gives a live connection another identifier for its account. A correction after one can end a purchase that only the newer identifier withdrew, so a history has the one or the other.
             Step::CorrectAccount(_) | Step::ReplaceFeed => {}
         }
+        if correcting {
+            fault(&conn);
+        }
         let pending_reported: Vec<(i64, u8)> = provided
             .iter()
             .filter(|transaction| !transaction.2 && transaction.3)
@@ -8809,7 +8945,14 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                 })
                 .count()
         };
-        // A correction can bring a report back to a transaction a file kept counted, with the category it has there. So what a correction stops counting has lost nothing when each report that was live on it now stands on a counted transaction with the same category.
+        // A category belongs to the purchase it was set on, and a correction sets none (ADR-0006 decision 14).
+        if !correcting {
+            set_on.note(
+                (&reports_before, &links),
+                (&categories_before, &categories_after),
+            );
+        }
+        // A correction can bring a report back to a transaction a file kept counted, with the category it has there. So what a correction stops counting has lost nothing when each report that was live on it now stands on a counted transaction with the same category, or is of a purchase that no category was set on, which has none once the correction parts it from the purchase that has one.
         let kept_by_a_correction = |other: &i64, held: &Held| {
             let mut reports = reports_before
                 .iter()
@@ -8818,12 +8961,13 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
             correcting
                 && reports.peek().is_some()
                 && reports.all(|(_, identifier, _)| {
-                    links.iter().any(|(now, name, live)| {
+                    let kept = links.iter().any(|(now, name, live)| {
                         *live
                             && name == identifier
                             && counted_after[now].1
                             && categories_after[now] == *held
-                    })
+                    });
+                    kept || !set_on.holds(identifier, &undone)
                 })
         };
         for (transaction, (key, counted)) in &counted_after {
