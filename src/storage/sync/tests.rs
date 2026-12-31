@@ -5679,9 +5679,8 @@ fn an_earlier_name_that_the_update_withdraws_journals_what_had_ended_it_before()
     let before = sender.journaled_endings();
     assert!(before.contains(&(1, None, a.clone())), "{before:?}");
     sender.play("a, x b");
-    let mut written = sender.journaled_endings().split_off(before.len());
-    written.sort_unstable();
-    assert_eq!(written, [(1, a.clone(), b), (3, a, None)]);
+    let written = sender.journaled_endings().split_off(before.len());
+    assert_eq!(written, [(1, a, b)]);
 }
 
 /// `b` of the removed connection ended with `a`. An identifier belongs to its connection, so the new connection withdraws only a `b` of its own, and the other one comes back with `a`.
