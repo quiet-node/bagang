@@ -249,6 +249,12 @@ impl Once {
                     // It is gone in the account the update says, too (ADR-0006 decision 6).
                     let had = self.said.get(&known).map(|one| one.had.clone());
                     self.lose(facts, had.unwrap_or_default());
+                    // It is the last the bank said of the purchase on its transaction.
+                    let reported = self.said.get(&known).is_some_and(|one| one.reported);
+                    if let Some(row) = self.held().get(&known).filter(|_| reported) {
+                        let place = (self.holders[facts.side], facts.amount, facts.day);
+                        self.last_on.insert(row.id, place);
+                    }
                     withdrawn.push(known);
                 }
                 Said::Post(_, facts) => {
@@ -1002,4 +1008,28 @@ fn a_purchase_with_the_facts_of_the_time_of_the_sorting_is_not_held_to_an_undo()
         let why = once.check().unwrap_err().to_string();
         assert!(why.contains("a category from nowhere"), "{why}");
     }
+}
+
+/// The bank sends the sorted purchase in the other account and withdraws it in the same update. That is the last it said of it, so a new one with those facts takes the transaction over, and taking the last sorting back gives what was set there before.
+#[test]
+fn an_undo_after_a_purchase_was_sent_and_withdrawn_in_another_account_gives_the_category_from_before()
+ {
+    let at = |side, amount| bought(side, amount, "2026-12-01");
+    let mut once = Once::new();
+    let [food, rent, _] = once.categories;
+    once.act(Deed::Update(vec![Said::Report(0, at(1, 500))]));
+    once.sort("0-0", rent);
+    once.sort("0-0", food);
+    let updates = [
+        Said::Both(0, at(0, 500)),
+        Said::Report(2, at(0, 500)),
+        Said::Report(2, at(0, 600)),
+    ];
+    for said in updates {
+        once.act(Deed::Update(vec![said]));
+        once.check().unwrap();
+    }
+    once.act(Deed::Undo);
+    once.check().unwrap();
+    assert_eq!(once.held()["2-0"].category, Some(rent));
 }
