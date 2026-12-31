@@ -2704,3 +2704,5 @@ fn a_check_a_backup_and_a_restore_that_wait_run_normally_once_their_turn_comes()
         assert_eq!(names(&folder).len(), 2, "one backup each");
     });
 }
+
+// Measurement of the loaded rerun.
