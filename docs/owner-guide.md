@@ -173,6 +173,8 @@ If it did not work, find your case below. **"The same command"** is `bagang bank
 
 `bagang sync-status --owner` needs no key. An agent reads the same with `bagang sync-status` and a `read-only` or `full` key. It lists 50 accounts at a time.
 
+Each account has `latest_posted_date`: the newest posted date among its counted transactions, or `null` when it has none. A pending transaction does not set it. Compare it with what your bank's app shows: an old date can mean that purchases are missing, or only that the account had none.
+
 Besides the fields in [step 5](../README.md#5-watch-the-first-sync), each `connection` has:
 
 | Field | What it means |
@@ -184,7 +186,7 @@ Besides the fields in [step 5](../README.md#5-watch-the-first-sync), each `conne
 After the accounts you see:
 
 - `backups`: the last backup that worked, and the last one that failed.
-- `refused`: transactions from the bank that Bagang could not take in. Each, also a refund or a deposit, can be missing from the totals or counted with an earlier amount and date, so totals can be too low or too high. Normally this list is empty. Purchases that are not in US dollars are left out too, and are not listed here.
+- `refused`: transactions from the bank that Bagang could not take in. Each, also a refund or a deposit, can be missing from the totals or counted with an earlier amount and date, so totals can be too low or too high. Normally this list is empty. The reason `not_usd` counts transactions that are not in US dollars, or that the bank sent without a currency code. No total includes them, except for the earlier amount of one that was taken in as US dollars before. An entry of a bank you removed stays in this list, and after you connect that bank again it may have sent the same transaction once more.
 
 **When a bank is read:** within about a minute after you connect it, every 2 minutes while its older purchases come in, and then about every 4 hours. After a failure, that bank alone is tried again after 15 minutes. A bank that needs a repair is tried again every 4 hours, in case the sign-in works again without a repair, for example after you signed in again in another app.
 

@@ -3,14 +3,15 @@ use crate::bank_text::BankText;
 use crate::money::Cents;
 use crate::ops::{
     Agent, BackupFailure, BackupRequest, Caller, CloseAccountRequest, CreateAccountRequest,
-    OpError, PAGE, backup, close_account, create_account,
+    ExcludeImportRequest, ImportOfxRequest, OpError, PAGE, backup, close_account, create_account,
+    exclude_import, import_ofx,
 };
 use crate::plaid::{Changes, History, PlaidError, Refusal, Refused, Removed, Skipped, Transaction};
 use crate::secret::Secret;
 use crate::storage::testing::{CONNECTED_AT, add_account, add_connection, connection};
 use crate::storage::{
-    self, AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, NewSignIn, Opened,
-    RepairEnd, SignInKind,
+    self, AccountId, ConnectionId, DATABASE_FILE, Database, ImportId, KeyId, KeyKind, NewSignIn,
+    Opened, RepairEnd, SignInKind,
 };
 use std::path::PathBuf;
 
@@ -83,6 +84,20 @@ impl Setup {
             .await
             .unwrap()
             .id
+    }
+
+    /// Imports into `account` an OFX file named `name` with one purchase posted on `posted`.
+    async fn import(&self, account: AccountId, name: &str, posted: &str) -> ImportId {
+        let file = self.dir.path().join(name);
+        let content = format!(
+            "OFXHEADER:100\nDATA:OFXSGML\nVERSION:102\n\n<OFX>\n<BANKMSGSRSV1>\n<STMTTRNRS>\n<STMTRS>\n<CURDEF>USD\n<BANKTRANLIST>\n<STMTTRN>\n<TRNTYPE>OTHER\n<DTPOSTED>{posted}\n<TRNAMT>-10.00\n<FITID>{posted}\n<NAME>SENTINEL BANK TEXT\n</STMTTRN>\n</BANKTRANLIST>\n</STMTRS>\n</STMTTRNRS>\n</BANKMSGSRSV1>\n</OFX>\n"
+        );
+        std::fs::write(&file, content).unwrap();
+        let request = ImportOfxRequest { file, account };
+        import_ofx(&self.database, Caller::Owner, request, now())
+            .await
+            .unwrap()
+            .import
     }
 
     /// Applies one provider update to `connection` that adds `added`, and reports `history`.
@@ -225,6 +240,7 @@ async fn an_account_with_no_connection_shows_its_name_whether_it_is_closed_and_n
             "last_four": null,
             "closed": false,
             "connection": null,
+            "latest_posted_date": null,
         })
     );
     assert_eq!(s.account(closed).await["closed"], true);
@@ -429,6 +445,39 @@ async fn status_counts_the_open_refused_transactions_with_a_warning() {
     for hidden in ["t-sentinel", "12.345", "2026-12-01", "checking"] {
         assert!(!printed.contains(hidden), "{hidden} in {printed}");
     }
+}
+
+/// Sync status counts every skipped transaction still open, whatever its date, and says that no total includes it.
+#[tokio::test]
+async fn sync_status_counts_every_skipped_currency() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    add_account(&s.path, link, "checking");
+    let days = [
+        Some(jiff::civil::date(2020, 1, 1)),
+        Some(jiff::civil::date(2026, 12, 1)),
+        None,
+    ];
+    let refused = (1..)
+        .zip(days)
+        .map(|(number, date)| Refusal {
+            account_id: None,
+            amount_text: None,
+            date,
+            ..refusal(&format!("t-{number}"), Refused::NotUsd)
+        })
+        .collect();
+    s.update(link, Vec::new(), &[], refused).await;
+    let answer = serde_json::to_value(s.status(SyncStatusRequest::default()).await).unwrap();
+    assert_eq!(
+        answer["refused"],
+        serde_json::json!([{
+            "connection": link.0,
+            "reason": "not_usd",
+            "count": 3,
+            "warning": "These bank transactions are not in US dollars, so Bagang does not take them in and no total includes them. Say so when you give the totals. If one was taken in as US dollars before, that earlier amount is still counted. One leaves this count when the bank removes it or sends it in US dollars. For a removed connection it stays, and a new connection may have sent the same transaction again.",
+        }])
+    );
 }
 
 /// A refusal resolved by a readable copy, a removal, or a second refusal is no longer counted; only the refusals still open are (ADR-0023 decision 36, ADR-0025 decision 27).
@@ -742,4 +791,113 @@ async fn an_open_refusal_for_an_unknown_account_is_counted_with_its_reason() {
         s.refused_counts().await,
         [(link.0, "unknown_account".to_owned(), 2)]
     );
+}
+
+/// A posted purchase of the provider account `account` with the posted date `date`.
+fn dated(id: &str, account: &str, date: &str) -> Transaction {
+    Transaction {
+        transaction_id: id.to_owned(),
+        account_id: account.to_owned(),
+        amount: Cents::new(1_000),
+        date: date.parse().unwrap(),
+        authorized_date: None,
+        description: BankText::new("SENTINEL BANK TEXT".to_owned()),
+        pending: false,
+        pending_transaction_id: None,
+    }
+}
+
+#[tokio::test]
+async fn each_account_shows_its_newest_counted_posted_date() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let checking = add_account(&s.path, link, "checking");
+    let savings = add_account(&s.path, link, "savings");
+    let added = vec![
+        dated("tx-1", "checking", "2026-03-09"),
+        dated("tx-2", "checking", "2026-02-11"),
+        dated("tx-3", "savings", "2026-01-20"),
+    ];
+    s.update(link, added, &[], Vec::new()).await;
+
+    assert_eq!(
+        s.account(checking).await["latest_posted_date"],
+        "2026-03-09"
+    );
+    assert_eq!(s.account(savings).await["latest_posted_date"], "2026-01-20");
+}
+
+#[tokio::test]
+async fn a_pending_a_withdrawn_and_no_transaction_set_no_latest_date() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let checking = add_account(&s.path, link, "checking");
+    let savings = add_account(&s.path, link, "savings");
+    let pending = Transaction {
+        pending: true,
+        ..dated("tx-pending", "checking", "2026-03-20")
+    };
+    let added = vec![
+        dated("tx-kept", "checking", "2026-03-01"),
+        dated("tx-withdrawn", "checking", "2026-03-15"),
+        pending,
+    ];
+    s.update(link, added, &[], Vec::new()).await;
+    s.update(link, Vec::new(), &["tx-withdrawn"], Vec::new())
+        .await;
+
+    assert_eq!(
+        s.account(checking).await["latest_posted_date"],
+        "2026-03-01"
+    );
+    assert_eq!(
+        s.account(savings).await["latest_posted_date"],
+        serde_json::Value::Null
+    );
+}
+
+#[tokio::test]
+async fn a_duplicate_sets_no_latest_date() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let checking = add_account(&s.path, link, "checking");
+    let added = vec![
+        dated("tx-kept", "checking", "2026-03-01"),
+        dated("tx-duplicate", "checking", "2026-03-15"),
+    ];
+    s.update(link, added, &[], Vec::new()).await;
+    let marked = rusqlite::Connection::open(&s.path)
+        .unwrap()
+        .execute(
+            "UPDATE transactions SET duplicate_of_id = (SELECT id FROM transactions WHERE posted_date = '2026-03-01')
+             WHERE posted_date = '2026-03-15'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(marked, 1);
+
+    assert_eq!(
+        s.account(checking).await["latest_posted_date"],
+        "2026-03-01"
+    );
+}
+
+#[tokio::test]
+async fn an_excluded_file_import_sets_no_latest_date() {
+    let s = setup();
+    let savings = s.create("Credit union savings").await;
+    s.import(savings, "march.ofx", "20260301").await;
+    let wrong = s.import(savings, "april.ofx", "20260415").await;
+    assert_eq!(s.account(savings).await["latest_posted_date"], "2026-04-15");
+
+    exclude_import(
+        &s.database,
+        Caller::Owner,
+        ExcludeImportRequest { import: wrong },
+        now(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(s.account(savings).await["latest_posted_date"], "2026-03-01");
 }
