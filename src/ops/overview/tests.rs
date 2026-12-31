@@ -1254,6 +1254,71 @@ async fn the_overview_counts_a_skipped_currency_only_in_its_period_or_without_a_
     }
 }
 
+/// A purchase that the bank changes to another currency keeps its earlier amount in the totals. The overview then counts it in the period of the stored purchase as well as in the period of the bank's new date, and in no other one (ADR-0025 decision 27).
+#[tokio::test]
+async fn a_counted_purchase_changed_to_another_currency_is_listed_where_its_amount_is_counted() {
+    let setup = setup();
+    let other = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    let stored = vec![purchase("t-1", 2000), purchase("t-2", 500)];
+    setup
+        .sync(setup.bank, "item-1", stored, History::Complete)
+        .await;
+    let foreign = |id: &str| Refusal {
+        account_id: None,
+        amount_text: None,
+        date: Some("2026-04-02".parse().unwrap()),
+        ..refusal(id, Refused::NotUsd)
+    };
+    let unreadable_amount = refusal("t-2", Refused::MoreThanTwoDecimals);
+    setup
+        .sync_refusing(
+            setup.bank,
+            "item-1",
+            Vec::new(),
+            &[],
+            vec![unreadable_amount],
+        )
+        .await;
+    let refused = vec![foreign("t-1"), foreign("t-2"), foreign("f-1")];
+    setup
+        .sync_refusing(setup.bank, "item-1", Vec::new(), &[], refused)
+        .await;
+    setup
+        .sync_refusing(other, "item-2", Vec::new(), &[], vec![foreign("t-1")])
+        .await;
+    let march = setup.march().await;
+    assert_eq!(march["uncategorized"]["total"], 2500);
+    let counts = |read: &serde_json::Value| -> Vec<_> {
+        let refused = read["refused"].as_array().unwrap().iter();
+        refused
+            .map(|entry| {
+                assert_eq!(entry["reason"], "not_usd");
+                (entry["connection"].clone(), entry["count"].clone())
+            })
+            .collect()
+    };
+    let bank =
+        |bank: ConnectionId, count: u64| (serde_json::json!(bank.0), serde_json::json!(count));
+    assert_eq!(counts(&march), [bank(setup.bank, 2)]);
+    for (from, to, listed) in [
+        (
+            "2026-04-01",
+            "2026-04-30",
+            vec![bank(setup.bank, 3), bank(other, 1)],
+        ),
+        ("2026-05-01", "2026-05-31", vec![]),
+    ] {
+        let read = setup
+            .read(OverviewRequest {
+                from: from.parse().unwrap(),
+                to: to.parse().unwrap(),
+                cursor: None,
+            })
+            .await;
+        assert_eq!(counts(&read), listed, "{from} to {to}");
+    }
+}
+
 #[tokio::test]
 async fn a_bank_plaid_has_not_reached_for_more_than_48_hours_is_named_until_plaid_reaches_it() {
     let setup = setup();
