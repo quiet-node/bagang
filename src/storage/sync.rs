@@ -8,7 +8,7 @@ use super::refusals::{self, NewRefusal, Resolution};
 use super::rules::Setter;
 use super::undo::Category;
 use super::{AccountId, BatchId, CategoryId, Database, Reader, Reply, StorageError};
-use crate::plaid::{Environment, History, Update};
+use crate::plaid::{Environment, History, Refused, Update};
 use crate::secret::Secret;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -127,7 +127,7 @@ pub(crate) struct Applied {
     pub(crate) replaced_pending: usize,
     /// Transactions not stored because their account is not one of this connection's accounts: each is kept as a refusal.
     pub(crate) unknown_account: usize,
-    /// Refused transactions kept, those for an unknown account included (ADR-0023 decision 36).
+    /// Refused transactions kept, those for an unknown account included (ADR-0023 decision 36). One that is not in US dollars is left out: the client counts it as skipped.
     pub(crate) refused: usize,
 }
 
@@ -866,7 +866,7 @@ impl Journal<'_> {
         }
         // Each refusal is later than every readable copy and every removal of its identifier in the update, so refusals are stored once those have resolved what they resolve.
         for refusal in &changes.refused {
-            applied.refused += 1;
+            applied.refused += usize::from(refusal.reason != Refused::NotUsd);
             self.refuse(
                 connection,
                 NewRefusal {
