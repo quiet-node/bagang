@@ -955,7 +955,7 @@ fn step_15_keeps_refused_provider_transactions_frozen_and_journaled() {
     .unwrap();
     for refused in [
         "INSERT INTO refused_transactions (provider_connection_id, source_identifier, reason, refused_batch_id) VALUES (1, 'transaction-3', 'unreadable', 3)",
-        "INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id) VALUES (1, 'not_usd', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id) VALUES (1, 'other', 3)",
         "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, 'SHOP 12', 'unreadable', 3)",
         "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, '', 'unreadable', 3)",
         "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, '---', 'unreadable', 3)",
@@ -1685,4 +1685,72 @@ fn step_25_adds_an_empty_bank_name_and_keeps_every_connection_and_account() {
     conn.execute("UPDATE provider_connections SET bank_name = 'New Bank'", [])
         .unwrap();
     assert_eq!(name(&conn).as_deref(), Some("New Bank"));
+}
+
+/// Step 26 lets a refusal say that its transaction is not in US dollars, which keeps no amount and no account (ADR-0023 decision 36). The table is rebuilt, because its checks cannot be widened in place: every refusal keeps its identifier and facts, the journal still names it, a refusal still keeps its facts, and none is ever deleted.
+#[test]
+fn step_26_keeps_every_refusal_and_its_journal_entries() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(26)).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id)
+             VALUES (1, 'sandbox', 'item-1', 'token', 1);
+         INSERT INTO batches (id, created_at, actor, operation) VALUES (2, 2, 'engine', 'provider_sync');
+         INSERT INTO refused_transactions (id, provider_connection_id, source_identifier, provider_account, amount_text, posted_date, reason, refused_batch_id)
+             VALUES (4, 1, 'transaction-1', 'account-1', '12.345', '2026-12-01', 'more_than_two_decimals', 2);
+         INSERT INTO refused_transactions (id, provider_connection_id, reason, refused_batch_id) VALUES (7, 1, 'unreadable', 2);
+         INSERT INTO journal_entries (batch_id, refused_transaction_id, new_value) VALUES (2, 4, '{}');
+         INSERT INTO journal_entries (batch_id, refused_transaction_id, new_value) VALUES (2, 7, '{}');
+         INSERT INTO batches (id, created_at, actor, operation) VALUES (3, 3, 'engine', 'provider_sync');
+         UPDATE refused_transactions SET resolution = 'refused_again', resolved_batch_id = 3 WHERE id = 4;
+         INSERT INTO journal_entries (batch_id, refused_transaction_id, field, new_value) VALUES (3, 4, 'resolution', '\"refused_again\"');
+         INSERT INTO refused_transactions (id, provider_connection_id, source_identifier, provider_account, amount_text, posted_date, reason, refused_batch_id)
+             VALUES (9, 1, 'transaction-1', 'account-9', '1.00', '2026-12-02', 'unknown_account', 3);
+         INSERT INTO journal_entries (batch_id, refused_transaction_id, new_value) VALUES (3, 9, '{}');",
+    )
+    .unwrap();
+    let kept = |conn: &Connection| {
+        [
+            rows(conn, "SELECT * FROM refused_transactions ORDER BY id"),
+            rows(conn, "SELECT * FROM journal_entries ORDER BY id"),
+        ]
+    };
+    let schema = |conn: &Connection| {
+        rows(
+            conn,
+            "SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name <> 'refused_transactions' ORDER BY name",
+        )
+    };
+    let columns = |conn: &Connection| {
+        rows(
+            conn,
+            "SELECT * FROM pragma_table_info('refused_transactions') ORDER BY cid",
+        )
+    };
+    let before = (kept(&conn), schema(&conn), columns(&conn));
+    assert_eq!((before.0[0].len(), before.0[1].len()), (3, 4));
+    run(&mut conn, &before_step(27)).unwrap();
+    assert_eq!((kept(&conn), schema(&conn), columns(&conn)), before);
+    run(&mut conn, STEPS).unwrap();
+
+    conn.execute_batch(
+        "INSERT INTO refused_transactions (provider_connection_id, source_identifier, posted_date, reason, refused_batch_id)
+             VALUES (1, 'transaction-2', '2026-12-03', 'not_usd', 3);
+         INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id) VALUES (1, 'not_usd', 3);",
+    )
+    .unwrap();
+    for refused in [
+        "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, '80.00', 'not_usd', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, provider_account, reason, refused_batch_id) VALUES (1, 'account-1', 'not_usd', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id) VALUES (1, 'other', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, source_identifier, reason, refused_batch_id) VALUES (1, 'transaction-1', 'not_usd', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id, resolution, resolved_batch_id) VALUES (1, 'not_usd', 3, 'removed', 3)",
+        "INSERT INTO journal_entries (batch_id, refused_transaction_id, new_value) VALUES (3, 99, '{}')",
+        "UPDATE refused_transactions SET posted_date = '2026-12-04' WHERE id = 9",
+        "UPDATE refused_transactions SET resolution = 'removed', resolved_batch_id = 3 WHERE id = 4",
+        "DELETE FROM refused_transactions WHERE id = 7",
+    ] {
+        assert!(conn.execute_batch(refused).is_err(), "{refused}");
+    }
 }

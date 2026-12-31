@@ -727,6 +727,86 @@ fn a_later_update_resolves_a_refusal_by_the_bank_s_latest_word() {
     );
 }
 
+/// An update that sends the transaction `id` in another currency, as the client reads it.
+fn foreign(id: &str, cursor: &str) -> Changes {
+    let mut changes = update(vec![], vec![], &[], cursor);
+    changes.refused = vec![Refusal {
+        account_id: None,
+        amount_text: None,
+        ..refusal(Some(id), Refused::NotUsd)
+    }];
+    changes
+}
+
+/// A transaction not in US dollars is kept as one open refusal, however often the bank sends it. The update's count of refusals leaves it out, as the client counts it as skipped.
+#[test]
+fn a_skipped_currency_sent_again_is_counted_once() {
+    let setup = setup();
+    for (minute, cursor) in (0..).zip(["c1", "c2"]) {
+        let applied = setup.apply(foreign("t-1", cursor), minute);
+        assert_eq!((applied.added, applied.refused), (0, 0));
+        assert!(applied.batch.is_some());
+    }
+    assert_eq!(
+        refusal_states(&setup),
+        [
+            state_of(Some("t-1"), "not_usd", Some("refused_again")),
+            state_of(Some("t-1"), "not_usd", None),
+        ]
+    );
+    let kept = refusals(path(&setup)).remove(1);
+    assert_eq!(kept.posted_date.as_deref(), Some("2026-12-01"));
+    assert_eq!((kept.account, kept.amount_text), (None, None));
+    assert!(transactions(path(&setup)).is_empty());
+    // One entry for each refusal and one for the resolution of the first.
+    assert_eq!(entries(path(&setup)).len(), 3);
+}
+
+#[test]
+fn a_skipped_currency_withdrawn_leaves_the_count() {
+    let setup = setup();
+    setup.apply(foreign("t-1", "c1"), 0);
+    setup.apply(update(vec![], vec![], &["t-1"], "c2"), 1);
+    assert_eq!(
+        refusal_states(&setup),
+        [state_of(Some("t-1"), "not_usd", Some("removed"))]
+    );
+}
+
+#[test]
+fn a_skipped_currency_sent_in_us_dollars_is_counted_and_leaves_the_refusals() {
+    let setup = setup();
+    setup.apply(foreign("t-1", "c1"), 0);
+    let dollars = posted("t-1", 8000, "2026-12-01", "HOTEL");
+    let applied = setup.apply(update(vec![], vec![dollars], &[], "c2"), 1);
+    assert_eq!(applied.added, 1);
+    let stored = transactions(path(&setup));
+    assert_eq!(stored.len(), 1);
+    assert_eq!((stored[0].amount, stored[0].counted), (8000, true));
+    assert_eq!(
+        refusal_states(&setup),
+        [state_of(Some("t-1"), "not_usd", Some("readable"))]
+    );
+}
+
+/// The bank's new currency changes no stored fact: the purchase stays counted with its amount in US dollars, and the refusal beside it says so.
+#[test]
+fn a_stored_purchase_changed_to_another_currency_keeps_its_amount_and_is_counted_as_skipped() {
+    let setup = setup();
+    let dollars = posted("t-1", 8000, "2026-12-01", "HOTEL");
+    setup.apply(update(vec![dollars], vec![], &[], "c1"), 0);
+    let before = transactions(path(&setup));
+    setup.apply(foreign("t-1", "c2"), 1);
+    let after = transactions(path(&setup));
+    assert_eq!(after.len(), 1);
+    assert_eq!((after[0].amount, after[0].counted), (8000, true));
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!(
+        refusal_states(&setup),
+        [state_of(Some("t-1"), "not_usd", None)]
+    );
+}
+
 /// An update that only refuses writes a batch for its refusals; an update that resolves nothing and refuses nothing writes none.
 #[test]
 fn an_update_that_only_refuses_still_writes_its_batch() {
