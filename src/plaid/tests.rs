@@ -186,6 +186,28 @@ pub(crate) async fn serve(replies: Vec<Reply>) -> Fake {
     .await
 }
 
+/// A stand-in for polls that answers every read of an account list with `list` and any other request with the next of `replies`, in order, so a test of the rest of a poll does not name the list it ends with. It ends at a request that has no reply left.
+pub(crate) async fn serve_polls(list: Reply, replies: Vec<Reply>) -> Fake {
+    answering(move |listener, log| async move {
+        let mut replies = replies.into_iter();
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+            let next;
+            let reply = if request.path == "/accounts/get" {
+                &list
+            } else {
+                let Some(reply) = replies.next() else { return };
+                next = reply;
+                &next
+            };
+            log.lock().unwrap().push(request);
+            answer(&mut stream, reply).await;
+        }
+    })
+    .await
+}
+
 /// A stand-in that answers every request for a path with the reply `replies` names for it, for a test that cannot say how often a path is asked.
 pub(crate) async fn serve_by_path(replies: Vec<(&'static str, Reply)>) -> Fake {
     answering(move |listener, log| async move {

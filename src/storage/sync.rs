@@ -368,6 +368,50 @@ impl Database {
         )
     }
 
+    /// Stores that the bank answered at `now` with a list of the accounts of a connection whose provider's identifiers are in `listed`, and opens the closed ones among them again, in one batch with the engine as actor (ADR-0013 decision 8). An account that the list names has no `unlisted_since`; one that it leaves out keeps the time of the first list that did. When `now` is before the last answer, the clock was set back, and that time moves back as far, so the time the lists left the account out stays what it was. The times are bookkeeping with no journal entry, and are refused to the same connections as in [`Self::record_consent_expiry`]. Returns the batch, or `None` when no account was opened.
+    pub(crate) fn record_listed(
+        &self,
+        connection: ConnectionId,
+        provider_item: String,
+        listed: Vec<String>,
+        now: Timestamp,
+    ) -> Reply<Result<Option<BatchId>, StorageError>> {
+        let batch = NewBatch {
+            actor: Actor::Engine,
+            operation: Operation::ProviderSync,
+            now,
+        };
+        let listed = json!(listed).to_string();
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            let written = journal::write_batch_keeping(
+                conn,
+                &batch,
+                |journal| journal.open_listed(connection, &provider_item, &listed),
+                |tx| {
+                    tx.execute(
+                        "UPDATE accounts SET unlisted_since = CASE
+                             WHEN provider_account IN (SELECT value FROM json_each(?4)) THEN NULL
+                             WHEN unlisted_since IS NULL THEN ?1
+                             ELSE unlisted_since - max(list_answered_at - ?1, 0) END
+                         FROM provider_connections
+                         WHERE provider_connections.id = ?2 AND provider_connection_id = ?2
+                             AND provider_item = ?3 AND removed_at IS NULL",
+                        params![now.as_millisecond(), connection.0, provider_item, listed],
+                    )?;
+                    tx.execute(
+                        "UPDATE provider_connections SET list_answered_at = ?1
+                         WHERE id = ?2 AND provider_item = ?3 AND removed_at IS NULL",
+                        params![now.as_millisecond(), connection.0, provider_item],
+                    )?;
+                    Ok(())
+                },
+            );
+            let _ = reply.send(written.map(|(batch, ())| batch));
+        }));
+        receiver
+    }
+
     /// Runs `update`, which stores the reported value ?1 on the connection ?2 that holds the item ?3, in its own transaction.
     fn record_reported(
         &self,

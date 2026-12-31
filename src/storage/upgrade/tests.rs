@@ -1754,3 +1754,35 @@ fn step_26_keeps_every_refusal_and_its_journal_entries() {
         assert!(conn.execute_batch(refused).is_err(), "{refused}");
     }
 }
+
+/// Step 27 adds since when the bank's lists leave out an account, and when the newest list came. No list is stored yet, so an upgrade alone never warns about an account.
+#[test]
+fn step_27_keeps_every_account_and_stores_no_list_time() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(27)).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id, last_ok_at)
+             VALUES (1, 'sandbox', 'item-1', 'token', 1, 5), (2, 'sandbox', 'item-2', 'token', 1, NULL);
+         INSERT INTO accounts (id, name, closed, provider_connection_id, provider_account)
+             VALUES (1, 'Checking', 0, 1, 'account-1'), (2, 'Card', 1, 1, 'account-2'), (3, 'Savings', 0, 2, 'account-1'), (4, 'Cash', 0, NULL, NULL);",
+    )
+    .unwrap();
+    let kept = |conn: &Connection| {
+        rows(
+            conn,
+            "SELECT id, name, closed, provider_connection_id, provider_account FROM accounts ORDER BY id",
+        )
+    };
+    let before = kept(&conn);
+    run(&mut conn, STEPS).unwrap();
+    assert_eq!(kept(&conn), before);
+    let times: i64 = conn
+        .query_row(
+            "SELECT (SELECT count(unlisted_since) FROM accounts) + (SELECT count(list_answered_at) FROM provider_connections)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(times, 0);
+}

@@ -211,7 +211,7 @@ fn history_shows_the_owner_s_account_entries() {
         .write(
             batch(Actor::Owner, Operation::CloseAccount),
             Mode::Save,
-            move |journal| journal.close_account(created),
+            move |journal| journal.close_account(created, true),
         )
         .blocking_recv()
         .unwrap()

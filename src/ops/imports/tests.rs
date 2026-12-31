@@ -158,7 +158,7 @@ async fn the_owner_imports_an_ofx_file_into_an_open_account_and_not_into_a_close
     let request = CloseAccountRequest {
         id: fixture.account,
     };
-    close_account(&fixture.database, Caller::Owner, request, now())
+    close_account(&fixture.database, Caller::Owner, request, true, now())
         .await
         .unwrap();
     let closed = fixture.import(file, fixture.account).await.unwrap_err();
@@ -499,6 +499,7 @@ async fn an_import_names_an_account_that_exists_and_is_open() {
         CloseAccountRequest {
             id: fixture.account,
         },
+        true,
         now(),
     )
     .await

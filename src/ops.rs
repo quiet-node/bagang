@@ -793,7 +793,7 @@ impl OpError {
                 "nothing was stored; download the statement from the bank again as an OFX or QFX file that holds one account"
             }
             Self::AccountConnected => {
-                "an account of a connected bank cannot be closed on its own, and its posted purchases stay counted; removing the bank is not the way to close one account: it closes all of that bank's accounts and cannot be undone"
+                "an account of a connected bank cannot be closed on its own, unless sync status shows a `not_listed_warning` for it, and its posted purchases stay counted; removing the bank is not the way to close one account: it closes all of that bank's accounts and cannot be undone"
             }
             Self::CurrencyNotUsd => {
                 "state the currency as USD; a file in another currency cannot be imported"

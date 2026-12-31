@@ -47,6 +47,7 @@ pub(super) const STEPS: &[Step] = &[
     step!(24),
     step!(25),
     step!(26),
+    step!(27),
 ];
 
 /// The newest schema version this engine knows.

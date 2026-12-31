@@ -2,6 +2,7 @@
 
 use crate::plaid::{ConnectionState, History, PlaidClient, PlaidError, Skipped};
 use crate::scheduler::sources;
+use crate::secret::Secret;
 use crate::storage::{
     Applied, ConnectionId, Database, Job, PolledConnection, RETRY, StorageError, SyncFailure,
 };
@@ -175,7 +176,7 @@ pub(crate) async fn sync(
     }
 }
 
-/// Syncs `connection`, then reads its state once unless Plaid reported it gone or it is removed by then.
+/// Syncs `connection`, then reads its state and its account list once each; neither read depends on the other. A connection is not read when Plaid reported it gone, even if its removal could not be saved, nor when [`live_token`] finds none: that is judged on the stored connection, whatever its sync returned.
 async fn sync_and_note_consent(
     database: &Database,
     client: &PlaidClient,
@@ -184,41 +185,88 @@ async fn sync_and_note_consent(
 ) -> Report {
     let (id, provider_item) = (connection.id, connection.provider_item.clone());
     let report = sync(database, client, connection, now).await;
-    if !report.gone {
-        note_consent(database, client, id, provider_item, report.repaired_at, now).await;
+    if !report.gone
+        && let Some(token) = live_token(database, id, &provider_item).await
+    {
+        let item = provider_item.clone();
+        note_consent(database, client, id, item, &token, report.repaired_at, now).await;
+        note_listed(database, client, id, provider_item, &token, now).await;
     }
     report
 }
 
-/// Reads the connection's state once and records that it needs a repair when the state says so, also after a sync that succeeded, unless the owner finished a repair after the sync read `repaired_at` (ADR-0013 decision 6). Stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops. Stores when Plaid last reached the bank too, so old data at Plaid is noticed even when the syncs succeed; without such a time the stored one stays (ADR-0004 decision 8). Stores Plaid's identifier for its bank too, when the connection has none, so a second sign-in there is refused (ADR-0013 decision 5), and the name Plaid gives the bank, when it gives one, for the question before a removal. The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A connection is not read when Plaid reported it gone, even if its removal could not be saved, nor when it is removed by then, nor when the connection stored under this identifier no longer has the `provider_item` that was synced, as after a restore: each is judged on the stored connection, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
-async fn note_consent(
+/// The access token of `connection` as stored now, or `None` when the connection is removed, no longer has the `provider_item` that was synced, as after a restore, or cannot be read, which is logged.
+async fn live_token(
     database: &Database,
-    client: &PlaidClient,
     connection: ConnectionId,
-    provider_item: String,
-    repaired_at: Option<i64>,
-    now: Timestamp,
-) {
+    provider_item: &str,
+) -> Option<Secret> {
     let read = database
         .read(|reader| reader.connections_to_poll())
         .await
         .map_err(|error| error.to_string())
         .and_then(|read| read.map_err(|error| sources(&error)));
-    let live = match read {
-        Ok(live) => live,
+    match read {
+        Ok(live) => live
+            .into_iter()
+            .find(|read| read.id == connection && read.provider_item == provider_item)
+            .map(|read| read.access_token),
         Err(reason) => {
             tracing::error!(%reason, op = "bank_sync", "a connection's token could not be read");
+            None
+        }
+    }
+}
+
+/// Reads the connection's account list once and stores which of its accounts the bank names at `now`, so the status can warn about an account the bank no longer shares; a closed account it names is opened again (ADR-0013 decision 8). The poll makes this one call after each sync of the connection. Plaid answers `NO_ACCOUNTS` instead of an empty list. Any other failed read, a failed write, or a list of another connection, is logged and changes nothing else.
+async fn note_listed(
+    database: &Database,
+    client: &PlaidClient,
+    connection: ConnectionId,
+    provider_item: String,
+    token: &Secret,
+    now: Timestamp,
+) {
+    let accounts = match client.accounts(token).await {
+        Ok(listed) if listed.item_id == provider_item => listed
+            .accounts
+            .into_iter()
+            .map(|account| account.account_id)
+            .collect(),
+        Err(PlaidError::Refused {
+            code: Some(code), ..
+        }) if code.as_str() == "NO_ACCOUNTS" => Vec::new(),
+        Ok(_) => {
+            tracing::warn!(
+                op = "bank_sync",
+                "the account list read is of another connection"
+            );
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(op = "bank_sync", reason = %error, "a connection's account list could not be read");
             return;
         }
     };
-    let Some(token) = live
-        .into_iter()
-        .find(|read| read.id == connection && read.provider_item == provider_item)
-        .map(|read| read.access_token)
-    else {
-        return;
-    };
-    let state = client.connection_state(&token).await;
+    let reply = database
+        .record_listed(connection, provider_item, accounts, now)
+        .await;
+    if let Err(reason) = stored(reply) {
+        tracing::warn!(op = "bank_sync", reason = %reason, "the accounts a bank lists could not be recorded");
+    }
+}
+
+/// Reads the connection's state once and records that it needs a repair when the state says so, also after a sync that succeeded, unless the owner finished a repair after the sync read `repaired_at` (ADR-0013 decision 6). Stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops. Stores when Plaid last reached the bank too, so old data at Plaid is noticed even when the syncs succeed; without such a time the stored one stays (ADR-0004 decision 8). Stores Plaid's identifier for its bank too, when the connection has none, so a second sign-in there is refused (ADR-0013 decision 5), and the name Plaid gives the bank, when it gives one, for the question before a removal. The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
+async fn note_consent(
+    database: &Database,
+    client: &PlaidClient,
+    connection: ConnectionId,
+    provider_item: String,
+    token: &Secret,
+    repaired_at: Option<i64>,
+    now: Timestamp,
+) {
+    let state = client.connection_state(token).await;
     if matches!(
         state.as_ref().map(|item| &item.state),
         Ok(ConnectionState::NeedsRepair) | Err(PlaidError::LoginRequired)

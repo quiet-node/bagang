@@ -46,6 +46,7 @@ async fn close(fixture: &Fixture, id: AccountId) -> Result<ClosedAccount, OpErro
         &fixture.database,
         Caller::Owner,
         CloseAccountRequest { id },
+        true,
         now(),
     )
     .await

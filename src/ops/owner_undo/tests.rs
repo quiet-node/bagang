@@ -134,7 +134,7 @@ async fn the_owner_undoes_the_close_of_an_account_which_then_accepts_an_import()
     let request = CloseAccountRequest {
         id: fixture.account,
     };
-    close_account(&fixture.database, Caller::Owner, request, now())
+    close_account(&fixture.database, Caller::Owner, request, true, now())
         .await
         .unwrap();
     let closed = fixture.last_batch();
@@ -290,7 +290,7 @@ async fn each_owner_command_that_writes_a_batch_answers_with_it_and_with_none_wh
     let close = || CloseAccountRequest {
         id: fixture.account,
     };
-    let closed = close_account(&fixture.database, Caller::Owner, close(), now())
+    let closed = close_account(&fixture.database, Caller::Owner, close(), true, now())
         .await
         .unwrap();
     let closing = fixture.last_batch();
@@ -298,7 +298,7 @@ async fn each_owner_command_that_writes_a_batch_answers_with_it_and_with_none_wh
         serde_json::to_value(&closed).unwrap(),
         serde_json::json!({"closed": true, "batch": closing.0})
     );
-    let again = close_account(&fixture.database, Caller::Owner, close(), now())
+    let again = close_account(&fixture.database, Caller::Owner, close(), true, now())
         .await
         .unwrap();
     assert_eq!(
