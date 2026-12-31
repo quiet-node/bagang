@@ -213,7 +213,7 @@ jobs:
           fi
           python3 "$script" "$base" "$head"
 
-  # E08 failed 12 of 70 runs, only under CPU load, and once in CI, so a plain rerun on an idle runner misses a timing-sensitive test that is wrong. On a pull request, each test that the change adds or alters, and whose body uses `tokio::time`, `thread::sleep`, `Instant`, `reqwest` or `TcpListener`, runs 20 times while one busy loop per core runs. A property test is not rerun. The selection reads only the source text, so a change with no such test skips the toolchain and the build and ends within seconds. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped; on any event but a pull request its steps do nothing.
+  # E08 failed 12 of 70 runs, only under CPU load, and once in CI, so a plain rerun on an idle runner misses a timing-sensitive test that is wrong. On a pull request, the tests of each file that the change adds or alters, and whose text names `tokio::time`, `thread::sleep`, `Instant`, `reqwest` or `TcpListener`, run one after the other 20 times while busy loops take the CPU. A property test runs only a few cases each time. The selection reads only the source text, so a change with no such file skips the toolchain and the build and ends within seconds. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped; on any event but a pull request its steps do nothing.
   loaded-reruns:
     name: loaded reruns
     runs-on: ubuntu-latest
@@ -225,7 +225,7 @@ jobs:
           fetch-depth: 0
       - name: Test the loaded-rerun check
         run: python3 .github/scripts/test_loaded_reruns.py
-      - name: Select the timing-sensitive tests the change adds or alters
+      - name: Select the timing-sensitive files the change touches
         id: select
         if: github.event_name == 'pull_request'
         env:
@@ -250,7 +250,7 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - name: Rerun each of them 20 times under CPU load
+      - name: Rerun their tests 20 times under CPU load
         if: steps.select.outputs.any == 'true'
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}

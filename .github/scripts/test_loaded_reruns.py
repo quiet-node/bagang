@@ -4,272 +4,175 @@
 Usage: test_loaded_reruns.py
 
 Each case commits a base, applies a change on a branch, and runs the check with
-a stand-in `cargo` that lists a fixed set of tests and records each test it is
-asked to run. A case expects the check's exit code, the number of runs of each
-test, and text that the output must hold.
+a stand-in `cargo` that lists a fixed set of tests for each target and records
+each process it is asked to start. A case expects the check's exit code, the
+processes it started, and text that the output must hold.
 """
 
+import json
 import os
 import stat
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 CHECK = Path(__file__).resolve().with_name("loaded_reruns.py")
 
-# The stand-in cargo lists LISTED, appends each test it is asked to run to `runs.log`, and fails on run number FAIL_AT of the test FAIL_TEST.
+# The stand-in cargo lists the tests of the target from LISTED, appends each other run to `runs.log`, and fails on run number FAIL_AT of the process that holds the test FAIL_TEST.
 FAKE_CARGO = """#!/usr/bin/env python3
-import os, sys
+import json, os, sys
 args = sys.argv[1:]
-if "--list" in args and "LIST_FAILS" in os.environ:
-    print(os.environ["LIST_FAILS"])
-    sys.exit(1)
-if "--list" in args:
-    print("\\n".join(path + ": test" for path in os.environ["LISTED"].split(",")))
+split = args.index("--")
+target = " ".join(args[2:split])
+tail = args[split + 1:]
+if "--list" in tail:
+    if "LIST_FAILS" in os.environ:
+        print(os.environ["LIST_FAILS"])
+        sys.exit(1)
+    print("\\n".join(path + ": test" for path in json.loads(os.environ["LISTED"]).get(target, [])))
     sys.exit(0)
-path = args[args.index("--exact") + 1]
+names = [a for a in tail[tail.index("--exact") + 1:tail.index("--color")] if a != "--test-threads=1"]
+entry = [target, names, "--test-threads=1" in tail, os.environ.get("PROPTEST_CASES")]
 with open("runs.log", "a") as log:
-    log.write(path + "\\n")
+    log.write(json.dumps(entry) + "\\n")
 sys.stdout.write(os.environ.get("PRINTS", ""))
-count = open("runs.log").read().split().count(path)
-if os.environ.get("FAIL_TEST") == path and count == int(os.environ["FAIL_AT"]):
-    print("test " + path + " ... FAILED")
+count = sum(json.loads(line)[1] == names for line in open("runs.log"))
+if os.environ.get("FAIL_TEST") in names and count == int(os.environ["FAIL_AT"]):
+    print("test " + os.environ["FAIL_TEST"] + " ... FAILED")
     sys.exit(101)
-print("test result: ok. 1 passed; 0 failed")
+print("test result: ok. " + os.environ.get("RESULT", str(len(names)) + " passed; 0 failed; 0 ignored"))
 """
 
-BASE_SOURCE = """use std::time::Instant;
-
+TIMED = """// A wait that the runtime's clock ends, long enough in text for git to follow a rename of its file.
 #[tokio::test]
-async fn waits_for_the_server() {
-    let started = Instant::now();
-    run().await;
-    assert!(started.elapsed().as_secs() < 5);
-}
-
-#[test]
-fn adds_two_numbers() {
-    assert_eq!(1 + 1, 2);
-}
-
-fn helper() {
-    std::thread::sleep(std::time::Duration::from_millis(1));
-}
-"""
-
-LISTED = "mod_a::tests::waits_for_the_server,mod_a::tests::adds_two_numbers,mod_a::tests::new_test,mod_a::tests::slow_property"
-
-
-def with_added(text):
-    """Return the base source with text appended."""
-    return BASE_SOURCE + "\n" + text
-
-
-NEW_TIMED = """#[tokio::test]
-async fn new_test() {
+async fn waits() {
     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
 }
 """
+PLAIN = """#[test]
+fn adds() {
+    assert_eq!(1 + 1, 2);
+}
+"""
 
-# Each case: name, new source of src/lib.rs (None leaves the base), environment, expected exit code, runs of each test as {name: count}, and text the output must hold.
+BASE = {
+    "src/lib.rs": "mod a;\nmod plain;\n",
+    "src/a.rs": "mod tests;\n",
+    "src/a/tests.rs": TIMED,
+    "src/plain.rs": PLAIN,
+    "tests/engine/main.rs": "mod flows;\n",
+    "tests/engine/flows.rs": "use std::time::Instant;\n" + PLAIN,
+    "tests/one.rs": "// reqwest\n" + PLAIN,
+}
+
+LISTED = {
+    "--lib": ["a::tests::waits", "a::other::tests::more", "ab::tests::not_of_a", "plain::adds", "b::t", "c::t"],
+    "--test engine": ["flows::adds", "start::adds"],
+    "--test one": ["adds"],
+}
+
+A = ("--lib", ("a::tests::waits", "a::other::tests::more"))
+TESTS_OF_A = ("--lib", ("a::tests::waits",))
+FLOWS = ("--test engine", ("flows::adds",))
+CHANGED = TIMED.replace("(1)", "(2)")
+
+# Each case: name, files of the change ({path: text, or None to delete}), environment, expected exit code, processes as {(target, names): runs}, and text the output must hold.
 CASES = [
-    ("no change reruns nothing", None, {}, 0, {}, "Nothing to rerun"),
-    ("an added test that waits on tokio time", with_added(NEW_TIMED), {}, 0, {"mod_a::tests::new_test": 20}, "20 runs passed"),
-    (
-        "an added test that uses neither time nor sockets",
-        with_added("#[test]\nfn new_test() {\n    assert_eq!(2 + 2, 4);\n}\n"),
-        {}, 0, {}, "Nothing to rerun",
-    ),
-    (
-        "a changed line in a sleeping test selects it and not the unchanged one",
-        BASE_SOURCE.replace("< 5", "< 6"), {}, 0, {"mod_a::tests::waits_for_the_server": 20}, "20 runs passed",
-    ),
-    (
-        "a deleted line inside a sleeping test selects it",
-        BASE_SOURCE.replace("    run().await;\n", ""), {}, 0, {"mod_a::tests::waits_for_the_server": 20}, "20 runs passed",
-    ),
-    (
-        "a changed helper that is not a test is not rerun",
-        BASE_SOURCE.replace("from_millis(1)", "from_millis(2)"), {}, 0, {}, "Nothing to rerun",
-    ),
-    (
-        "a keyword in a comment or a string is not a use",
-        with_added('#[test]\nfn new_test() {\n    // An Instant is not used here.\n    let text = "reqwest and TcpListener";\n    assert!(!text.is_empty());\n}\n'),
-        {}, 0, {}, "Nothing to rerun",
-    ),
-    (
-        "a property test is not rerun",
-        with_added("proptest! {\n    #[test]\n    fn new_test(count in 0..9) {\n        let started = Instant::now();\n        prop_assert!(count < 10);\n    }\n}\n"),
-        {}, 0, {}, "Nothing to rerun",
-    ),
-    (
-        "a std thread sleep selects a plain test",
-        with_added("#[test]\nfn new_test() {\n    std::thread::sleep(std::time::Duration::from_millis(1));\n}\n"),
-        {}, 0, {"mod_a::tests::new_test": 20}, "20 runs passed",
-    ),
-    (
-        "a failure names the test and the run",
-        with_added(NEW_TIMED), {"FAIL_TEST": "mod_a::tests::new_test", "FAIL_AT": "7"}, 1,
-        {"mod_a::tests::new_test": 7}, "mod_a::tests::new_test failed on run 7 of 20",
-    ),
-    (
-        "what a failing test prints starts no GitHub command",
-        with_added(NEW_TIMED), {"FAIL_TEST": "mod_a::tests::new_test", "FAIL_AT": "1", "PRINTS": "::error::forged\r::error::again"}, 1,
-        {"mod_a::tests::new_test": 1}, "| ::error::forged\n| ::error::again",
-    ),
-    (
-        "GIT_DIFF_OPTS does not widen the changed lines",
-        BASE_SOURCE.replace("from_millis(1)", "from_millis(2)"), {"GIT_DIFF_OPTS": "--unified=20"}, 0, {}, "Nothing to rerun",
-    ),
-    (
-        "lone carriage returns do not shift the lines of a test",
-        "//" + " a\r" * 40 + "\n" + BASE_SOURCE.replace("< 5", "< 6"), {}, 0, {"mod_a::tests::waits_for_the_server": 20}, "20 runs passed",
-    ),
-    (
-        "a test attribute after code and a lone carriage return is read",
-        with_added("fn other() {}\r" + NEW_TIMED), {}, 0, {"mod_a::tests::new_test": 20}, "20 runs passed",
-    ),
-    (
-        "an added line that looks like a file header does not drop the lines after it",
-        "/*\n++ /dev/null\n*/\n" + BASE_SOURCE.replace("< 5", "< 6"), {}, 0, {"mod_a::tests::waits_for_the_server": 20}, "20 runs passed",
-    ),
-    (
-        "a test missing from the list is skipped with a warning",
-        with_added(NEW_TIMED.replace("new_test", "unlisted_test")), {}, 0, {}, "unlisted_test is not in the test list",
-    ),
+    ("no change reruns nothing", {}, {}, 0, {}, "Nothing to rerun"),
+    ("a changed test file reruns its module", {"src/a/tests.rs": CHANGED}, {}, 0, {TESTS_OF_A: 20}, "20 runs of 1 test(s) passed"),
+    ("a changed file reruns everything under its module", {"src/a.rs": "// Instant\nmod tests;\n"}, {}, 0, {A: 20}, "20 runs of 2 test(s) passed"),
+    ("a mod.rs stands for its directory", {"src/a/mod.rs": "// thread::sleep\n"}, {}, 0, {A: 20}, "passed"),
+    ("a file under tests picks its binary and module", {"tests/engine/flows.rs": "use std::time::Instant;\n" + PLAIN + "\n"}, {}, 0, {FLOWS: 20}, "passed"),
+    ("the main file of a test binary picks the whole binary", {"tests/engine/main.rs": "// TcpListener\n"}, {}, 0, {("--test engine", tuple(LISTED["--test engine"])): 20}, "passed"),
+    ("a single test file picks its binary", {"tests/one.rs": "// reqwest!\n" + PLAIN}, {}, 0, {("--test one", ("adds",)): 20}, "passed"),
+    ("the crate root picks the whole library", {"src/lib.rs": "// Instant\n"}, {}, 0, {("--lib", tuple(LISTED["--lib"])): 20}, "passed"),
+    ("a file that names no keyword is not selected", {"src/plain.rs": PLAIN + "\n// more\n"}, {}, 0, {}, "Nothing to rerun"),
+    ("a removed keyword still selects", {"src/a/tests.rs": PLAIN}, {}, 0, {TESTS_OF_A: 20}, "passed"),
+    ("a renamed file is read under its old name", {"src/a/tests.rs": None, "src/b.rs": TIMED.replace("tokio::time::sleep", "pause")}, {}, 0, {("--lib", ("b::t",)): 20}, "passed"),
+    ("a deleted file is not selected", {"src/a/tests.rs": None}, {}, 0, {}, "Nothing to rerun"),
+    ("a selected file without a test says so", {"src/c/helpers.rs": "// Instant\n"}, {}, 0, {}, "Holds no test: src/c/helpers.rs"),
+    ("a file whose tests are not listed is refused", {"src/d.rs": "// Instant\n" + PLAIN}, {}, 2, {}, "src/d.rs holds a test"),
+    ("a file that lost its tests to no list is fine", {"src/plain.rs": None, "src/e.rs": "// Instant\n"}, {}, 0, {}, "Holds no test: src/e.rs"),
+    ("a test outside src and tests is refused", {"build.rs": "// Instant\n" + PLAIN}, {}, 2, {}, "build.rs holds a test"),
+    ("a path attribute is refused", {"src/a/tests.rs": CHANGED, "src/f.rs": '#[path = "g.rs"]\nmod f;\n'}, {}, 2, {}, "#[path]"),
+    ("a path attribute inside cfg_attr is refused", {"src/a/tests.rs": CHANGED, "src/f.rs": '#[cfg_attr(unix, path = "g.rs")]\nmod f;\n'}, {}, 2, {}, "#[path]"),
+    ("a module name that is not ASCII is refused", {"src/n\u00e9.rs": "// Instant\n"}, {}, 2, {}, "not plain ASCII"),
+    ("a listed line that is no test path is refused", {"src/a/tests.rs": CHANGED}, {"LISTED": json.dumps({"--lib": ["a::tests::::error::forged"]})}, 2, {}, "cannot read this test path"),
+    ("a failed test list stops the check", {"src/a/tests.rs": CHANGED}, {"LIST_FAILS": "::error::forged"}, 2, {}, "| ::error::forged"),
+    ("a failure names the test and the run", {"src/a/tests.rs": CHANGED}, {"FAIL_TEST": "a::tests::waits", "FAIL_AT": "7"}, 1, {TESTS_OF_A: 7}, "a::tests::waits failed on run 7 of 20"),
+    ("what a failing test prints starts no GitHub command", {"src/a/tests.rs": CHANGED}, {"FAIL_TEST": "a::tests::waits", "FAIL_AT": "1", "PRINTS": "::error::forged\r::error::again\n"}, 1, {TESTS_OF_A: 1}, "| ::error::forged\n| ::error::again"),
+    ("tests that are all ignored are not rerun", {"src/a/tests.rs": CHANGED}, {"RESULT": "0 passed; 0 failed; 1 ignored"}, 0, {TESTS_OF_A: 1}, "ran no test"),
 ]
 
 
-IGNORED_SOURCE = BASE_SOURCE.replace("#[tokio::test]", "#[ignore]\n\n#[tokio::test]", 1)
+def git(folder, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=folder, check=True, capture_output=True)
 
 
-# Git settings that each change what a plain `git diff` prints.
-HOSTILE_SETTINGS = {
-    "color.ui": "always", "diff.noprefix": "true", "diff.external": "true", "diff.interHunkContext": "50",
-    "diff.algorithm": "patience", "diff.context": "0",
-}
+def write(folder, files):
+    for name, text in files.items():
+        path = Path(folder, name)
+        if text is None:
+            path.unlink()
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="")
 
 
-def git(repo, *args):
-    """Run git in repo and return its standard output."""
-    return subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True,
-        env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"},
-    ).stdout
-
-
-def run_case(source, environment, base="main", flags=(), attributes=None, base_source=BASE_SOURCE, settings=None, output=lambda result: result.stdout + result.stderr):
-    """Build the case in a fresh repository and return the check's exit code, output, and runs of each test."""
-    with tempfile.TemporaryDirectory() as tmp:
-        repo = Path(tmp) / "repo"
-        (repo / "src").mkdir(parents=True)
-        git(repo, "init", "-q", "-b", "main")
-        (repo / "src/lib.rs").write_text(base_source)
+def run_case(files, environment, base="main", flags=()):
+    """Return the exit code, standard output, standard error, and the processes started."""
+    with tempfile.TemporaryDirectory() as folder:
+        cargo = Path(folder, "cargo")
+        cargo.write_text(FAKE_CARGO)
+        cargo.chmod(cargo.stat().st_mode | stat.S_IXUSR)
+        repo = Path(folder, "repo")
+        repo.mkdir()
+        git(repo, "init", "--initial-branch=main")
+        write(repo, BASE)
         git(repo, "add", "-A")
-        git(repo, "commit", "-q", "-m", "base")
-        git(repo, "checkout", "-q", "-b", "change")
-        if source is not None:
-            (repo / "src/lib.rs").write_text(source)
-        if attributes is not None:
-            (repo / ".gitattributes").write_text(attributes)
+        git(repo, "commit", "-m", "base")
+        git(repo, "checkout", "-b", "change")
+        write(repo, files)
         git(repo, "add", "-A")
-        git(repo, "commit", "-q", "--allow-empty", "-m", "change")
-        for name, value in (settings or {}).items():
-            git(repo, "config", name, value)
-        fake = Path(tmp) / "cargo"
-        fake.write_text(FAKE_CARGO)
-        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        git(repo, "commit", "--allow-empty", "-m", "change")
         result = subprocess.run(
-            [sys.executable, str(CHECK), *flags, base, "change"], cwd=repo, capture_output=True, text=True,
-            env={**os.environ, "CARGO": str(fake), "LISTED": LISTED, **environment},
+            [sys.executable, "-B", str(CHECK), *flags, base, "change"],
+            cwd=repo, capture_output=True, text=True, encoding="utf-8",
+            env={**os.environ, "CARGO": str(cargo), "LISTED": json.dumps(LISTED), **environment},
         )
         log = repo / "runs.log"
-        runs = {}
-        for path in log.read_text().split() if log.exists() else []:
-            runs[path] = runs.get(path, 0) + 1
-        return result.returncode, output(result), runs
+        entries = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return result.returncode, result.stdout, result.stderr, entries
 
 
 def main():
-    failures = 0
-    total = 0
+    results = []
 
-    def report(name, expected, code, output, ok):
-        nonlocal failures, total
-        total += 1
-        print(f"{'ok' if ok else 'FAIL':4} expected {expected}, got {code}: {name}")
-        if not ok:
-            failures += 1
-            print(output)
+    def report(name, expected, got, output, passed):
+        results.append(passed)
+        if not passed:
+            print(f"FAIL expected {expected}, got {got}: {name}\n{output}")
 
-    for name, source, environment, expected, runs_expected, text in CASES:
-        code, output, runs = run_case(source, environment)
-        report(name, expected, code, output, code == expected and runs == runs_expected and text in output)
-    code, output, runs = run_case(with_added(NEW_TIMED), {}, flags=("--select-only",))
-    report("selecting only runs nothing", 0, code, output, code == 0 and runs == {} and output.strip() == "new_test")
-    code, output, runs = run_case(with_added(NEW_TIMED), {}, flags=("--select-only",), attributes="*.rs -diff\n")
-    report("an attribute that turns diffs off hides no test", 0, code, output, code == 0 and output.strip() == "new_test")
-    waits = {"mod_a::tests::waits_for_the_server": 20}
-    code, output, runs = run_case(BASE_SOURCE, {}, base_source=IGNORED_SOURCE)
-    report("a removed attribute selects the test below it", 0, code, output, code == 0 and runs == waits)
-    removed = BASE_SOURCE[: BASE_SOURCE.index("#[tokio::test]")] + BASE_SOURCE[BASE_SOURCE.index("#[test]") :]
-    code, output, runs = run_case(removed, {})
-    report("a removed test selects no other test", 0, code, output, code == 0 and runs == {})
-    variables = {"GIT_DIFF_OPTS": "--unified=20", "GIT_EXTERNAL_DIFF": "true"}
-    code, output, runs = run_case(BASE_SOURCE.replace("< 5", "< 6"), variables, settings=HOSTILE_SETTINGS)
-    report("hostile git settings change no selection", 0, code, output, code == 0 and runs == waits)
-    for name, comment in (("opens a block comment", "// a\r/*\n"), ("opens a string", "// a\r\"\n")):
-        code, output, runs = run_case(with_added(comment + NEW_TIMED), {})
-        report(f"a comment that {name} after a carriage return hides no test", 0, code, output, code == 0 and runs == {"mod_a::tests::new_test": 20})
-    code, output, runs = run_case(with_added(NEW_TIMED.replace("\nasync", "\n// a\rb\nasync")), {})
-    report("a comment with a carriage return below the attribute hides no test", 0, code, output, code == 0 and runs == {"mod_a::tests::new_test": 20})
-    code, output, runs = run_case(with_added(NEW_TIMED), {"LISTED": "::error::forged::new_test,mod_a::tests::new_test"})
-    forged = any(line.startswith("::error::forged") for line in output.split("\n"))
-    report("a listed line that is no test path stops the rerun", 2, code, output, code == 2 and runs == {} and not forged)
-    code, output, _ = run_case(with_added(NEW_TIMED), {"LIST_FAILS": "::error::forged"})
-    report("a failed test list starts no GitHub command", 2, code, output, code == 2 and "| ::error::forged" in output)
-    with tempfile.TemporaryDirectory() as stubs:
-        stub = Path(stubs) / "git"
-        stub.write_text("#!/bin/sh\nprintf 'broken\\n::error::forged\\n' >&2\nexit 1\n")
-        stub.chmod(0o755)
-        code, output, _ = run_case(None, {"PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}"})
-        report("a git error starts no GitHub command", 2, code, output, code == 2 and "| ::error::forged" in output)
-    with tempfile.TemporaryDirectory() as home:
-        (Path(home) / ".gitconfig").write_text("[safe]\n\tdirectory = *\n")
-        another_owner = {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1", "HOME": home}
-        code, output, runs = run_case(BASE_SOURCE.replace("< 5", "< 6"), another_owner)
-        report("a checkout of another user that safe.directory allows is read", 0, code, output, code == 0 and runs == waits)
-    one = {"mod_a::tests::new_test": 20}
-    timed = "fn new_test() {\n    let _ = std::time::Instant::now();\n}\n"
-    above = "#[cfg_attr(\n    all(),\n    ignore\n)]\n"
-    for name, before, after in (
-        ("a removed attribute over several lines above the test attribute", above + "#[test]\n" + timed, "#[test]\n" + timed),
-        ("a removed attribute over several lines below the test attribute", "#[test]\n" + above + timed, "#[test]\n" + timed),
-        ("a changed string in an attribute above a blank line", '#[cfg(feature = "a")]\n\n#[test]\n' + timed, '#[cfg(feature = "b")]\n\n#[test]\n' + timed),
-    ):
-        code, output, runs = run_case(with_added(after), {}, base_source=with_added(before))
-        report(f"{name} selects the test", 0, code, output, code == 0 and runs == one)
-    twice = "mod a {\n#[test]\n" + timed + "}\nmod b {\n#[test]\n" + timed + "}\n"
-    code, output, runs = run_case(with_added(twice.replace("now();", "now(); let _x = 1;", 1)), {}, base_source=with_added(twice))
-    report("two tests with one name stop the rerun", 2, code, output, code == 2 and "src/lib.rs:" in output)
-    code, output, runs = run_case(with_added("#[test]\n#[allow(unused,\r unused_mut)]\n" + timed), {})
-    report("a carriage return inside an attribute hides no test", 0, code, output, code == 0 and runs == one)
-    code, output, runs = run_case(with_added(NEW_TIMED), {"LISTED": "m\u00f3dulo::tests::new_test"})
-    report("a test in a module with a non-ASCII name stops the rerun", 2, code, output, code == 2 and "write it plainly" in output)
-    for name, added in (
-        ("a test attribute on no function", "#[test]\nconst X: u8 = 1;\n"),
-        ("a test a macro writes", "macro_rules! t {\n    ($n:ident) => {\n        #[test]\n        fn $n() {}\n    };\n}\n"),
-    ):
-        code, output, runs = run_case(with_added(added), {}, flags=("--select-only",))
-        report(f"{name} stops the selection", 2, code, output, code == 2 and "src/lib.rs:" in output)
-    # CI reads the selected names from standard output, so the reason for a refusal goes to standard error.
-    code, output, _ = run_case(with_added("#[test]\nconst X: u8 = 1;\n"), {}, flags=("--select-only",), output=lambda result: result.stderr)
-    report("a refused selection says why on standard error", 2, code, output, code == 2 and "write it plainly" in output)
-    code, output, _ = run_case(None, {}, base="0" * 40)
-    report("unknown base commit", 2, code, output, code == 2)
-    print(f"{total - failures} of {total} cases passed.")
-    return 1 if failures else 0
+    for name, files, environment, expected, processes, text in CASES:
+        code, out, err, entries = run_case(files, environment)
+        runs = Counter((target, tuple(names)) for target, names, _, _ in entries)
+        report(name, expected, code, out + err, code == expected and runs == processes and text in out + err)
+        if entries:
+            report(f"{name}: one thread and few property cases", True, entries[0][2:], out, entries[0][2:] == [True, "8"])
+    code, out, err, entries = run_case({"src/a/tests.rs": CHANGED}, {}, flags=("--select-only",))
+    report("select-only prints the files and runs nothing", 0, code, out + err, code == 0 and out == "selected: src/a/tests.rs\n" and not entries)
+    code, out, err, _ = run_case({"src/n\u00e9.rs": "// Instant\n"}, {}, flags=("--select-only",))
+    report("a refused selection says why on standard error", 2, code, out + err, code == 2 and "not plain ASCII" in err)
+    for flags in (("--select-only",), ()):
+        code, out, err, _ = run_case({"::error::x.rs": "// Instant\n"}, {}, flags=flags)
+        forged = [line for line in (out + err).splitlines() if line.startswith("::")]
+        report(f"a file name starts no GitHub command {flags}", 0, code, out + err, code == 0 and not forged and "x.rs" in out)
+    code, out, err, _ = run_case({}, {}, base="0" * 40)
+    report("unknown base commit", 2, code, out + err, code == 2 and "could not read the change" in err)
+    print(f"{sum(results)} of {len(results)} cases passed.")
+    return 0 if all(results) else 1
 
 
 if __name__ == "__main__":
