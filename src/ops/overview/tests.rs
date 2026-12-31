@@ -1319,6 +1319,78 @@ async fn a_counted_purchase_changed_to_another_currency_is_listed_where_its_amou
     }
 }
 
+/// Removing a bank ends the link of its pending purchase, so no total holds the earlier amount any more, and the period of that amount no longer lists the copy in another currency.
+#[tokio::test]
+async fn a_changed_currency_is_not_listed_where_its_earlier_amount_is_no_longer_counted() {
+    let setup = setup();
+    let pending = Transaction {
+        pending: true,
+        ..purchase("t-1", 2000)
+    };
+    setup
+        .sync(setup.bank, "item-1", vec![pending], History::Complete)
+        .await;
+    let foreign = Refusal {
+        account_id: None,
+        amount_text: None,
+        date: Some("2026-04-02".parse().unwrap()),
+        ..refusal("t-1", Refused::NotUsd)
+    };
+    setup
+        .sync_refusing(setup.bank, "item-1", Vec::new(), &[], vec![foreign])
+        .await;
+    let march = setup.march().await;
+    assert_eq!(march["pending"]["total"], 2000);
+    assert_eq!(march["refused"][0]["count"], 1);
+    setup.remove(setup.bank).await;
+    let march = setup.march().await;
+    assert_eq!(march["pending"]["total"], 0);
+    assert_eq!(march["refused"], serde_json::json!([]));
+    let april = setup
+        .read(OverviewRequest {
+            from: "2026-04-01".parse().unwrap(),
+            to: "2026-04-30".parse().unwrap(),
+            cursor: None,
+        })
+        .await;
+    assert_eq!(april["refused"][0]["count"], 1);
+}
+
+/// The purchases of a removed bank stay counted, so its transactions in another currency stay listed. The bank connected again sends them once more, and nothing proves that they are the same ones, so each connection lists its own: one warning too many, never one too few (ADR-0023 decision 25).
+#[tokio::test]
+async fn a_skipped_currency_of_a_removed_bank_stays_listed_beside_the_one_sent_after_a_reconnect() {
+    let setup = setup();
+    let foreign = |id: &str| Refusal {
+        account_id: None,
+        amount_text: None,
+        ..refusal(id, Refused::NotUsd)
+    };
+    setup
+        .sync_refusing(
+            setup.bank,
+            "item-1",
+            Vec::new(),
+            &[],
+            vec![foreign("old-1")],
+        )
+        .await;
+    setup.remove(setup.bank).await;
+    let again = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    setup
+        .sync_refusing(again, "item-2", Vec::new(), &[], vec![foreign("new-1")])
+        .await;
+    let march = setup.march().await;
+    let listed: Vec<_> = march["refused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| (&entry["connection"], &entry["reason"], &entry["count"]))
+        .collect();
+    let (old, new) = (serde_json::json!(setup.bank.0), serde_json::json!(again.0));
+    let (reason, one) = (serde_json::json!("not_usd"), serde_json::json!(1));
+    assert_eq!(listed, [(&old, &reason, &one), (&new, &reason, &one)]);
+}
+
 #[tokio::test]
 async fn a_bank_plaid_has_not_reached_for_more_than_48_hours_is_named_until_plaid_reaches_it() {
     let setup = setup();
