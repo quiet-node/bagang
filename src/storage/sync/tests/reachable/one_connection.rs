@@ -411,8 +411,20 @@ impl Once {
         let path = &self.world.setup.path;
         let stored = transactions(path).into_iter().map(|row| (row.id, row));
         let stored: HashMap<TransactionId, StoredTransaction> = stored.collect();
-        let live = links(path).into_iter().filter(|link| !link.removed);
-        live.map(|link| (link.identifier, stored[&link.transaction].clone()))
+        // Only the links of the bank: a file import links its transactions too.
+        let raw = self.world.setup.raw();
+        let mut live = raw
+            .prepare(
+                "SELECT source_identifier, transaction_id FROM transaction_links
+                 WHERE provider_connection_id IS NOT NULL AND removed_at IS NULL ORDER BY id",
+            )
+            .unwrap();
+        live.query_map([], |row| Ok((row.get(0)?, TransactionId(row.get(1)?))))
+            .unwrap()
+            .map(|link| {
+                let (identifier, transaction): (String, TransactionId) = link.unwrap();
+                (identifier, stored[&transaction].clone())
+            })
             .collect()
     }
 
