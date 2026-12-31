@@ -1,6 +1,6 @@
 name: Release
 
-# A version tag that the owner pushed starts a release (ADR-0022 decision 5). The tag ruleset limits who creates a tag (ADR-0021 decision 16); this workflow still refuses a tag whose commit is not on the default branch, in any case (ADR-0022 decision 10).
+# A pushed version tag starts a release (ADR-0022 decision 5). The tag ruleset limits who creates a tag (ADR-0021 decision 16); this workflow still refuses a tag whose commit is not on the default branch, in any case (ADR-0022 decision 10).
 on:
   push:
     tags: ["v*"]
