@@ -34,6 +34,9 @@ on:
 permissions:
   contents: read
 
+# The patched code of a run must not be able to write a cache that a required check restores, so no step of this workflow gets a token that can save one.
+cache-mode: read
+
 env:
   CARGO_TERM_COLOR: never
 
@@ -66,7 +69,7 @@ jobs:
         run: |
           if [ -n "$PATCH" ]; then
             printf '%s' "$PATCH" | base64 -d | gunzip > "$RUNNER_TEMP/scratch.patch"
-            git apply --whitespace=nowarn "$RUNNER_TEMP/scratch.patch"
+            git apply --whitespace=nowarn --allow-empty "$RUNNER_TEMP/scratch.patch"
           fi
       - name: Install the pinned compiler
         run: rustup toolchain install
