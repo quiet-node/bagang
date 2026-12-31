@@ -207,8 +207,8 @@ REPO_CASES = [
     ("a call that cites an open money-loss issue anywhere passes", {"extra/more.rs": HIDDEN.replace("(1,", "(10,")}, 0, ["Checked 1 exemption(s)."]),
     ("an empty repository is clean", {}, 0, ["Checked 0 exemption(s)."]),
 ]
-ACCEPTED = {"311": OPEN_LOSS, "432": OPEN_LOSS, "436": OPEN_LOSS, "454": OPEN_LOSS, "462": OPEN_LOSS, "477": OPEN_LOSS, "544": OPEN_LOSS, "545": OPEN_LOSS}
-ACCEPTED_LINE = "Accepted for a release (ADR-0026 decision 29): #311, #432, #436, #454, #462, #477, #544, #545."
+ACCEPTED = {"311": OPEN_LOSS, "432": OPEN_LOSS, "436": OPEN_LOSS, "454": OPEN_LOSS, "462": OPEN_LOSS, "477": OPEN_LOSS, "534": OPEN_LOSS, "544": OPEN_LOSS, "545": OPEN_LOSS, "573": OPEN_LOSS, "605": OPEN_LOSS, "636": OPEN_LOSS}
+ACCEPTED_LINE = "Accepted for a release (ADR-0026 decision 29): #311, #432, #436, #454, #462, #477, #534, #544, #545, #573, #605, #636."
 OPEN_CASES = [
     ("no money-loss issue is open", ISSUES | {"10": {"state": "CLOSED", "labels": ["money-loss"]},
                                                "11": {"state": "OPEN", "labels": ["bug"]}}, 0,
@@ -219,8 +219,8 @@ OPEN_CASES = [
     ("one accepted one is open", {"432": OPEN_LOSS}, 0, ["Accepted for a release (ADR-0026 decision 29): #432."]),
     ("the accepted ones and another are open", ACCEPTED | {"338": OPEN_LOSS}, 1,
      [ACCEPTED_LINE, "No release while a money-loss issue is open: #338."]),
-    *[(f"#{n} is open: its exception ended with version 0.0.4", {str(n): OPEN_LOSS}, 1,
-       [f"No release while a money-loss issue is open: #{n}."]) for n in (534, 562, 573)],
+    ("#562 is open: its exception ended with version 0.0.4", {"562": OPEN_LOSS}, 1,
+     ["No release while a money-loss issue is open: #562."]),
     ("gh fails", {"broken": True}, 2, ["could not run", "502"]),
     ("gh answers with something else", {"issues": {}, "list_output": "[1]"}, 2, ["could not run"]),
 ]
