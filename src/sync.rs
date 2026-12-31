@@ -34,7 +34,7 @@ pub(crate) enum Outcome {
     Removed,
     /// The owner removed the connection while its update was fetched, so nothing was saved.
     RemovedMeanwhile,
-    /// The sync failed. It is tried again 15 minutes after the failure, or after the owner's repair when it needs one. The reason names no secret.
+    /// The sync failed. It is tried again 15 minutes after the failure, or 4 hours after it while the connection needs the owner's repair. The reason names no secret.
     Failed { reason: String },
 }
 
@@ -185,17 +185,18 @@ async fn sync_and_note_consent(
     let (id, provider_item) = (connection.id, connection.provider_item.clone());
     let report = sync(database, client, connection, now).await;
     if !report.gone {
-        note_consent(database, client, id, provider_item, now).await;
+        note_consent(database, client, id, provider_item, report.repaired_at, now).await;
     }
     report
 }
 
-/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). Stores when Plaid last reached the bank too, so old data at Plaid is noticed even when the syncs succeed; without such a time the stored one stays (ADR-0004 decision 8). Stores Plaid's identifier for its bank too, when the connection has none, so a second sign-in there is refused (ADR-0013 decision 5), and the name Plaid gives the bank, when it gives one, for the question before a removal. The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A connection is not read when Plaid reported it gone, even if its removal could not be saved, nor when it is removed by then, nor when the connection stored under this identifier no longer has the `provider_item` that was synced, as after a restore: each is judged on the stored connection, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
+/// Reads the connection's state once and records that it needs a repair when the state says so, also after a sync that succeeded, unless the owner finished a repair after the sync read `repaired_at` (ADR-0013 decision 6). Stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops. Stores when Plaid last reached the bank too, so old data at Plaid is noticed even when the syncs succeed; without such a time the stored one stays (ADR-0004 decision 8). Stores Plaid's identifier for its bank too, when the connection has none, so a second sign-in there is refused (ADR-0013 decision 5), and the name Plaid gives the bank, when it gives one, for the question before a removal. The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A connection is not read when Plaid reported it gone, even if its removal could not be saved, nor when it is removed by then, nor when the connection stored under this identifier no longer has the `provider_item` that was synced, as after a restore: each is judged on the stored connection, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
 async fn note_consent(
     database: &Database,
     client: &PlaidClient,
     connection: ConnectionId,
     provider_item: String,
+    repaired_at: Option<i64>,
     now: Timestamp,
 ) {
     let read = database
@@ -217,7 +218,21 @@ async fn note_consent(
     else {
         return;
     };
-    let item = match client.connection_state(&token).await {
+    let state = client.connection_state(&token).await;
+    if matches!(
+        state.as_ref().map(|item| &item.state),
+        Ok(ConnectionState::NeedsRepair) | Err(PlaidError::LoginRequired)
+    ) {
+        mark_for_repair(
+            database,
+            connection,
+            provider_item.clone(),
+            repaired_at,
+            now,
+        )
+        .await;
+    }
+    let item = match state {
         Ok(item) => item,
         Err(error) => {
             tracing::warn!(op = "bank_sync", reason = %error, "a connection's state could not be read");
@@ -336,17 +351,12 @@ pub(crate) async fn check(
     let unread = match state.map(|item| item.state) {
         Ok(ConnectionState::Healthy) => return,
         Ok(ConnectionState::NeedsRepair) | Err(PlaidError::LoginRequired) => {
-            let failure = SyncFailure {
-                reason: PlaidError::LoginRequired.to_string(),
-                needs_repair: true,
-                now,
-            };
-            failed(
+            mark_for_repair(
                 database,
                 connection,
                 first.provider_item,
                 first.repaired_at,
-                failure,
+                now,
             )
             .await;
             return;
@@ -419,27 +429,45 @@ async fn failed(
     Outcome::Failed { reason }
 }
 
+/// Records that `connection` needs the owner's repair, as [`sync`] does when Plaid refuses its fetch for that reason.
+async fn mark_for_repair(
+    database: &Database,
+    connection: ConnectionId,
+    provider_item: String,
+    repaired_at: Option<i64>,
+    now: Timestamp,
+) {
+    let failure = SyncFailure {
+        reason: PlaidError::LoginRequired.to_string(),
+        needs_repair: true,
+        now,
+    };
+    failed(database, connection, provider_item, repaired_at, failure).await;
+}
+
 /// `duration` in milliseconds.
 fn millis(duration: SignedDuration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// When `connection` is next synced, in milliseconds (ADR-0013 decision 8), or `None` while it waits for the owner's repair. A connection whose last sync failed is due 15 minutes after that failure, or at once when that failure lies in the future because the clock was set back or was stored before its time was kept. Otherwise it is due at once when it never synced, when the owner repaired it after its last sync, or when its last success lies in the future because the clock was set back; and else 2 minutes after its last success while its history is still loading, or the poll's period after it once the history is complete. A repair later than `now` was finished while the poll ran, or before the clock was set back: it makes the connection due when its time comes, if that is before the wait after its last success ends.
-fn due_at(connection: &PolledConnection, now: i64) -> Option<i64> {
-    if connection.repair_needed {
-        return None;
-    }
-    if connection.failing {
-        return Some(match connection.poll_failed_at {
-            Some(failed) if failed <= now => failed.saturating_add(millis(RETRY)),
+/// When `connection` is next synced, in milliseconds (ADR-0013 decision 8). A connection that waits for the owner's repair is due the poll's period after its last failed sync, because its sign-in can heal without a repair, and any other whose last sync failed is due 15 minutes after that failure. Either is due at once when that failure lies in the future because the clock was set back or was stored before its time was kept. Otherwise it is due at once when it never synced, when the owner repaired it after its last sync, or when its last success lies in the future because the clock was set back; and else 2 minutes after its last success while its history is still loading, or the poll's period after it once the history is complete. A repair later than `now` was finished while the poll ran, or before the clock was set back: it makes the connection due when its time comes, if that is before the wait after its last success ends.
+fn due_at(connection: &PolledConnection, now: i64) -> i64 {
+    if connection.repair_needed || connection.failing {
+        let wait = if connection.repair_needed {
+            Job::BankPoll.every()
+        } else {
+            RETRY
+        };
+        return match connection.poll_failed_at {
+            Some(failed) if failed <= now => failed.saturating_add(millis(wait)),
             _ => i64::MIN,
-        });
+        };
     }
     let Some(ok) = connection.last_ok_at else {
-        return Some(i64::MIN);
+        return i64::MIN;
     };
     if ok > now {
-        return Some(i64::MIN);
+        return i64::MIN;
     }
     let wait = if connection.history_complete {
         Job::BankPoll.every()
@@ -447,16 +475,16 @@ fn due_at(connection: &PolledConnection, now: i64) -> Option<i64> {
         LOADING
     };
     let wait_ends = ok.saturating_add(millis(wait));
-    Some(match connection.repaired_at {
+    match connection.repaired_at {
         Some(repaired) if repaired > ok => repaired.min(wait_ends),
         _ => wait_ends,
-    })
+    }
 }
 
 /// Whether `connection` is synced at `now`: [`due_at`] has come.
 fn due(connection: &PolledConnection, now: Timestamp) -> bool {
     let now = now.as_millisecond();
-    due_at(connection, now).is_some_and(|at| at <= now)
+    due_at(connection, now) <= now
 }
 
 /// How long after a poll at `now` that returned `reports` the bank poll runs again, with `connections` as stored after it: when the first connection is due, no later than the poll's period and no sooner than at once. A connection still due after its sync failed is one whose failure could not be saved, and waits 15 minutes, unless the owner repaired it since.
@@ -469,18 +497,18 @@ pub(crate) fn next_poll_in(
     let now = now.as_millisecond();
     let next = connections
         .iter()
-        .filter_map(|connection| {
+        .map(|connection| {
             let failed = reports.iter().any(|report| {
                 report.connection == connection.id
                     && report.failed()
                     && report.repaired_at == connection.repaired_at
             });
-            let at = due_at(connection, now)?;
-            Some(if failed && at <= now {
+            let at = due_at(connection, now);
+            if failed && at <= now {
                 now.saturating_add(millis(RETRY))
             } else {
                 at
-            })
+            }
         })
         .min();
     next.map_or(period, |next| {

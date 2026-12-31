@@ -17,4 +17,4 @@ jobs:
     permissions:
       contents: read
       issues: read
-    uses: quiet-node/keel/.github/workflows/pr-check.yml@bb2d5e655fa1f177ebe5a1a97cd25c11d843b881
+    uses: quiet-node/keel/.github/workflows/pr-check.yml@7c62933620c6f1cc7fcc09ceed0adc8c80a486e2

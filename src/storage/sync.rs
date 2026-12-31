@@ -69,13 +69,13 @@ pub(crate) struct LinkId(pub(crate) i64);
 #[serde(transparent)]
 pub(crate) struct RefusalId(pub(crate) i64);
 
-/// A sync that failed.
+/// A sync that failed, or a state read that asks for a repair.
 pub(crate) struct SyncFailure {
     /// The words the owner reads as the connection's error. They name no secret.
     pub(crate) reason: String,
     /// Whether the owner must sign in again (ADR-0013 decision 6).
     pub(crate) needs_repair: bool,
-    /// When the sync failed.
+    /// When that was learned.
     pub(crate) now: Timestamp,
 }
 
@@ -90,13 +90,13 @@ pub(crate) struct PolledConnection {
     pub(crate) cursor: String,
     /// When a sync last succeeded, in milliseconds, or `None` before the first.
     pub(crate) last_ok_at: Option<i64>,
-    /// Whether the last sync failed.
+    /// Whether the last sync failed, or the state read after it asked for a repair.
     pub(crate) failing: bool,
     /// Whether Plaid asked for a repair that the owner has not made.
     pub(crate) repair_needed: bool,
     /// When the owner last repaired the connection, in milliseconds.
     pub(crate) repaired_at: Option<i64>,
-    /// When the connection's last sync failed, in milliseconds, or `None` when it is not failing or failed before this time was kept.
+    /// When the connection's last failure was learned, in milliseconds, or `None` when it is not failing or failed before this time was kept.
     pub(crate) poll_failed_at: Option<i64>,
     /// Whether the provider reported the connection's whole history imported.
     pub(crate) history_complete: bool,
