@@ -212,6 +212,8 @@ jobs:
             echo "Running $script as the head commit has it."
           fi
           python3 "$script" "$base" "$head"
+      - name: Test the scratch tests workflow
+        run: bash .github/scripts/test-scratch-tests.sh
 
   # E08 failed 12 of 70 runs, only under CPU load, and once in CI, so a plain rerun on an idle runner misses a timing-sensitive test that is wrong. On a pull request, each test that the change adds or alters, and whose body uses `tokio::time`, `thread::sleep`, `Instant`, `reqwest` or `TcpListener`, runs 20 times while one busy loop per core runs. A property test is not rerun. The selection reads only the source text, so a change with no such test skips the toolchain and the build and ends within seconds. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped; on any event but a pull request its steps do nothing.
   loaded-reruns:

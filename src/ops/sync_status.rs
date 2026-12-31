@@ -43,7 +43,11 @@ pub(crate) async fn accounts_and_sync_status(
         .read(move |reader| {
             // One more than a page tells whether a next page exists.
             let accounts = reader.account_statuses(request.cursor, PAGE + 1, keys_stored, now)?;
-            Ok::<_, StorageError>((accounts, reader.accounts_total()?, reader.refused_counts()?))
+            Ok::<_, StorageError>((
+                accounts,
+                reader.accounts_total()?,
+                reader.refused_counts(None)?,
+            ))
         })
         .await
         .map_err(gone)??;

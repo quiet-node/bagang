@@ -447,6 +447,39 @@ async fn status_counts_the_open_refused_transactions_with_a_warning() {
     }
 }
 
+/// Sync status counts every skipped transaction still open, whatever its date, and says that no total includes it.
+#[tokio::test]
+async fn sync_status_counts_every_skipped_currency() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    add_account(&s.path, link, "checking");
+    let days = [
+        Some(jiff::civil::date(2020, 1, 1)),
+        Some(jiff::civil::date(2026, 12, 1)),
+        None,
+    ];
+    let refused = (1..)
+        .zip(days)
+        .map(|(number, date)| Refusal {
+            account_id: None,
+            amount_text: None,
+            date,
+            ..refusal(&format!("t-{number}"), Refused::NotUsd)
+        })
+        .collect();
+    s.update(link, Vec::new(), &[], refused).await;
+    let answer = serde_json::to_value(s.status(SyncStatusRequest::default()).await).unwrap();
+    assert_eq!(
+        answer["refused"],
+        serde_json::json!([{
+            "connection": link.0,
+            "reason": "not_usd",
+            "count": 3,
+            "warning": "These bank transactions are not in US dollars, so Bagang does not take them in and no total includes them. Say so when you give the totals. If one was taken in as US dollars before, that earlier amount is still counted. One leaves this count when the bank removes it or sends it in US dollars. For a removed connection it stays, and a new connection may have sent the same transaction again.",
+        }])
+    );
+}
+
 /// A refusal resolved by a readable copy, a removal, or a second refusal is no longer counted; only the refusals still open are (ADR-0023 decision 36, ADR-0025 decision 27).
 #[tokio::test]
 async fn a_resolved_refusal_is_no_longer_counted() {

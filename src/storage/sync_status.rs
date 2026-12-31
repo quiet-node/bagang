@@ -79,7 +79,7 @@ pub(crate) struct StoppedConnection {
 pub(crate) struct Notices {
     pub(crate) still_loading: Vec<LoadingConnection>,
     pub(crate) not_updating: Vec<StoppedConnection>,
-    /// The refused transactions still open, those of a removed connection included (ADR-0023 decision 36).
+    /// The refused transactions still open that concern the period, those of a removed connection included (ADR-0023 decision 36).
     pub(crate) refused: Vec<RefusedCount>,
 }
 
@@ -281,9 +281,11 @@ impl Reader<'_> {
         )?)
     }
 
-    /// What the overview lists beside its totals: the connections, judged as [`Reader::live_connections`] judges them, and the refused transactions, counted as [`Reader::refused_counts`] counts them.
+    /// What the overview lists beside its totals: the connections, judged as [`Reader::live_connections`] judges them, and the refused transactions, counted for the days `from` to `to` as [`Reader::refused_counts`] counts them.
     pub(super) fn notices(
         &self,
+        from: Date,
+        to: Date,
         keys_stored: bool,
         now: Timestamp,
     ) -> Result<Notices, StorageError> {
@@ -313,7 +315,7 @@ impl Reader<'_> {
                     })
                 })
                 .collect(),
-            refused: self.refused_counts()?,
+            refused: self.refused_counts(Some((from, to)))?,
         })
     }
 
