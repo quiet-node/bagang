@@ -32,11 +32,15 @@ from fail_before_pass import CheckError, git, say, split_lines
 
 RUNS = 20
 KEYWORDS = re.compile(r"tokio::time|thread::sleep|\bInstant\b|\breqwest\b|\bTcpListener\b")
-TEST_ATTRIBUTE = re.compile(r"^\s*#\[(?:[A-Za-z_]+::)*test(?:[(\]])")
+TEST_ATTRIBUTE = re.compile(r"#\s*\[\s*(?:\w+\s*::\s*)*test\s*[(\]]")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 TEST_PATH = re.compile(r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*(?:::(?:r#)?[A-Za-z_][A-Za-z0-9_]*)*")
 CARGO = os.environ.get("CARGO", "cargo")
+
+
+class UnreadableError(Exception):
+    """Rust that this script cannot read for certain, so that a test could be missed."""
 
 
 def blank_comments_and_strings(text):
@@ -114,34 +118,17 @@ def matching_brace(code, open_at):
 
 
 def timing_sensitive_tests(source):
-    """Return {test name: (first line, last line, attributes)} of the timing-sensitive tests in source.
+    """Return {test name: (first line, last line, header)} of the timing-sensitive tests in source.
 
-    Lines are those of git, counted from 1. The first line is the function's first attribute or
-    comment. The attributes are all of them, also those that a blank line separates.
+    Lines are those of git, counted from 1. The header is all that stands between the item before
+    the test and its `fn`: attributes and comments. The reading suits code as `cargo fmt` leaves
+    it, and UnreadableError is raised where it could miss a test: a test attribute that belongs to
+    no function read here, a test name that is found twice, or a name that is not ASCII.
     """
-    # Comments and strings are blanked first, so only a line feed ends a `//` comment. A carriage
-    # return that is left in the code is read as a line break. No character moves.
-    code = blank_comments_and_strings(source).replace("\r\n", " \n").replace("\r", "\n")
-    lines = code.split("\n")
-    starts = [0]
-    for index, char in enumerate(code):
-        if char == "\n":
-            starts.append(index + 1)
-    attribute = re.compile(r"\s*#!?\[")
-
-    def is_comment(number):
-        end = starts[number] if number < len(starts) else len(source)
-        return not lines[number - 1].strip() and bool(source[starts[number - 1] : end].strip())
+    code = blank_comments_and_strings(source)
 
     def line_of(offset):
-        low, high = 0, len(starts) - 1
-        while low < high:
-            mid = (low + high + 1) // 2
-            if starts[mid] <= offset:
-                low = mid
-            else:
-                high = mid - 1
-        return low + 1
+        return len(split_lines(source[:offset]))
 
     property_blocks = []
     for match in re.finditer(r"\bproptest!\s*\{", code):
@@ -149,7 +136,9 @@ def timing_sensitive_tests(source):
         property_blocks.append((open_at, matching_brace(code, open_at)))
 
     found = {}
-    for match in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)", code):
+    names = set()
+    read = set()
+    for match in re.finditer(r"\bfn\s+(?:r#)?(\w+)", code):
         name = match.group(1)
         # The body opens at the first brace outside parentheses; a declaration with no body ends at a semicolon first.
         brace = -1
@@ -169,22 +158,23 @@ def timing_sensitive_tests(source):
         end = matching_brace(code, brace)
         if end < 0:
             continue
-        first = line_of(match.start())
-        while first > 1 and (attribute.match(lines[first - 2]) or is_comment(first - 1)):
-            first -= 1
-        if not any(TEST_ATTRIBUTE.match(line) for line in lines[first - 1 : line_of(match.start()) - 1]):
+        start = max(code.rfind(mark, 0, match.start()) for mark in "{};") + 1
+        attributes = [start + found_at.start() for found_at in TEST_ATTRIBUTE.finditer(code[start : match.start()])]
+        if not attributes:
             continue
-        if any(start < match.start() < stop for start, stop in property_blocks):
+        if name in names or not name.isascii():
+            raise UnreadableError(line_of(match.start()))
+        names.add(name)
+        read.update(attributes)
+        if any(first < match.start() < stop for first, stop in property_blocks):
             continue
         if KEYWORDS.search(code[match.start() : end + 1]):
-            above = line_of(match.start()) - 1
-            attributes = []
-            while above and (attribute.match(lines[above - 1]) or not lines[above - 1].strip()):
-                if lines[above - 1].strip():
-                    attributes.append(lines[above - 1].strip())
-                above -= 1
-            first_line, last_line = (len(split_lines(source[:offset])) for offset in (starts[first - 1], end))
-            found[name] = (first_line, last_line, attributes)
+            header = source[start : match.start()]
+            first_line = line_of(match.start() - len(header.lstrip()))
+            found[name] = (first_line, line_of(end), " ".join(header.split()))
+    for attribute in TEST_ATTRIBUTE.finditer(code):
+        if attribute.start() not in read:
+            raise UnreadableError(line_of(attribute.start()))
     return found
 
 
@@ -216,19 +206,23 @@ def changed_lines(base, head):
 def selected_tests(base, head):
     """Return the sorted names of the timing-sensitive tests that the change adds or alters.
 
-    A test is altered when a changed line lies in it, or when its attributes differ from those at
-    the merge base, which also covers a removed attribute.
+    A test is altered when a changed line lies in it, or when its header differs from the one at
+    the merge base, which also covers a removed attribute. UnreadableError names the file and line
+    that timing_sensitive_tests cannot read.
     """
     names = set()
     merge_base = git(".", "merge-base", base, head).strip()
     for path, lines in changed_lines(base, head).items():
-        tests = timing_sensitive_tests(git(".", "show", f"{head}:{path}"))
+        try:
+            tests = timing_sensitive_tests(git(".", "show", f"{head}:{path}"))
+        except UnreadableError as error:
+            raise UnreadableError(f"{path}:{error}") from None
         try:
             before = timing_sensitive_tests(git(".", "show", f"{merge_base}:{path}"))
-        except CheckError:
-            before = {}  # The change adds the file, so every line of it is changed.
-        for name, (first, last, attributes) in tests.items():
-            altered = name in before and before[name][2] != attributes
+        except (CheckError, UnreadableError):
+            before = None  # The file is new, or cannot be read at the merge base: nothing to compare with.
+        for name, (first, last, header) in tests.items():
+            altered = before is not None and name in before and before[name][2] != header
             if altered or any(first <= number <= last for number in lines):
                 names.add(name)
     return sorted(names)
@@ -242,9 +236,7 @@ def listed_tests():
     if result.returncode != 0:
         say("| ", result.stdout + result.stderr)
         raise RuntimeError("the tests could not be built or listed")
-    # The list comes from the change's own test binaries; a line that is no test path is left out.
-    lines = (line[: -len(": test")] for line in result.stdout.split("\n") if line.endswith(": test"))
-    return [line for line in lines if TEST_PATH.fullmatch(line)]
+    return [line[: -len(": test")] for line in result.stdout.split("\n") if line.endswith(": test")]
 
 
 def start_load():
@@ -281,8 +273,11 @@ def main(argv):
     base, head = args
     try:
         names = selected_tests(base, head)
+    except UnreadableError as error:
+        say("::error::The loaded rerun cannot tell which tests this file holds; write it plainly: ", str(error), sys.stderr)
+        return 2
     except CheckError as error:
-        say("::error::The loaded rerun could not read the change: ", str(error))
+        say("::error::The loaded rerun could not read the change: ", str(error), sys.stderr)
         return 2
     if select_only:
         print("\n".join(names))
@@ -301,6 +296,11 @@ def main(argv):
         matches = [path for path in listed if path == name or path.endswith("::" + name)]
         if not matches:
             print(f"::warning::{name} is not in the test list of this platform, so it is not rerun.")
+        # The list comes from the change's own test binaries, and a path is printed below.
+        for path in matches:
+            if not TEST_PATH.fullmatch(path):
+                say("::error::The loaded rerun cannot read this test path; write it plainly, in ASCII: ", path)
+                return 2
         paths.extend(matches)
     load = start_load()
     failed = []

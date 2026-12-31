@@ -75,7 +75,6 @@ TEST_TIMEOUT = int(os.environ.get("TEST_TIMEOUT", "120"))
 # The test files, as git glob patterns: the old side gets the head's, and the first commit's changes leave them out.
 TEST_FILES = ("src/**/tests.rs", "src/**/tests/**/*.rs", "tests/**")
 CODE_FILES = re.compile(r"^(?:src|tests)/")
-# Git attributes that merge a conflicting document by keeping the lines of both versions.
 # What a setting of the user or the repository could change about what git prints for a diff.
 DIFF_OPTIONS = (
     "--no-ext-diff",
@@ -88,6 +87,7 @@ DIFF_OPTIONS = (
     "--indent-heuristic",
     "--inter-hunk-context=0",
 )
+# Git attributes that merge a conflicting document by keeping the lines of both versions.
 DOCUMENT_ATTRIBUTES = "*.md merge=union\n/src/** !merge\n"
 RESULT = re.compile(
     r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; \d+ filtered out"
@@ -266,12 +266,12 @@ def inert(text):
     return plain("\n| ".join(text.splitlines()))
 
 
-def say(own, outside=""):
+def say(own, outside="", stream=None):
     """Print a line of the script, followed by text from outside that can start no GitHub command.
 
     own must start the line unless it is a GitHub command of the script itself.
     """
-    print(own + inert(outside))
+    print(own + inert(outside), file=stream)
 
 
 def diff_command(*args):

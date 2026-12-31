@@ -159,7 +159,7 @@ def git(repo, *args):
     ).stdout
 
 
-def run_case(source, environment, base="main", flags=(), attributes=None, base_source=BASE_SOURCE, settings=None):
+def run_case(source, environment, base="main", flags=(), attributes=None, base_source=BASE_SOURCE, settings=None, output=lambda result: result.stdout + result.stderr):
     """Build the case in a fresh repository and return the check's exit code, output, and runs of each test."""
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "repo"
@@ -188,7 +188,7 @@ def run_case(source, environment, base="main", flags=(), attributes=None, base_s
         runs = {}
         for path in log.read_text().split() if log.exists() else []:
             runs[path] = runs.get(path, 0) + 1
-        return result.returncode, result.stdout + result.stderr, runs
+        return result.returncode, output(result), runs
 
 
 def main():
@@ -225,7 +225,8 @@ def main():
     code, output, runs = run_case(with_added(NEW_TIMED.replace("\nasync", "\n// a\rb\nasync")), {})
     report("a comment with a carriage return below the attribute hides no test", 0, code, output, code == 0 and runs == {"mod_a::tests::new_test": 20})
     code, output, runs = run_case(with_added(NEW_TIMED), {"LISTED": "::error::forged::new_test,mod_a::tests::new_test"})
-    report("a listed line that is no test path is left out", 0, code, output, code == 0 and runs == {"mod_a::tests::new_test": 20} and "::error::forged" not in output)
+    forged = any(line.startswith("::error::forged") for line in output.split("\n"))
+    report("a listed line that is no test path stops the rerun", 2, code, output, code == 2 and runs == {} and not forged)
     code, output, _ = run_case(with_added(NEW_TIMED), {"LIST_FAILS": "::error::forged"})
     report("a failed test list starts no GitHub command", 2, code, output, code == 2 and "| ::error::forged" in output)
     with tempfile.TemporaryDirectory() as stubs:
@@ -239,6 +240,32 @@ def main():
         another_owner = {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1", "HOME": home}
         code, output, runs = run_case(BASE_SOURCE.replace("< 5", "< 6"), another_owner)
         report("a checkout of another user that safe.directory allows is read", 0, code, output, code == 0 and runs == waits)
+    one = {"mod_a::tests::new_test": 20}
+    timed = "fn new_test() {\n    let _ = std::time::Instant::now();\n}\n"
+    above = "#[cfg_attr(\n    all(),\n    ignore\n)]\n"
+    for name, before, after in (
+        ("a removed attribute over several lines above the test attribute", above + "#[test]\n" + timed, "#[test]\n" + timed),
+        ("a removed attribute over several lines below the test attribute", "#[test]\n" + above + timed, "#[test]\n" + timed),
+        ("a changed string in an attribute above a blank line", '#[cfg(feature = "a")]\n\n#[test]\n' + timed, '#[cfg(feature = "b")]\n\n#[test]\n' + timed),
+    ):
+        code, output, runs = run_case(with_added(after), {}, base_source=with_added(before))
+        report(f"{name} selects the test", 0, code, output, code == 0 and runs == one)
+    twice = "mod a {\n#[test]\n" + timed + "}\nmod b {\n#[test]\n" + timed + "}\n"
+    code, output, runs = run_case(with_added(twice.replace("now();", "now(); let _x = 1;", 1)), {}, base_source=with_added(twice))
+    report("two tests with one name stop the rerun", 2, code, output, code == 2 and "src/lib.rs:" in output)
+    code, output, runs = run_case(with_added("#[test]\n#[allow(unused,\r unused_mut)]\n" + timed), {})
+    report("a carriage return inside an attribute hides no test", 0, code, output, code == 0 and runs == one)
+    code, output, runs = run_case(with_added(NEW_TIMED), {"LISTED": "m\u00f3dulo::tests::new_test"})
+    report("a test in a module with a non-ASCII name stops the rerun", 2, code, output, code == 2 and "write it plainly" in output)
+    for name, added in (
+        ("a test attribute on no function", "#[test]\nconst X: u8 = 1;\n"),
+        ("a test a macro writes", "macro_rules! t {\n    ($n:ident) => {\n        #[test]\n        fn $n() {}\n    };\n}\n"),
+    ):
+        code, output, runs = run_case(with_added(added), {}, flags=("--select-only",))
+        report(f"{name} stops the selection", 2, code, output, code == 2 and "src/lib.rs:" in output)
+    # CI reads the selected names from standard output, so the reason for a refusal goes to standard error.
+    code, output, _ = run_case(with_added("#[test]\nconst X: u8 = 1;\n"), {}, flags=("--select-only",), output=lambda result: result.stderr)
+    report("a refused selection says why on standard error", 2, code, output, code == 2 and "write it plainly" in output)
     code, output, _ = run_case(None, {}, base="0" * 40)
     report("unknown base commit", 2, code, output, code == 2)
     print(f"{total - failures} of {total} cases passed.")
