@@ -2,7 +2,9 @@
 
 use super::{Outcome, due, next_poll_in, poll, sync, sync_and_note_consent};
 use crate::captured_log::capture;
-use crate::ops::{Agent, Caller, SyncStatusRequest, accounts_and_sync_status};
+use crate::ops::{
+    Agent, Caller, OverviewRequest, SyncStatusRequest, accounts_and_sync_status, overview,
+};
 use crate::plaid::tests::{Fake, Reply, fixture, page_of, serve};
 use crate::plaid::{History, Skipped};
 use crate::secret::Secret;
@@ -967,6 +969,38 @@ async fn a_state_read_that_needs_repair_marks_a_connection_that_synced() {
         assert!(!report.failed(), "the update was applied");
         setup.assert_marked(0);
     }
+}
+
+#[tokio::test]
+async fn a_load_that_synced_and_needs_a_repair_is_stopped_and_asks_for_a_new_sign_in() {
+    let setup = setup();
+    let (report, _) = setup
+        .poll_once(vec![page("first_loading.json"), state_needs_repair()], 0)
+        .await;
+    assert!(!report.failed(), "the update was applied");
+    let caller = Caller::Agent(Agent {
+        id: KeyId(1),
+        name: "reader".to_owned(),
+        kind: KeyKind::ReadOnly,
+    });
+    let request = OverviewRequest {
+        from: "2026-11-01".parse().unwrap(),
+        to: "2026-11-30".parse().unwrap(),
+        cursor: None,
+    };
+    let answer = overview(&setup.database, caller, request, true, at(1))
+        .await
+        .unwrap();
+    let notice = &serde_json::to_value(&answer).unwrap()["still_loading"][0];
+    assert_eq!(
+        notice["last_sync_failed"], true,
+        "a sync that found a needed repair counts as failed"
+    );
+    let warning = notice["warning"].as_str().unwrap();
+    assert!(
+        warning.starts_with("This bank needs the owner to sign in again"),
+        "{warning}"
+    );
 }
 
 #[tokio::test]

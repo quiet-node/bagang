@@ -91,7 +91,7 @@ const OLD: &str = "This bank has had no successful sync in the last 24 hours, so
 const NOT_REACHED: &str = "Plaid has reported no successful update from this bank in the last 48 hours, so the totals can be too low even when the syncs with Plaid succeed. Say so when you give them.";
 const STOPPED: [&str; 4] = [NO_KEYS, SIGN_IN, OLD, NOT_REACHED];
 
-/// The notice for a bank that has its whole history, last synced at `last_ok_at`, and is no longer read.
+/// The notice for a bank that has its whole history, last synced at `last_ok_at`, and is not read as planned.
 fn stopped(bank: ConnectionId, last_ok_at: jiff::Timestamp, warning: &str) -> serde_json::Value {
     serde_json::json!({
         "connection": bank.0,

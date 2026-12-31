@@ -18,7 +18,7 @@ pub(crate) struct ConnectionStatus {
     pub(crate) id: ConnectionId,
     /// The time of the last successful update.
     pub(crate) last_ok_at: Option<Timestamp>,
-    /// The error of the last update, in words that name no secret, until an update succeeds.
+    /// The error of the last update, or that the bank needs a new sign-in, in words that name no secret, until an update succeeds and the state read after it asks for no repair.
     pub(crate) error: Option<String>,
     /// Whether the provider has not yet sent the whole history, so counts are not yet complete (ADR-0013 decision 9). A removed connection is no longer polled, so its import is not running.
     pub(crate) initial_import_running: bool,
@@ -26,7 +26,7 @@ pub(crate) struct ConnectionStatus {
     pub(crate) needs_repair: bool,
     /// When Plaid last reached the bank, as Plaid reports it. `None` while Plaid has reported no time: how current the bank's data is at Plaid is then not known, and no warning says so.
     pub(crate) provider_reached_at: Option<Timestamp>,
-    /// In words, why the connection is no longer read or what Plaid holds of it is old, so totals can be too low. The overview gives the same warning, in its notice of a load while the history is not complete. A removed connection has none.
+    /// In words, why the connection is not read as planned or what Plaid holds of it is old, so totals can be too low. The overview gives the same warning, in its notice of a load while the history is not complete. A removed connection has none.
     pub(crate) not_updating_warning: Option<&'static str>,
     /// When the bank's consent for the connection ends, for a bank whose consent expires (ADR-0013 decision 6).
     pub(crate) consent_expires_at: Option<Timestamp>,
@@ -54,13 +54,13 @@ pub(crate) struct RemovableConnection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct LoadingConnection {
     pub(crate) connection: ConnectionId,
-    /// Whether the last sync failed, so the load is stopped until a sync succeeds. Otherwise it still runs, waits for its first sync, or is stopped for the reason the warning gives.
+    /// Whether the last sync failed, or the state read after it asked for a repair, so the load is stopped until a sync succeeds. Otherwise it still runs, waits for its first sync, or is stopped for the reason the warning gives.
     pub(crate) last_sync_failed: bool,
     /// What that means for the totals, in words that hold no text of the bank.
     pub(crate) warning: &'static str,
 }
 
-/// A connection that is not removed, has its whole history, and is no longer read or not reached by Plaid itself, so totals can be too low (ADR-0004 decision 8).
+/// A connection that is not removed, has its whole history, and is not read as planned or not reached by Plaid itself, so totals can be too low (ADR-0004 decision 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct StoppedConnection {
     pub(crate) connection: ConnectionId,
