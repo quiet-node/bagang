@@ -250,7 +250,7 @@ async fn a_later_copy_that_is_not_in_us_dollars_replaces_the_refusal_and_its_war
             "connection": setup.connection,
             "reason": "not_usd",
             "count": 1,
-            "warning": "These bank transactions are not in US dollars, so Bagang does not take them in and no total includes them. Say so when you give the totals. If one was taken in as US dollars before, that earlier amount is still counted. One leaves this count when the bank removes it or sends it in US dollars."
+            "warning": "These bank transactions are not in US dollars, so Bagang does not take them in and no total includes them. Say so when you give the totals. If one was taken in as US dollars before, that earlier amount is still counted. One leaves this count when the bank removes it or sends it in US dollars. For a removed connection it stays, and a new connection may have sent the same transaction again."
         }])
     );
 }

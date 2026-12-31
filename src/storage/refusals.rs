@@ -113,7 +113,7 @@ pub(crate) struct RefusedCount {
 const NOT_TAKEN_IN: &str = "Bagang could not take in a copy of these transactions that the bank sent. Each can be missing from the totals or counted with an earlier amount and date, so totals can be lower or higher than the bank reports. One leaves this list only when the bank later sends a copy that Bagang can take in, or removes the transaction.";
 
 /// The warning for transactions that are not in US dollars.
-const NOT_IN_US_DOLLARS: &str = "These bank transactions are not in US dollars, so Bagang does not take them in and no total includes them. Say so when you give the totals. If one was taken in as US dollars before, that earlier amount is still counted. One leaves this count when the bank removes it or sends it in US dollars.";
+const NOT_IN_US_DOLLARS: &str = "These bank transactions are not in US dollars, so Bagang does not take them in and no total includes them. Say so when you give the totals. If one was taken in as US dollars before, that earlier amount is still counted. One leaves this count when the bank removes it or sends it in US dollars. For a removed connection it stays, and a new connection may have sent the same transaction again.";
 
 impl Journal<'_> {
     /// Resolves the open refusal of `identifier` from `connection`, if there is one, and journals it.

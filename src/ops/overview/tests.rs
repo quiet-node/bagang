@@ -1229,7 +1229,7 @@ async fn the_overview_counts_a_skipped_currency_only_in_its_period_or_without_a_
                 "connection": setup.bank.0,
                 "reason": "not_usd",
                 "count": count,
-                "warning": "These bank transactions are not in US dollars, so Bagang does not take them in and no total includes them. Say so when you give the totals. If one was taken in as US dollars before, that earlier amount is still counted. One leaves this count when the bank removes it or sends it in US dollars.",
+                "warning": "These bank transactions are not in US dollars, so Bagang does not take them in and no total includes them. Say so when you give the totals. If one was taken in as US dollars before, that earlier amount is still counted. One leaves this count when the bank removes it or sends it in US dollars. For a removed connection it stays, and a new connection may have sent the same transaction again.",
             },
             refused_entry(setup.bank, "unreadable", 1),
         ])
