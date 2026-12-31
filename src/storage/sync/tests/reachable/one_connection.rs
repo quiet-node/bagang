@@ -45,8 +45,8 @@ struct Purchase {
     reported: bool,
     /// The categories the purchase showed or was given.
     had: BTreeSet<i64>,
-    /// Each transaction it was on: how many sortings there were when it was first seen there, and the account, amount and day it had then.
-    on: BTreeMap<TransactionId, (usize, Place)>,
+    /// Each transaction it was on: how many sortings there were when it was first seen there, and whether it had then the account, amount and day of the purchase there just before.
+    on: BTreeMap<TransactionId, (usize, bool)>,
     /// The category it showed before the first sorting and after each one that stands, the last one last. It is empty for a purchase that nobody sorted since the bank last withdrew or replaced it.
     sorted: Vec<(Option<BatchId>, Option<i64>)>,
 }
@@ -63,8 +63,6 @@ struct Call {
     first: bool,
     /// How many sortings there were before it.
     before: usize,
-    /// What the sorted purchase was.
-    place: Place,
 }
 
 /// The categories of a purchase that is gone from a stored account as it was.
@@ -116,6 +114,8 @@ struct Once {
     agent: Actor,
     /// The sortings that were not taken back, in order.
     calls: Vec<Call>,
+    /// The account, amount and day of the purchase last seen on each transaction.
+    last_on: BTreeMap<TransactionId, Place>,
     gone: Vec<Gone>,
     /// Each sorting: the transaction, the purchase and the category.
     set_on: Vec<(TransactionId, String, i64)>,
@@ -148,6 +148,7 @@ impl Once {
             renamed: [0; 4],
             agent: Actor::Agent(key),
             calls: Vec::new(),
+            last_on: BTreeMap::new(),
             gone: Vec::new(),
             set_on: Vec::new(),
             left: BTreeMap::new(),
@@ -173,11 +174,6 @@ impl Once {
         }
     }
 
-    /// Where the reported purchase `facts` is.
-    fn place(&self, facts: Facts) -> Place {
-        (self.holders[facts.side], facts.amount, facts.day)
-    }
-
     /// Notes where each reported purchase is, and the category it shows, which the check accepted.
     fn remember(&mut self) {
         let held = self.held();
@@ -187,7 +183,8 @@ impl Once {
                 let facts = one.facts;
                 let place = (holders[facts.side], facts.amount, facts.day);
                 one.had.extend(row.category);
-                one.on.entry(row.id).or_insert((sortings, place));
+                let followed = self.last_on.insert(row.id, place) == Some(place);
+                one.on.entry(row.id).or_insert((sortings, followed));
             }
         }
     }
@@ -348,7 +345,6 @@ impl Once {
         }
         .unwrap();
         let sortings = self.set_on.len();
-        let place = self.place(self.said[name].facts);
         self.set_on.push((transaction, name.to_owned(), category));
         // The same category again changes nothing and has no batch to take back.
         let one = self.said.get_mut(name).unwrap();
@@ -364,7 +360,6 @@ impl Once {
                 category,
                 first: before.is_none(),
                 before: sortings,
-                place,
             });
         }
     }
@@ -395,10 +390,9 @@ impl Once {
                 one.sorted.pop();
             } else if held.get(name).is_some_and(|row| row.id == call.transaction) {
                 one.sorted.clear();
-                let took_over = one
-                    .on
-                    .get(&call.transaction)
-                    .is_some_and(|&(since, place)| since > call.before && place == call.place);
+                let on = one.on.get(&call.transaction);
+                let took_over =
+                    on.is_some_and(|&(since, followed)| since > call.before && followed);
                 if let Some(category) = from_before.filter(|_| took_over) {
                     one.sorted.push((None, category));
                 }
@@ -958,4 +952,54 @@ fn the_exemption_ends_when_a_purchase_that_came_back_is_withdrawn_again() {
     once.act(Deed::Update(vec![Said::Report(2, at(0))]));
     once.check().unwrap();
     assert!(!once.set_meanwhile("2-0", row, food));
+}
+
+/// The sorted purchase moves to the other account before the bank replaces it, and the one that takes its transaction over moves back. Taking the last sorting back gives what was set there before.
+#[test]
+fn an_undo_after_a_move_and_a_new_identifier_gives_the_category_from_before() {
+    let at = |side| bought(side, 500, "2026-12-01");
+    let mut once = Once::new();
+    let [food, rent, _] = once.categories;
+    once.act(Deed::Update(vec![Said::Report(3, at(0))]));
+    once.sort("3-0", rent);
+    once.sort("3-0", food);
+    for said in [
+        Said::Report(3, at(1)),
+        Said::Post(3, at(1)),
+        Said::Report(3, at(0)),
+    ] {
+        once.act(Deed::Update(vec![said]));
+        once.check().unwrap();
+    }
+    once.act(Deed::Undo);
+    once.check().unwrap();
+    assert_eq!(once.held()["3-1"].category, Some(rent));
+}
+
+/// The sorted purchase moves or changes its amount, and a new one arrives with the facts it had when it was sorted. That one did not take the transaction over with the facts it had right before, so a category that is taken back is not expected on it, and showing one is red.
+#[test]
+fn a_purchase_with_the_facts_of_the_time_of_the_sorting_is_not_held_to_an_undo() {
+    for moved in [bought(1, 500, "2026-12-01"), bought(0, 600, "2026-12-01")] {
+        let old = bought(0, 500, "2026-12-01");
+        let mut once = Once::new();
+        let [food, rent, _] = once.categories;
+        once.act(Deed::Update(vec![Said::Report(3, old)]));
+        once.sort("3-0", rent);
+        once.sort("3-0", food);
+        once.act(Deed::Update(vec![Said::Report(3, moved)]));
+        once.act(Deed::Update(vec![Said::Withdraw(3), Said::Report(1, old)]));
+        once.act(Deed::Undo);
+        once.check().unwrap();
+        let row = once.held()["1-0"].id;
+        let fault = "UPDATE transactions SET category_id = ?1,
+                 category_set_by_batch_id = (SELECT max(id) FROM batches)
+             WHERE id = ?2";
+        let raw = once.world.setup.raw();
+        assert_eq!(
+            raw.execute(fault, rusqlite::params![rent, row.0]).unwrap(),
+            1
+        );
+        let why = once.check().unwrap_err().to_string();
+        assert!(why.contains("a category from nowhere"), "{why}");
+    }
 }
