@@ -1,0 +1,94 @@
+name: Scratch tests
+
+# Runs chosen unit tests on a pushed commit plus a patch, for a developer or a reviewer who does not want to compile on their own machine. It is started by hand only, is no required check and judges no pull request. THE LOG OF A RUN IS PUBLIC, the patch included in what the tests print: never a real name, key or bank datum.
+run-name: scratch tests ${{ inputs.token }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: The full hash of the commit to test
+        required: true
+        type: string
+      patch:
+        description: The output of git diff --binary against that commit, gzip then base64; may be empty
+        required: false
+        type: string
+      filters:
+        description: Test name parts, separated by spaces
+        required: true
+        type: string
+      token:
+        description: Letters and digits by which the caller finds its run
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  scratch:
+    name: scratch tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # The inputs reach a shell only through the environment, so their text is never read as a command.
+      - name: Check the form of the inputs
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+          FILTERS: ${{ inputs.filters }}
+          TOKEN: ${{ inputs.token }}
+        run: |
+          export LC_ALL=C
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit is not a full hash"; exit 1; }
+          [[ "$FILTERS" =~ ^[A-Za-z0-9_:\ ]+$ && "$FILTERS" =~ [A-Za-z0-9_] ]] || { echo "::error::filters holds a character that no test name has, or no name"; exit 1; }
+          [[ "$TOKEN" =~ ^[A-Za-z0-9]+$ ]] || { echo "::error::token holds more than letters and digits"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Apply the patch
+        shell: bash
+        env:
+          PATCH: ${{ inputs.patch }}
+        run: |
+          if [ -n "$PATCH" ]; then
+            printf '%s' "$PATCH" | base64 -d | gunzip > "$RUNNER_TEMP/scratch.patch"
+            git apply --whitespace=nowarn "$RUNNER_TEMP/scratch.patch"
+          fi
+      - name: Install the pinned compiler
+        run: rustup toolchain install
+      # Restored and never saved: a build of patched code must not reach a cache that a required check uses. The key and the paths are those of the Linux job `test` of ci.yml.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      # The last line of this step, `scratch-result: <word>`, tells the caller what happened.
+      - name: Run the tests
+        shell: bash
+        env:
+          FILTERS: ${{ inputs.filters }}
+        run: |
+          read -ra names <<< "$FILTERS"
+          log="$RUNNER_TEMP/scratch.log"
+          rc=0
+          cargo test --locked --lib -- --color never "${names[@]}" 2>&1 | tee "$log" || rc=$?
+          ran="$(awk '/^test result:/ {n += $4 + $6} END {print n + 0}' "$log")"
+          if [ "$rc" -ne 0 ]; then
+            result=failed
+            grep -qE '^running [0-9]+ tests?$' "$log" || result=not-built
+          elif [ "$ran" -eq 0 ]; then
+            result=none-ran
+          else
+            result=passed
+          fi
+          echo "scratch-result: $result"
+          [ "$result" = passed ]
