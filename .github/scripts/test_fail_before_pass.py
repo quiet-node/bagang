@@ -432,6 +432,8 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("#[should_panic]", "/*\n++*/ #[should_panic]")}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
     ("an added should_panic after a lone carriage return",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("#[test]\n#[should_panic]", "#[test]\r#[should_panic]")}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
+    ("an attribute that turns diffs off does not hide an added should_panic",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST, ".gitattributes": "*.rs -diff\n"}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
     ("an external diff tool does not hide an added should_panic",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST}], {"PR_BRANCH": "fix/1-add", "GIT_EXTERNAL_DIFF": "true"}, 1, "adds #[should_panic]"),
     ("an added should_panic whose expected message holds a GitHub command is printed as plain text",

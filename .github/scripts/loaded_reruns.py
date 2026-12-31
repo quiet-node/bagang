@@ -189,11 +189,17 @@ def timing_sensitive_tests(source):
 
 def changed_lines(base, head):
     """Return {path: set of changed line numbers in head} of the Rust files that differ from the merge base."""
-    diff = git("diff", "-U0", "--no-renames", "--no-ext-diff", f"{base}...{head}", "--", "*.rs")
+    # --text: an attribute of the pull request, or a NUL byte, would otherwise make git print no lines.
+    diff = git("diff", "-U0", "--text", "--no-renames", "--no-ext-diff", f"{base}...{head}", "--", "*.rs")
     changed = {}
     path = None
+    in_file_header = False
     for line in diff.split("\n"):
-        if line.startswith("+++ "):
+        if line.startswith("diff --git "):
+            in_file_header = True
+        elif line.startswith("@@"):
+            in_file_header = False
+        if in_file_header and line.startswith("+++ "):
             path = None if line == "+++ /dev/null" else line[6:]
             if path is not None:
                 changed[path] = set()

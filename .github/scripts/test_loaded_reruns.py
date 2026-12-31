@@ -128,6 +128,10 @@ CASES = [
         with_added("fn other() {}\r" + NEW_TIMED), {}, 0, {"mod_a::tests::new_test": 20}, "20 runs passed",
     ),
     (
+        "an added line that looks like a file header does not drop the lines after it",
+        "/*\n++ /dev/null\n*/\n" + BASE_SOURCE.replace("< 5", "< 6"), {}, 0, {"mod_a::tests::waits_for_the_server": 20}, "20 runs passed",
+    ),
+    (
         "a test missing from the list is skipped with a warning",
         with_added(NEW_TIMED.replace("new_test", "unlisted_test")), {}, 0, {}, "unlisted_test is not in the test list",
     ),
@@ -142,7 +146,7 @@ def git(repo, *args):
     ).stdout
 
 
-def run_case(source, environment, base="main", flags=()):
+def run_case(source, environment, base="main", flags=(), attributes=None):
     """Build the case in a fresh repository and return the check's exit code, output, and runs of each test."""
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "repo"
@@ -154,7 +158,10 @@ def run_case(source, environment, base="main", flags=()):
         git(repo, "checkout", "-q", "-b", "change")
         if source is not None:
             (repo / "src/lib.rs").write_text(source)
-        git(repo, "commit", "-q", "--allow-empty", "-am", "change")
+        if attributes is not None:
+            (repo / ".gitattributes").write_text(attributes)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "--allow-empty", "-m", "change")
         fake = Path(tmp) / "cargo"
         fake.write_text(FAKE_CARGO)
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
@@ -186,6 +193,8 @@ def main():
         report(name, expected, code, output, code == expected and runs == runs_expected and text in output)
     code, output, runs = run_case(with_added(NEW_TIMED), {}, flags=("--select-only",))
     report("selecting only runs nothing", 0, code, output, code == 0 and runs == {} and output.strip() == "new_test")
+    code, output, runs = run_case(with_added(NEW_TIMED), {}, flags=("--select-only",), attributes="*.rs -diff\n")
+    report("an attribute that turns diffs off hides no test", 0, code, output, code == 0 and output.strip() == "new_test")
     code, output, _ = run_case(None, {}, base="0" * 40)
     report("unknown base commit", 2, code, output, code == 2)
     print(f"{total - failures} of {total} cases passed.")

@@ -559,7 +559,8 @@ def main():
                 with open(output, "a", encoding="utf-8") as handle:
                     handle.write(f"labels={labels}\ntriggered=true\n")
             return 0
-        added = added_should_panic(git(repo, "diff", "-U0", "--no-ext-diff", f"{merge_base}...{head}", "--", "src", "tests"))
+        # --text: an attribute of the pull request, or a NUL byte, would otherwise make git print no lines.
+        added = added_should_panic(git(repo, "diff", "-U0", "--text", "--no-ext-diff", f"{merge_base}...{head}", "--", "src", "tests"))
         if added:
             print("::error::The pull request adds #[should_panic]; it hides the failure that proves the bug. Lines: " + inert("; ".join(added)))
             return 1
