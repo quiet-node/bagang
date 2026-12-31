@@ -47,7 +47,7 @@ struct Purchase {
     reported: bool,
     /// The categories the purchase showed or was given, and those of the pending purchase it replaced.
     had: BTreeSet<i64>,
-    /// Each transaction it was on: how many sortings there were when it was first seen there, and whether it had then the account, amount and day of the purchase there just before.
+    /// Each transaction it was on: how many sortings there were when it last came there after another purchase, or was first seen there, and whether it had then the account, amount and day of the purchase there just before.
     on: BTreeMap<TransactionId, (usize, bool)>,
     /// The category it showed before the first sorting and after each one that stands, the last one last. It is empty for a purchase that nobody sorted since the bank last withdrew or replaced it. A purchase that took over a sorted transaction has the category from before here too, once that sorting is taken back.
     sorted: Vec<(Option<BatchId>, Option<i64>)>,
@@ -119,8 +119,8 @@ struct Once {
     /// The account, amount and day of the purchase last seen on each transaction, and its identifier.
     last_on: BTreeMap<TransactionId, (Place, String)>,
     gone: Vec<Gone>,
-    /// Each sorting: the transaction, the purchase and the category. One that is taken back is `None`.
-    set_on: Vec<Option<(TransactionId, String, i64)>>,
+    /// Each sorting: the transaction and the category. One that set nothing or was taken back is `None`.
+    set_on: Vec<Option<(TransactionId, i64)>>,
     /// How many sortings there were when the bank last withdrew each identifier.
     left: BTreeMap<String, usize>,
 }
@@ -379,9 +379,8 @@ impl Once {
         .unwrap();
         let sortings = self.set_on.len();
         // The same category again has no batch to take back, and sets nothing.
-        let set = batch.map(|_| (transaction, name.to_owned(), category));
+        let set = batch.map(|_| (transaction, category));
         self.set_on.push(set);
-        // The same category again changes nothing and has no batch to take back.
         let one = self.said.get_mut(name).unwrap();
         one.had.insert(category);
         if one.sorted.is_empty() {
@@ -464,7 +463,7 @@ impl Once {
             return false;
         };
         let mut meanwhile = self.set_on[since..].iter().flatten();
-        meanwhile.any(|(on, by, set)| (*on, *set) == (transaction, category) && by != name)
+        meanwhile.any(|set| *set == (transaction, category))
     }
 
     /// Compares what is counted, and the lines of the overview, with what the bank, the owner and the agent said last. Returns whether the history ends at this step, because of #614.
@@ -1060,6 +1059,33 @@ fn the_histories_in_which_a_purchase_came_back_with_another_category_stay_checke
         });
         assert!(ended, "{sorted}");
     }
+}
+
+/// Rent was set on the transaction only before the bank last withdrew `0-0`, so it is not #614 when `0-0` shows it.
+#[test]
+fn a_category_set_before_the_last_withdrawal_is_not_the_fault_614() {
+    let at = |amount| bought(0, amount, "2026-12-01");
+    let mut once = Once::new();
+    let [food, rent, _] = once.categories;
+    let step = |once: &mut Once, words| {
+        once.act(Deed::Update(words));
+        assert!(!once.check().unwrap(), "the history goes on");
+    };
+    step(&mut once, vec![Said::Report(0, at(500))]);
+    step(&mut once, vec![Said::Withdraw(0)]);
+    step(&mut once, vec![Said::Report(1, at(500))]);
+    let row = once.held()["1-0"].id;
+    once.sort("1-0", rent);
+    once.sort("1-0", food);
+    step(&mut once, vec![Said::Withdraw(1)]);
+    step(&mut once, vec![Said::Report(0, at(500))]);
+    assert_eq!(once.held()["0-0"].id, row);
+    step(&mut once, vec![Said::Withdraw(0)]);
+    step(&mut once, vec![Said::Report(0, at(600))]);
+    assert_eq!(once.held()["0-0"].id, row);
+    set_category(&once, row, "Rent");
+    let why = once.check().unwrap_err().to_string();
+    assert!(why.contains("a category from nowhere"), "{why}");
 }
 
 /// Writes the category `name` on `transaction`, as a fault of the program would.
