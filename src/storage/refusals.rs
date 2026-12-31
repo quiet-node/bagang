@@ -16,6 +16,8 @@ pub(crate) enum Reason {
     Unreadable,
     /// Its account is not one of the connection's accounts.
     UnknownAccount,
+    /// It is not in US dollars, or the bank sent no currency code (ADR-0023 decision 25).
+    NotUsd,
 }
 
 impl Reason {
@@ -24,6 +26,7 @@ impl Reason {
             Self::MoreThanTwoDecimals => "more_than_two_decimals",
             Self::Unreadable => "unreadable",
             Self::UnknownAccount => "unknown_account",
+            Self::NotUsd => "not_usd",
         }
     }
 
@@ -32,6 +35,7 @@ impl Reason {
             "more_than_two_decimals" => Ok(Self::MoreThanTwoDecimals),
             "unreadable" => Ok(Self::Unreadable),
             "unknown_account" => Ok(Self::UnknownAccount),
+            "not_usd" => Ok(Self::NotUsd),
             _ => Err(StorageError::Internal(
                 "a refused transaction holds an unknown reason".into(),
             )),
@@ -44,6 +48,7 @@ impl From<Refused> for Reason {
         match refused {
             Refused::MoreThanTwoDecimals => Self::MoreThanTwoDecimals,
             Refused::Unreadable => Self::Unreadable,
+            Refused::NotUsd => Self::NotUsd,
         }
     }
 }

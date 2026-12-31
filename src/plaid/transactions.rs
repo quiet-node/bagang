@@ -55,6 +55,8 @@ pub(crate) enum Refused {
     MoreThanTwoDecimals,
     /// A field the engine uses is missing or cannot be read.
     Unreadable,
+    /// The currency is not US dollars, or the bank sent no currency code (ADR-0023 decision 25).
+    NotUsd,
 }
 
 /// A transaction the engine refused, with what could be read of it and no description (ADR-0023 decision 36).
@@ -180,7 +182,6 @@ const AMOUNT_TEXT_MAX: usize = 40;
 /// What became of one transaction of a page.
 enum Read {
     Kept(Transaction),
-    NotUsd,
     Refused(Refused),
 }
 
@@ -192,13 +193,13 @@ fn read_transaction(raw: &RawValue) -> Read {
             return Read::Refused(Refused::Unreadable);
         };
         return if plainly_not_usd(&fields) {
-            Read::NotUsd
+            Read::Refused(Refused::NotUsd)
         } else {
             Read::Refused(Refused::Unreadable)
         };
     };
     if wire.iso_currency_code.as_deref() != Some("USD") {
-        return Read::NotUsd;
+        return Read::Refused(Refused::NotUsd);
     }
     let amount = match wire.amount.get().parse::<Cents>() {
         Ok(amount) => amount,
@@ -277,7 +278,7 @@ fn read_list(
                 drop_refusals(refused, |id| id == transaction.transaction_id);
                 kept.push(transaction);
             }
-            Read::NotUsd => skipped.not_usd += 1,
+            Read::Refused(Refused::NotUsd) => skipped.not_usd += 1,
             Read::Refused(reason) => {
                 skipped.unreadable += 1;
                 refused.push(refusal(raw, reason));
