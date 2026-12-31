@@ -2850,6 +2850,50 @@ async fn a_closed_account_that_a_later_list_names_is_opened_again_through_the_jo
     assert_eq!(setup.counted(), [500]);
 }
 
+/// After the engine stood still for longer than the limit, the sync succeeds before the list is read. The old list says only that nothing read it, so no account is named and none can be closed until the list was tried.
+#[tokio::test]
+async fn after_a_long_stop_no_account_is_warned_about_before_the_list_is_tried() {
+    let named_accounts = ["account-checking-1"];
+    for listed in [&named_accounts[..], &[]] {
+        let setup = setup();
+        setup
+            .list_poll(&[], list_of("item-1", &named_accounts), 0)
+            .await;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let fake = serve_polls(
+            list_of("item-1", listed).once(&gate),
+            vec![
+                page("history_complete.json"),
+                item_get_reached(at(3 * DAY).to_string()),
+            ],
+        )
+        .await;
+        let client = fake.client();
+        let look = async {
+            while fake.received() < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let [overview, _] = setup.warnings(true, 3 * DAY).await;
+            let seen = (
+                overview,
+                setup.unlisted(true, 3 * DAY).await,
+                setup.close(setup.account, 3 * DAY).await.is_ok(),
+            );
+            gate.notify_one();
+            seen
+        };
+        let (reports, seen) = tokio::join!(poll(&setup.database, &client, at(3 * DAY)), look);
+        assert!(!reports.unwrap()[0].failed());
+        assert_eq!(seen, (serde_json::json!([]), vec![], false), "{listed:?}");
+        let missing: &[i64] = if listed.is_empty() {
+            &[setup.account.0]
+        } else {
+            &[]
+        };
+        assert_eq!(setup.unlisted(true, 3 * DAY).await, missing);
+    }
+}
+
 /// A list read with another item than the connection has now, as after a repair that changed it, says nothing about the accounts of the connection.
 #[tokio::test]
 async fn a_list_of_another_item_opens_no_account_and_changes_no_time() {

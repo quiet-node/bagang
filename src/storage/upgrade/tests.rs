@@ -1789,4 +1789,14 @@ fn step_27_fills_last_listed_at_from_the_last_successful_sync() {
     assert_eq!((listed[0], listed[1], listed[3]), (Some(5), Some(5), None));
     let unsynced = listed[2].unwrap();
     assert!((start..=end).contains(&unsynced), "{unsynced}");
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM provider_connections WHERE list_tried_at IS NOT NULL",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        0,
+        "no list was tried yet"
+    );
 }

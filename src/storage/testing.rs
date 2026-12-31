@@ -267,6 +267,18 @@ pub(crate) fn set_last_listed(path: &Path, account: super::AccountId, at: jiff::
     assert_eq!(changed, 1);
 }
 
+/// Sets when the engine last tried to read the account list of `connection`.
+pub(crate) fn set_list_tried(path: &Path, connection: super::ConnectionId, at: jiff::Timestamp) {
+    let changed = Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE provider_connections SET list_tried_at = ?1 WHERE id = ?2",
+            [at.as_millisecond(), connection.0],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
 /// When the bank's account list last named `account`, in milliseconds since the Unix epoch.
 pub(crate) fn last_listed(path: &Path, account: super::AccountId) -> Option<i64> {
     Connection::open(path)

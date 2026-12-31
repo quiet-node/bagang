@@ -368,6 +368,21 @@ impl Database {
         )
     }
 
+    /// Stores when the engine last tried to read the account list of a connection, so that a list that is old only because nothing read it is not taken as news about an account (ADR-0013 decision 8). It is bookkeeping, and is refused to the same connections, as in [`Self::record_consent_expiry`].
+    pub(crate) fn record_list_tried(
+        &self,
+        connection: ConnectionId,
+        provider_item: String,
+        tried: Timestamp,
+    ) -> Reply<Result<(), StorageError>> {
+        self.record_reported(
+            "UPDATE provider_connections SET list_tried_at = ?1 WHERE id = ?2 AND provider_item = ?3 AND removed_at IS NULL",
+            connection,
+            provider_item,
+            Some(tried.as_millisecond()),
+        )
+    }
+
     /// Stores `now` as the time the bank last listed each account of a connection whose provider's identifier is in `listed`, and opens the closed ones among them again, in one batch with the engine as actor (ADR-0013 decision 8). The time is bookkeeping with no journal entry, and is refused to the same connections as in [`Self::record_consent_expiry`]. Returns the batch, or `None` when no account was opened.
     pub(crate) fn record_listed(
         &self,

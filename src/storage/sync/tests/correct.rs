@@ -11130,6 +11130,7 @@ fn the_close_of_an_account_is_not_undone_after_a_correction_moved_its_feed_away(
     for removed in [false, true] {
         let (setup, second, wrong) = wrong_new();
         crate::storage::testing::set_last_listed(&setup.path, wrong, now(-2 * 24 * 60));
+        crate::storage::testing::set_list_tried(&setup.path, second, now(0));
         let (closed, _) = setup
             .owner(Operation::CloseAccount, move |journal| {
                 journal.close_account(wrong, true)

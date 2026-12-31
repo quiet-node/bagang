@@ -190,7 +190,13 @@ async fn sync_and_note_consent(
     {
         let item = provider_item.clone();
         note_consent(database, client, id, item, &token, report.repaired_at, now).await;
-        note_listed(database, client, id, provider_item, &token, now).await;
+        let item = provider_item.clone();
+        note_listed(database, client, id, item, &token, now).await;
+        // Last, so that the accounts are judged only once the list's answer is stored.
+        let tried = database.record_list_tried(id, provider_item, now).await;
+        if let Err(reason) = stored(tried) {
+            tracing::warn!(op = "bank_sync", reason = %reason, "the time of an account list read could not be recorded");
+        }
     }
     report
 }

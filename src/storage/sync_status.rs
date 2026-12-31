@@ -153,6 +153,8 @@ pub(super) struct LiveConnection {
     last_sync_failed: bool,
     needs_repair: bool,
     last_ok_at: Option<Timestamp>,
+    /// When the engine last tried to read the bank's account list, whether or not that worked.
+    list_tried_at: Option<Timestamp>,
     /// Why the connection's data can be old, as [`stopped`] judges it.
     stopped: Option<&'static str>,
 }
@@ -264,7 +266,7 @@ impl Reader<'_> {
     ) -> Result<Vec<LiveConnection>, StorageError> {
         let mut statement = self.conn.prepare(
             "SELECT provider_connections.id, history_complete, last_error IS NOT NULL, repair_needed_at IS NOT NULL,
-                    last_ok_at, batches.created_at, provider_reached_at
+                    last_ok_at, batches.created_at, provider_reached_at, list_tried_at
              FROM provider_connections JOIN batches ON batches.id = provider_connections.created_batch_id
              WHERE removed_at IS NULL ORDER BY provider_connections.id",
         )?;
@@ -284,6 +286,7 @@ impl Reader<'_> {
                 last_sync_failed: row.get(2)?,
                 needs_repair,
                 last_ok_at,
+                list_tried_at: time(row.get(7)?)?,
                 stopped: stopped(
                     keys_stored,
                     needs_repair,
@@ -297,7 +300,7 @@ impl Reader<'_> {
         Ok(live)
     }
 
-    /// The open accounts, in the order made, that the bank's list last named further away from `now` than [`LISTED_FOR`], each with its connection of `live`. A connection with a warning of its own has none: its list can be old because it is not read, which says nothing about its accounts. The overview, the status and the close of an account all judge by this.
+    /// The open accounts, in the order made, that the bank's list last named further away from `now` than [`LISTED_FOR`], each with its connection of `live`. A connection with a warning of its own has none: its list can be old because it is not read, which says nothing about its accounts. For the same reason a connection whose list was not tried within [`LISTED_FOR`] has none: after a long stop the sync succeeds before the list is read. The overview, the status and the close of an account all judge by this.
     pub(super) fn unlisted_accounts<'l>(
         &self,
         live: &'l [LiveConnection],
@@ -317,6 +320,10 @@ impl Reader<'_> {
                 && let Some(live) = live
                     .iter()
                     .find(|live| live.id == connection && live.stopped.is_none())
+                    .filter(|live| {
+                        live.list_tried_at
+                            .is_some_and(|tried| now.duration_since(tried).abs() <= LISTED_FOR)
+                    })
             {
                 unlisted.push((AccountId(row.get(0)?), live));
             }
