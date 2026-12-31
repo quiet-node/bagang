@@ -162,6 +162,61 @@ fn a_correction_repeats_that_a_purchase_only_got_a_new_identifier() {
     }
 }
 
+/// One call gives `a` and fifty other purchases another category, `a` gets the new identifier `b`, and the call is undone. A correction reads for each purchase which category that call had replaced, also for the one under the new identifier.
+#[test]
+fn a_correction_after_the_undo_of_a_large_batch_gives_a_renamed_purchase_its_category() {
+    let mut sender = played("p, q | REMOVE | a");
+    let [food, rent] =
+        ["Food", "Rent"].map(|name| CategoryId(add_spending_category(path(&sender.setup), name)));
+    let agent = sender.agent();
+    let feed = sender.account();
+    let others: Vec<_> = (1..=50)
+        .map(|amount| sent_by(&feed, &format!("other-{amount}"), amount))
+        .collect();
+    let names: Vec<_> = others
+        .iter()
+        .map(|one| one.transaction_id.clone())
+        .collect();
+    sender.tell(others, &[], &[]);
+    let all: Vec<_> = names
+        .iter()
+        .map(String::as_str)
+        .chain(["a"])
+        .map(|name| sender.reported(name).id)
+        .collect();
+    let sort = |old: Option<CategoryId>, new: CategoryId| {
+        let all = all.clone();
+        let operation = old.map_or(Operation::Classify, |_| Operation::Correct);
+        let sorted = sender.setup.by(agent, operation, move |journal| {
+            for transaction in all {
+                if let Some(old) = old {
+                    journal.correct_transaction(transaction, old, new)?;
+                } else {
+                    journal.classify(transaction, new, None)?;
+                }
+            }
+            Ok(())
+        });
+        sorted.unwrap().0.unwrap()
+    };
+    sort(None, food);
+    let second = sort(Some(food), rent);
+    sender.play("x a, b");
+    let check = |sender: &Sender, category: CategoryId| {
+        for name in names.iter().map(String::as_str).chain(["b"]) {
+            assert_eq!(sender.reported(name).category, Some(category.0), "{name}");
+        }
+        assert_eq!(sender.amounts().len(), 52);
+    };
+    check(&sender, rent);
+    let undone = sender
+        .setup
+        .by(agent, Operation::Undo, move |journal| journal.undo(second));
+    undone.unwrap();
+    check(&sender, food);
+    sender.correct_and_back(53, |sender| check(sender, food));
+}
+
 /// An undo of what sorted `a` finds the purchase under its new identifier.
 #[test]
 fn a_purchase_keeps_its_category_under_a_new_identifier_and_the_undo_of_it_finds_it() {
