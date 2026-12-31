@@ -614,7 +614,7 @@ struct Asked {
     named: Option<String>,
 }
 
-/// The questions of the answering connect `id`: each account of the connection it holds, read from Plaid, with its closed matches. `None` when it is not answering, or when Plaid no longer knows the connection: then the sign-in is ended as expired and the connection it held is dropped.
+/// The questions of the answering connect `id`: each account of the connection it holds, read from Plaid, with its closed matches. `None` when it is not answering, also when it ended before Plaid's call failed, or when Plaid no longer knows the connection: then the sign-in is ended as expired and the connection it held is dropped.
 async fn questions(
     database: &Database,
     client: &PlaidClient,
@@ -637,7 +637,13 @@ async fn questions(
                 .map_err(gone)??;
             return Ok(None);
         }
-        Err(error) => return Err(plaid_failure(error, "connect_bank")),
+        Err(error) => {
+            // A failure counts only while the sign-in is answering: the server can have finished it while Plaid was asked.
+            if read(database, id).await?.state != SignInState::Answering {
+                return Ok(None);
+            }
+            return Err(plaid_failure(error, "connect_bank"));
+        }
     };
     if reported.item_id != held.provider_item {
         return Err(OpError::Internal(

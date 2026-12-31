@@ -1951,3 +1951,49 @@ async fn bank_accounts_asks_nothing_when_the_engine_cannot_be_reached() {
     assert_eq!(code, std::process::ExitCode::from(3));
     assert!(prompts.is_empty());
 }
+
+/// The engine answers as when its own watch finishes the sign-in while the command's answers are checked.
+#[tokio::test]
+async fn a_connect_that_the_server_finished_first_ends_well() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let data = tempfile::tempdir().unwrap();
+    let settings = crate::settings::Settings {
+        data_dir: data.path().to_path_buf(),
+        port: 0,
+        backups_dir: data.path().join("backups"),
+        plaid_stand_in: None,
+    };
+    let looks = std::sync::Arc::new(AtomicUsize::new(0));
+    let looked = std::sync::Arc::clone(&looks);
+    let look = move || {
+        let state = match looked.fetch_add(1, Ordering::SeqCst) {
+            0 => "answering",
+            _ => "finished",
+        };
+        let data = serde_json::json!({"state": state, "questions": [], "error_code": null});
+        std::future::ready(serde_json::json!({ "data": data }).to_string())
+    };
+    let refused = || {
+        let body = serde_json::json!({"error": {"code": "sign_in_not_waiting"}});
+        std::future::ready((axum::http::StatusCode::CONFLICT, body.to_string()))
+    };
+    let engine = axum::Router::new()
+        .route("/owner/sign_in", axum::routing::post(look))
+        .route("/owner/answer_sign_in", axum::routing::post(refused));
+    let socket = data.path().join(crate::server::OWNER_SOCKET);
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let engine = tokio::spawn(async move { axum::serve(listener, engine).await });
+
+    let started = super::Answered {
+        ok: true,
+        body: serde_json::json!({"data": {"id": 1, "url": "", "expires_at": ""}}),
+    };
+    let code = super::follow(&settings, &started, "bagang bank connect", true)
+        .await
+        .unwrap();
+    engine.abort();
+
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+    assert_eq!(looks.load(Ordering::SeqCst), 2);
+}

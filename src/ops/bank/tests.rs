@@ -2395,52 +2395,87 @@ async fn an_unknown_sign_in_says_to_look_before_a_new_connect() {
     assert!(looks_before_connecting(&hint), "{hint}");
 }
 
-/// The answer asks Plaid for the accounts while the sign-in is answering. Before Plaid replies, the server finishes the sign-in, or another answer does and reopens the account that this one names too.
+/// Waits until `late` is asked, finishes the sign-in `id` as the server does, and lets `late` reply.
+async fn finish_before(setup: &Setup, id: SignInId, late: &Fake, gate: &tokio::sync::Notify) {
+    while late.received() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let first = serve(vec![accounts()]).await;
+    let settled = settle(&setup.database, &first.client(), id, now()).await;
+    assert!(matches!(settled, Ok(Settled::Finished(_))), "{settled:?}");
+    gate.notify_one();
+}
+
+/// Checks that `answered` says that its sign-in is finished.
+fn assert_finished_first(answered: &Result<storage::Connected, OpError>) {
+    assert!(
+        matches!(
+            answered,
+            Err(OpError::SignInNotWaiting {
+                state: SignInState::Finished,
+                ..
+            })
+        ),
+        "{answered:?}"
+    );
+}
+
 #[tokio::test]
-async fn an_answer_overtaken_by_the_server_or_another_answer_says_the_sign_in_is_finished() {
-    for by_answer in [false, true] {
+async fn an_answer_overtaken_by_the_server_says_the_sign_in_is_finished_also_when_plaid_fails() {
+    for reply in [accounts(), Reply::status(500, "{}")] {
         let setup = setup();
-        let closed = by_answer
-            .then(|| setup.closed_at("Placeholder Bank", Some("institution-placeholder-1")));
-        let answers: Vec<_> = closed
-            .map(|closed| answer("account-checking-1", Some(closed)))
-            .into_iter()
-            .collect();
         let id = setup.answering().await;
         let gate = Arc::new(tokio::sync::Notify::new());
-        let late = serve(vec![accounts().once(&gate)]).await;
-        let late_bank = bank_of(&late);
-        let first = serve(vec![accounts()]).await;
-        let meanwhile = async {
-            while late.received() == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            if by_answer {
-                let answered = setup.answer(&bank_of(&first), id, answers.clone()).await;
-                answered.unwrap();
-            } else {
-                let settled = settle(&setup.database, &first.client(), id, now()).await;
-                assert!(matches!(settled, Ok(Settled::Finished(_))), "{settled:?}");
-            }
-            let before = (account_rows(&setup.path), batches(&setup.path).len());
-            gate.notify_one();
-            before
-        };
-        let (answered, before) =
-            tokio::join!(setup.answer(&late_bank, id, answers.clone()), meanwhile);
-        assert!(
-            matches!(
-                answered,
-                Err(OpError::SignInNotWaiting {
-                    state: SignInState::Finished,
-                    ..
-                })
-            ),
-            "by another answer: {by_answer}: {answered:?}"
+        let late = serve(vec![reply.once(&gate)]).await;
+        let bank = bank_of(&late);
+        let (answered, ()) = tokio::join!(
+            setup.answer(&bank, id, vec![]),
+            finish_before(&setup, id, &late, &gate)
         );
-        let after = (account_rows(&setup.path), batches(&setup.path).len());
-        assert_eq!(after, before, "nothing changes");
-        assert_eq!(after.0.len(), 2);
+        assert_finished_first(&answered);
+        assert_eq!(account_rows(&setup.path).len(), 2);
+        assert_eq!(batches(&setup.path).len(), 1);
         assert_eq!(sign_ins(&setup.path), [("finished".to_owned(), false)]);
     }
+}
+
+#[tokio::test]
+async fn a_look_overtaken_by_the_server_shows_the_finished_sign_in_when_plaid_fails() {
+    let setup = setup();
+    let id = setup.answering().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let late = serve(vec![Reply::status(500, "{}").once(&gate)]).await;
+    let bank = bank_of(&late);
+    let (view, ()) = tokio::join!(
+        setup.view(&bank, id),
+        finish_before(&setup, id, &late, &gate)
+    );
+    let view = view.unwrap();
+    assert_eq!(view.state, SignInState::Finished);
+    assert!(view.connection.is_some());
+}
+
+/// Both answers name the same closed account, and the first one reopens it, so the second one fits no question any more.
+#[tokio::test]
+async fn an_answer_overtaken_by_another_answer_says_the_sign_in_is_finished() {
+    let setup = setup();
+    let closed = setup.closed_at("Placeholder Bank", Some("institution-placeholder-1"));
+    let answers = vec![answer("account-checking-1", Some(closed))];
+    let id = setup.answering().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let late = serve(vec![accounts().once(&gate)]).await;
+    let late_bank = bank_of(&late);
+    let first = serve(vec![accounts()]).await;
+    let overtaking = async {
+        while late.received() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let answered = setup.answer(&bank_of(&first), id, answers.clone()).await;
+        assert_eq!(answered.unwrap().accounts[0], closed);
+        gate.notify_one();
+    };
+    let (answered, ()) = tokio::join!(setup.answer(&late_bank, id, answers.clone()), overtaking);
+    assert_finished_first(&answered);
+    assert_eq!(account_rows(&setup.path).len(), 2);
+    assert_eq!(batches(&setup.path).len(), 1);
 }
