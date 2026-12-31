@@ -2472,10 +2472,13 @@ async fn an_answer_overtaken_by_another_answer_says_the_sign_in_is_finished() {
         }
         let answered = setup.answer(&bank_of(&first), id, answers.clone()).await;
         assert_eq!(answered.unwrap().accounts[0], closed);
+        let before = (account_rows(&setup.path), batches(&setup.path).len());
         gate.notify_one();
+        before
     };
-    let (answered, ()) = tokio::join!(setup.answer(&late_bank, id, answers.clone()), overtaking);
+    let (answered, before) =
+        tokio::join!(setup.answer(&late_bank, id, answers.clone()), overtaking);
     assert_finished_first(&answered);
-    assert_eq!(account_rows(&setup.path).len(), 2);
-    assert_eq!(batches(&setup.path).len(), 1);
+    let after = (account_rows(&setup.path), batches(&setup.path).len());
+    assert_eq!(after, before, "nothing changes");
 }
