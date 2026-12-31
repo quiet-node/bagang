@@ -225,6 +225,7 @@ async fn an_account_with_no_connection_shows_its_name_whether_it_is_closed_and_n
             "last_four": null,
             "closed": false,
             "connection": null,
+            "latest_posted_date": null,
         })
     );
     assert_eq!(s.account(closed).await["closed"], true);
@@ -741,5 +742,68 @@ async fn an_open_refusal_for_an_unknown_account_is_counted_with_its_reason() {
     assert_eq!(
         s.refused_counts().await,
         [(link.0, "unknown_account".to_owned(), 2)]
+    );
+}
+
+/// A posted purchase of the provider account `account` with the posted date `date`.
+fn dated(id: &str, account: &str, date: &str) -> Transaction {
+    Transaction {
+        transaction_id: id.to_owned(),
+        account_id: account.to_owned(),
+        amount: Cents::new(1_000),
+        date: date.parse().unwrap(),
+        authorized_date: None,
+        description: BankText::new("SENTINEL BANK TEXT".to_owned()),
+        pending: false,
+        pending_transaction_id: None,
+    }
+}
+
+#[tokio::test]
+async fn each_account_shows_its_newest_counted_posted_date() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let checking = add_account(&s.path, link, "checking");
+    let savings = add_account(&s.path, link, "savings");
+    let added = vec![
+        dated("tx-1", "checking", "2026-03-09"),
+        dated("tx-2", "checking", "2026-02-11"),
+        dated("tx-3", "savings", "2026-01-20"),
+    ];
+    s.update(link, added, &[], Vec::new()).await;
+
+    assert_eq!(
+        s.account(checking).await["latest_posted_date"],
+        "2026-03-09"
+    );
+    assert_eq!(s.account(savings).await["latest_posted_date"], "2026-01-20");
+}
+
+#[tokio::test]
+async fn a_pending_a_withdrawn_and_no_transaction_set_no_latest_date() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let checking = add_account(&s.path, link, "checking");
+    let savings = add_account(&s.path, link, "savings");
+    let pending = Transaction {
+        pending: true,
+        ..dated("tx-pending", "checking", "2026-03-20")
+    };
+    let added = vec![
+        dated("tx-kept", "checking", "2026-03-01"),
+        dated("tx-withdrawn", "checking", "2026-03-15"),
+        pending,
+    ];
+    s.update(link, added, &[], Vec::new()).await;
+    s.update(link, Vec::new(), &["tx-withdrawn"], Vec::new())
+        .await;
+
+    assert_eq!(
+        s.account(checking).await["latest_posted_date"],
+        "2026-03-01"
+    );
+    assert_eq!(
+        s.account(savings).await["latest_posted_date"],
+        serde_json::Value::Null
     );
 }

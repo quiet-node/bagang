@@ -24,6 +24,7 @@
 - **Amended:** 2026-12-24, by the owner's decision in chat on 2026-12-24 the overview names each connected bank that is no longer read and warns that the totals can be too low, accounts and sync status carries the same warning, and a restore says when the Plaid keys are missing (decisions 1, 3 and 27) ([#415](https://github.com/quiet-node/bagang/issues/415))
 - **Amended:** 2026-12-25, the overview also lists the refused bank transactions still open, per connection and reason, with the warning of accounts and sync status, which says that the totals can be lower or higher than the bank reports (decisions 1 and 27) ([#452](https://github.com/quiet-node/bagang/issues/452))
 - **Amended:** 2026-12-28, the overview and accounts and sync status also warn about a bank that Plaid itself has not reached for more than 48 hours, and accounts and sync status shows when Plaid last reached each bank (decisions 1 and 27) ([#420](https://github.com/quiet-node/bagang/issues/420))
+- **Amended:** 2026-12-31, accounts and sync status shows the newest posted date of each account (decision 27) ([#619](https://github.com/quiet-node/bagang/issues/619))
 
 ## Context
 
@@ -46,7 +47,7 @@ This record lists every operation once and sets the rules that hold for all of t
    | Work queue | Transactions that have no category and have at least one live link ([ADR-0023](0023-data-model-and-money-rules.md) decision 29). | Yes | Yes | Yes |
    | Categories and rules | Lists categories and rules, explains a transaction's category, and shows the state of category requests. | Yes | Lists only; cannot explain a transaction's category | Yes |
    | History | The change journal, filterable by time and by agent. | Yes | No | Yes |
-   | Accounts and sync status | Each account with its last successful update, any connection error, when Plaid last reached its bank, and a warning when the bank is not read as planned or Plaid has not reached it for more than 48 hours, each bank that waits for an answer about an account, whether the first import is still running, the refused bank transactions still open, and the time of the last backup and whether it failed. | Yes | No | Yes |
+   | Accounts and sync status | Each account with the newest posted date among its counted transactions, its last successful update, any connection error, when Plaid last reached its bank, and a warning when the bank is not read as planned or Plaid has not reached it for more than 48 hours, each bank that waits for an answer about an account, whether the first import is still running, the refused bank transactions still open, and the time of the last backup and whether it failed. | Yes | No | Yes |
    | Classify | Assigns categories to transactions in the work queue. | No | Spending and income categories only | Yes |
    | Correct | Changes the category of a transaction that already has one, or the category of a rule. It never changes the category list. | No | No | Yes |
    | Edit categories | Requests to create, rename, or merge a category, or to change its kind. | No | No | Yes |

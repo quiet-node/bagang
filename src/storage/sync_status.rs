@@ -1,7 +1,9 @@
 //! Each account with the state of its provider connection, as Accounts and sync status reads it (ADR-0025 decision 1, ADR-0013 decision 9). It reads no bank text.
 
+use super::find::date;
 use super::{Account, AccountId, ConnectionId, Reader, RefusedCount, StorageError};
 use jiff::Timestamp;
+use jiff::civil::Date;
 use rusqlite::{OptionalExtension, Row, params};
 
 /// An account and the state of its provider connection, if it has one.
@@ -10,6 +12,8 @@ pub(crate) struct AccountStatus {
     #[serde(flatten)]
     pub(crate) account: Account,
     pub(crate) connection: Option<ConnectionStatus>,
+    /// The newest posted date among the account's counted transactions, or none when it has none.
+    pub(crate) latest_posted_date: Option<Date>,
 }
 
 /// The state of a provider connection.
@@ -18,7 +22,7 @@ pub(crate) struct ConnectionStatus {
     pub(crate) id: ConnectionId,
     /// The time of the last successful update.
     pub(crate) last_ok_at: Option<Timestamp>,
-    /// The error of the last update, or that the bank needs a new sign-in, in words that name no secret, until an update succeeds and the state read after it asks for no repair.
+    /// The error of the last update, or that the bank needs a new sign-in, in words that name no secret. A successful update clears it, and a state read that then asks for a repair sets it again.
     pub(crate) error: Option<String>,
     /// Whether the provider has not yet sent the whole history, so counts are not yet complete (ADR-0013 decision 9). A removed connection is no longer polled, so its import is not running.
     pub(crate) initial_import_running: bool,
@@ -168,6 +172,7 @@ struct RawStatus {
     removed_at: Option<i64>,
     consent_expires_at: Option<i64>,
     provider_reached_at: Option<i64>,
+    latest_posted_date: Option<String>,
 }
 
 impl RawStatus {
@@ -186,6 +191,7 @@ impl RawStatus {
             removed_at: row.get(8)?,
             consent_expires_at: row.get(9)?,
             provider_reached_at: row.get(10)?,
+            latest_posted_date: row.get(11)?,
         })
     }
 
@@ -220,6 +226,7 @@ impl RawStatus {
         Ok(AccountStatus {
             account: self.account,
             connection,
+            latest_posted_date: self.latest_posted_date.as_deref().map(date).transpose()?,
         })
     }
 }
@@ -356,7 +363,8 @@ impl Reader<'_> {
             "SELECT accounts.id, accounts.name, accounts.institution, accounts.last_four, accounts.closed,
                     provider_connections.id, provider_connections.last_ok_at, provider_connections.last_error,
                     provider_connections.removed_at,
-                    provider_connections.consent_expires_at, provider_connections.provider_reached_at
+                    provider_connections.consent_expires_at, provider_connections.provider_reached_at,
+                    (SELECT max(posted_date) FROM counted_transactions WHERE account_id = accounts.id)
              FROM accounts LEFT JOIN provider_connections ON provider_connections.id = accounts.provider_connection_id
              WHERE accounts.id >= ?1 ORDER BY accounts.id LIMIT ?2",
         )?;
