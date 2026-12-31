@@ -113,7 +113,8 @@ CASES = [
     ("the binary's main file picks the binaries", {"src/main.rs": "// Instant\n"}, {}, 0, {("--bins", ("starts",)): 20}, "passed"),
     ("a failing should_panic test is named", {"src/a/tests.rs": CHANGED}, {"FAIL_TEST": "a::tests::waits", "FAIL_AT": "1", "SUFFIX": " - should panic"}, 1, {TESTS_OF_A: 1}, "::error::a::tests::waits failed"),
     ("an ignored test is named as not rerun", {"src/a.rs": "// Instant\nmod tests;\n"}, {"RESULT": "1 passed; 0 failed; 1 ignored"}, 0, {A: 20}, "::warning::src/a.rs: 1 test(s) are ignored"),
-    ("a folder under tests without main.rs is refused", {"tests/common/mod.rs": "// Instant\n"}, {}, 2, {}, "tests/common has no main.rs"),
+    ("a helper of tests alone passes with a warning", {"tests/common/mod.rs": "// Instant\n"}, {}, 0, {}, "::warning::No test target holds this file, so the tests that use it are not rerun: tests/common/mod.rs"),
+    ("a helper does not stop the rerun of a timing file", {"tests/common/mod.rs": "// Instant\n", "src/a/tests.rs": CHANGED}, {}, 0, {TESTS_OF_A: 20}, "are not rerun: tests/common/mod.rs"),
     ("a file under src/bin has no target", {"src/bin/tool.rs": "// Instant\n"}, {}, 0, {}, "Holds no test: src/bin/tool.rs"),
     ("a path attribute under tests is refused", {"src/a/tests.rs": CHANGED, "tests/engine/g.rs": '#[path = "h.rs"]\nmod g;\n'}, {}, 2, {}, "#[path]"),
     ("an inner path attribute is refused", {"src/a/tests.rs": CHANGED, "src/f.rs": '#![path = "g.rs"]\n'}, {}, 2, {}, "#[path]"),
@@ -214,7 +215,7 @@ def main():
     report("a refused selection says why on standard error", 2, code, out + err, code == 2 and "not plain ASCII" in err)
     for flags in (("--select-only",), ()):
         code, out, err, _ = run_case({"::error::x.rs": "// Instant\n"}, {}, flags=flags)
-        forged = [line for line in (out + err).splitlines() if line.startswith("::")]
+        forged = [line for line in (out + err).splitlines() if line.startswith("::") and not line.startswith("::warning::No test target")]
         report(f"a file name starts no GitHub command {flags}", 0, code, out + err, code == 0 and not forged and "x.rs" in out)
     for folder in ("::error::forged", "-x", "a*"):
         for flags in (("--select-only",), ()):

@@ -7,7 +7,10 @@ A changed `.rs` file is timing sensitive when its text at HEAD, or at the merge
 base of BASE and HEAD, names `tokio::time`, `thread::sleep`, `Instant`,
 `reqwest`, or `TcpListener`, comments and strings included. No Rust is read: the
 tests of a file are those that `cargo test -- --list` puts under the module path
-of the file, so a `#[path]` attribute anywhere in `src` or `tests` is refused.
+of the file, so a `#[path]` attribute anywhere in `src` or `tests` is refused. A
+file that no target holds by its path, such as a helper in a folder under `tests`
+that has no `main.rs`, is named in a warning, and the tests that use it are not
+rerun. A target that `Cargo.toml` declares by hand is not read.
 
 When no such file changed, the script ends at once. Otherwise it builds the
 tests, starts two busy loops for each CPU core, and runs rounds. One round runs
@@ -109,7 +112,7 @@ def selected_files(base, head):
                 raise CheckError(f"the module path of this file is not plain ASCII: {path}")
             folder = path.rsplit("/", path.count("/") - 1)[0]
             if path.startswith("tests/") and path.count("/") > 1 and not git(".", "ls-tree", "--name-only", head, f"{folder}/main.rs"):
-                raise CheckError(f"{folder} has no main.rs, so no test target holds this file: {path}")
+                target = None  # A helper that test targets share, such as tests/common/mod.rs.
             selected[path] = (bool(TEST_ATTRIBUTE.search(source)), target)
     if selected:
         refuse_path_attributes(head)
@@ -146,7 +149,7 @@ def tests_of(selected):
         if names:
             groups[path] = (target, names)
         else:
-            say("Holds no test: ", path)
+            say("Holds no test: " if place else "::warning::No test target holds this file, so the tests that use it are not rerun: ", path)
     return groups
 
 
