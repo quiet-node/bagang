@@ -366,7 +366,7 @@ impl History {
         step.before.note(reported, before);
     }
 
-    /// Reads the entry of a link whose name the bank withdrew after the withdrawal of another one had ended it.
+    /// Reads the entry of a link whose name the bank withdrew itself, also when the withdrawal of another one had ended it before.
     fn withdrawn(&self, step: &mut Step, reported: Reported, transaction: i64) {
         step.itself.insert(reported.clone(), true);
         step.left.insert(reported, self.held(transaction));
@@ -502,7 +502,8 @@ impl History {
             let gone = sent_and_withdrawn || facts.is_none();
             let said = (reported.0, facts.clone().filter(|_| !gone));
             let known = self.said.get(&name);
-            if sent_and_withdrawn || known.map_or(!gone, |known| *known != said) {
+            // A repeated withdrawal counts too: the report can have ended along with another one, or come back with it, since the last one.
+            if itself == Some(true) || known.map_or(!gone, |known| *known != said) {
                 if gone && itself.is_none() {
                     self.untold.insert(name.clone());
                 } else {
@@ -1089,6 +1090,7 @@ impl Journal<'_> {
             .iter()
             .filter(|(.., statement)| statement.gone)
             .map(|(.., statement)| statement.reported.1.as_str());
+        self.withdrawn = withdrawn.clone().map(str::to_owned).collect();
         for identifier in self.later_names_first(connection, withdrawn)? {
             if let Some(purchase) = self.withdraw(connection, identifier)? {
                 changed.insert(purchase);
@@ -1140,7 +1142,7 @@ impl Journal<'_> {
             }
         }
         for (feed, identifier, facts) in sent_and_withdrawn {
-            self.keep_withdrawn(feed, identifier, &facts, start, &mut changed)?;
+            self.keep_withdrawn(feed, identifier, &facts, start)?;
         }
         for purchase in &changed {
             self.settle_copies(purchase)?;
@@ -1483,12 +1485,14 @@ fn history(conn: &Connection) -> Result<History, StorageError> {
                 let (reported, transaction) = ((*place, row.get(8)?), row.get(3)?);
                 let ended = field.is_some() && !new.is_null();
                 match field.as_deref() {
-                    Some("ended_by") if ended => {
-                        step.itself.insert(reported, row.get(12)?);
-                    }
                     // A report that comes back takes nothing from what the bank said in the same batch.
-                    Some("ended_by") => {}
-                    Some("withdrawn") => history.withdrawn(&mut step, reported, transaction),
+                    Some("ended_by") if !ended => {}
+                    Some("ended_by") if !row.get::<_, bool>(12)? => {
+                        step.itself.insert(reported, false);
+                    }
+                    Some("ended_by" | "withdrawn") => {
+                        history.withdrawn(&mut step, reported, transaction);
+                    }
                     _ => history.link(&mut step, reported, transaction, ended),
                 }
             }

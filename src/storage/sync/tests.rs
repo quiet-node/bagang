@@ -5506,6 +5506,108 @@ fn two_names_withdrawn_in_one_update_end_together_in_either_order() {
     }
 }
 
+/// `a` is taken for a new name of `b`, and its withdrawal ends both. The next update sends `a` again and withdraws the earlier name itself, so only the other reports that ended with `a` come back (issue #562). The same update a second time changes nothing, and `b` stays withdrawn when `a` is withdrawn and sent once more.
+#[test]
+fn an_earlier_name_that_the_update_withdraws_stays_withdrawn_when_a_later_one_comes_back() {
+    for (before, update, counted, live) in [
+        (
+            "b, d | NEW | a | x a",
+            "a, x b",
+            1,
+            &["account-1-0 d", "account-1-1 a"][..],
+        ),
+        ("b | NEW | a | x a", "a, x b", 1, &["account-1-1 a"]),
+        // The bank had withdrawn `b` before, together with `a`.
+        (
+            "b, d | NEW | a | x b, x a",
+            "a, x b",
+            1,
+            &["account-1-0 d", "account-1-1 a"],
+        ),
+        // The two words come on two pages of one update.
+        (
+            "b, d | NEW | a | x a",
+            "a & x b",
+            1,
+            &["account-1-0 d", "account-1-1 a"],
+        ),
+        (
+            "b, d | NEW | a | x a",
+            "x b & a",
+            1,
+            &["account-1-0 d", "account-1-1 a"],
+        ),
+        // Two feeds reported `b`.
+        (
+            "b, d | NEW | b, d | NEW | a | x a",
+            "a, x b",
+            1,
+            &["account-1-0 d", "account-1-1 d", "account-1-2 a"],
+        ),
+        // The bank never withdrew `p`, an earlier name of both.
+        (
+            "p, q | NEW | b | NEW | a | x a",
+            "a, x b",
+            2,
+            &["account-1-0 p", "account-1-0 q", "account-1-2 a"],
+        ),
+        // The update also sends and withdraws `t-2`, and `t-0` ends along with it.
+        (
+            "t-0, t-1 | NEW | t-2, t-3 | x t-3",
+            "t-2, t-3, x t-2, x t-1",
+            1,
+            &["account-1-1 t-3"],
+        ),
+    ] {
+        let mut sender = Sender::new();
+        sender.play(before);
+        assert_eq!(sender.play(update), [counted], "{before} | {update}");
+        assert_eq!(sender.amounts(), vec![500; counted], "{before} | {update}");
+        assert_eq!(sender.live_reports(), live, "{before} | {update}");
+        let written = sender.written();
+        assert_eq!(sender.play(update), [counted], "{before} | {update} twice");
+        assert_eq!(sender.live_reports(), live, "{before} | {update} twice");
+        assert_eq!(sender.written(), written, "{before} | {update} twice");
+        let later = live.last().unwrap().rsplit(' ').next().unwrap();
+        sender.play(&format!("x {later} | {later}"));
+        assert_eq!(sender.live_reports(), live, "{before} | {update} | {later}");
+    }
+}
+
+/// The bank sends `b` again after it stayed withdrawn. It is a purchase of its own beside `a`, whose feed sends both.
+#[test]
+fn an_earlier_name_that_stayed_withdrawn_is_counted_when_the_bank_sends_it_again() {
+    let sender = assert_counted("b, d | NEW | a | x a | a, x b | b", &[2, 2, 1, 1, 2]);
+    assert_eq!(
+        sender.live_reports(),
+        [
+            "account-1-0 b",
+            "account-1-0 d",
+            "account-1-1 a",
+            "account-1-1 b"
+        ]
+    );
+}
+
+/// The owner moves the feed that sent `z` to an account of its own, and the correction says every update again. `b`, which the bank withdrew in the update that sent `a` again, stays withdrawn, also when it had been withdrawn together with `a` before, and when `a` comes back once more after the correction.
+#[test]
+fn an_earlier_name_that_an_update_withdrew_stays_withdrawn_after_a_correction() {
+    for history in [
+        "z | NEW | b, d | NEW | a | x a | a, x b",
+        "z | NEW | b, d | NEW | a | x b, x a | a, x b",
+        "z | NEW | b, d | NEW | a | x a | a, x b | x a | a",
+    ] {
+        let mut sender = Sender::named();
+        sender.play_named(history);
+        assert_eq!(sender.amounts(), [500], "{history}");
+        assert_eq!(sender.move_feed(0), [500, 500], "{history}");
+        let live = ["account-1-0 z", "account-1-1 d", "account-1-2 a"];
+        assert_eq!(sender.live_reports(), live, "{history}");
+        sender.play("x a | a");
+        assert_eq!(sender.live_reports(), live, "{history} | x a | a");
+    }
+}
+
 /// The third feed withdraws `a` and `c`, which it never sent, so each withdrawal ends only its own report. `c` comes back without `a`, and no feed reports more than one purchase then. `b`, sent by the third feed too, makes them two again.
 #[test]
 fn two_names_that_a_new_feed_withdraws_unsent_end_each_on_its_own() {
