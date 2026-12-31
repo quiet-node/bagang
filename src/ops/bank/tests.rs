@@ -2394,3 +2394,139 @@ async fn an_unknown_sign_in_says_to_look_before_a_new_connect() {
     let hint = error.hint().to_string();
     assert!(looks_before_connecting(&hint), "{hint}");
 }
+
+/// Waits until `late` is asked, does `meanwhile`, and lets `late` reply.
+async fn before_reply<T>(
+    late: &Fake,
+    gate: &tokio::sync::Notify,
+    meanwhile: impl Future<Output = T>,
+) -> T {
+    while late.received() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let done = meanwhile.await;
+    gate.notify_one();
+    done
+}
+
+/// The accounts, and the number of journaled batches.
+fn stored(setup: &Setup) -> (Vec<storage::testing::AccountRow>, usize) {
+    (account_rows(&setup.path), batches(&setup.path).len())
+}
+
+/// Whatever Plaid replies, a look or an answer that waits for it while the sign-in ends says how it ended, at once or at the next look. A cancel is not among the endings, as it ends only a sign-in that is still waiting.
+#[tokio::test]
+async fn a_look_or_an_answer_overtaken_by_the_end_of_the_sign_in_says_how_it_ended() {
+    for ending in ["finished", "refused", "expired"] {
+        for (status, body) in [
+            (200, fixture("accounts_get.json")),
+            (400, fixture("error_item_not_found.json")),
+            (500, "{}".to_owned()),
+        ] {
+            for answers in [false, true] {
+                let case = format!("{ending}, Plaid says {status}, an answer: {answers}");
+                let setup = setup();
+                let id = setup.answering().await;
+                let live = (ending == "refused").then(|| setup.connected_already());
+                let gate = Arc::new(tokio::sync::Notify::new());
+                let late = serve(vec![Reply::status(status, body.clone()).once(&gate)]).await;
+                let bank = bank_of(&late);
+                let first = serve(vec![accounts()]).await;
+                let ends = before_reply(&late, &gate, async {
+                    if ending == "expired" {
+                        let ended = setup.database.end_sign_in(id, Ending::Expired, now());
+                        ended.await.unwrap().unwrap();
+                    } else {
+                        settle(&setup.database, &first.client(), id, now())
+                            .await
+                            .unwrap();
+                    }
+                    stored(&setup)
+                });
+                let state = if ending == "finished" {
+                    SignInState::Finished
+                } else {
+                    SignInState::Expired
+                };
+
+                let (shown, before) = if answers {
+                    let (answered, before) = tokio::join!(setup.answer(&bank, id, vec![]), ends);
+                    assert!(
+                        matches!(answered, Err(OpError::SignInNotWaiting { state: said, .. }) if said == state),
+                        "{case}: {answered:?}"
+                    );
+                    (setup.view(&bank, id).await, before)
+                } else {
+                    let (looked, before) = tokio::join!(setup.view(&bank, id), ends);
+                    if status == 200 {
+                        assert_eq!(looked.unwrap().state, SignInState::Answering, "{case}");
+                        (setup.view(&bank, id).await, before)
+                    } else {
+                        (looked, before)
+                    }
+                };
+                match live {
+                    Some(live) => assert!(
+                        matches!(shown, Err(OpError::BankAlreadyConnected { connection }) if connection == live),
+                        "{case}: {shown:?}"
+                    ),
+                    None => {
+                        let shown = shown.unwrap();
+                        assert_eq!(shown.state, state, "{case}");
+                        let connected = ending == "finished";
+                        assert_eq!(shown.connection.is_some(), connected, "{case}");
+                    }
+                }
+                assert_eq!(stored(&setup), before, "{case}: nothing changes");
+                let ended = [(state.as_str().to_owned(), false)];
+                assert_eq!(sign_ins(&setup.path), ended, "{case}");
+            }
+        }
+    }
+}
+
+impl Setup {
+    /// A live connection of the bank that the open sign-in holds a connection of.
+    fn connected_already(&self) -> ConnectionId {
+        let live = add_connection(&self.path, "item-live", "sentinel-live-token");
+        rusqlite::Connection::open(&self.path)
+            .unwrap()
+            .execute_batch(
+                "UPDATE provider_connections SET provider_institution = 'institution-placeholder-1';
+                 UPDATE sign_in_sessions SET provider_institution = 'institution-placeholder-1';",
+            )
+            .unwrap();
+        live
+    }
+}
+
+/// Both answers name the same closed account, and the first one reopens it, so the second one fits no question any more.
+#[tokio::test]
+async fn an_answer_overtaken_by_another_answer_says_the_sign_in_is_finished() {
+    let setup = setup();
+    let closed = setup.closed_at("Placeholder Bank", Some("institution-placeholder-1"));
+    let answers = vec![answer("account-checking-1", Some(closed))];
+    let id = setup.answering().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let late = serve(vec![accounts().once(&gate)]).await;
+    let late_bank = bank_of(&late);
+    let first = serve(vec![accounts()]).await;
+    let overtaking = before_reply(&late, &gate, async {
+        let answered = setup.answer(&bank_of(&first), id, answers.clone()).await;
+        assert_eq!(answered.unwrap().accounts[0], closed);
+        stored(&setup)
+    });
+    let (answered, before) =
+        tokio::join!(setup.answer(&late_bank, id, answers.clone()), overtaking);
+    assert!(
+        matches!(
+            answered,
+            Err(OpError::SignInNotWaiting {
+                state: SignInState::Finished,
+                ..
+            })
+        ),
+        "{answered:?}"
+    );
+    assert_eq!(stored(&setup), before, "nothing changes");
+}
