@@ -185,7 +185,7 @@ impl Journal<'_> {
 }
 
 impl Reader<'_> {
-    /// The refused transactions still open, counted per connection and reason, removed connections included. With a `period`, first and last day included, one that is not in US dollars counts only when its posted date is in the period or not known; every other reason counts whatever the period (ADR-0025 decision 27). Reads every refusal once.
+    /// The refused transactions still open, counted per connection and reason, removed connections included. With a `period`, first and last day included, one that is not in US dollars counts only when its posted date is in the period or not known, or when an earlier copy in US dollars is stored, its link is live, and its stored posted date is in the period; every other reason counts whatever the period (ADR-0025 decision 27). Reads every refusal once.
     pub(crate) fn refused_counts(
         &self,
         period: Option<(Date, Date)>,
@@ -196,7 +196,16 @@ impl Reader<'_> {
         let mut statement = self.conn.prepare(
             "SELECT provider_connection_id, reason, count(*) FROM refused_transactions
              WHERE resolution IS NULL
-                 AND (?1 IS NULL OR reason <> 'not_usd' OR posted_date IS NULL OR posted_date BETWEEN ?1 AND ?2)
+                 AND (
+                     ?1 IS NULL OR reason <> 'not_usd' OR posted_date IS NULL OR posted_date BETWEEN ?1 AND ?2
+                     OR EXISTS (
+                         SELECT 1 FROM live_transaction_links AS links
+                         JOIN transactions ON transactions.id = links.transaction_id
+                         WHERE links.provider_connection_id = refused_transactions.provider_connection_id
+                             AND links.source_identifier = refused_transactions.source_identifier
+                             AND transactions.posted_date BETWEEN ?1 AND ?2
+                     )
+                 )
              GROUP BY provider_connection_id, reason
              ORDER BY provider_connection_id, reason",
         )?;

@@ -232,7 +232,7 @@ You see your newest purchases, at most 50, each with its date, its `amount` in c
 bagang overview --from 2026-12-01 --to 2026-12-31
 ```
 
-These totals can be too low while `still_loading` or `not_updating` names a bank, and too low or too high while `refused` counts bank transactions that Bagang refused. The `warning` there says why. Purchases that are not in US dollars are in no total: `refused` counts them with the reason `not_usd` when they were posted in the period or their date is not known.
+These totals can be too low while `still_loading` or `not_updating` names a bank, and too low or too high while `refused` counts bank transactions that Bagang refused. The `warning` there says why. Purchases that are not in US dollars are in no total: `refused` counts them with the reason `not_usd` when they were posted in the period or their date is not known. When a purchase was taken in as US dollars and the bank changes its currency later, its earlier amount is still counted, and `refused` counts it in the period of that amount too.
 
 To set up your agent, see [For agents](#for-agents). `bagang key list` lists the keys without showing them, and `bagang key remove 1` stops the key with the `id` 1. A restore on a new machine can make a removed key work again: see [Restore a backup](docs/owner-guide.md#restore-a-backup).
 
