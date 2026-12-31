@@ -143,7 +143,7 @@ A restore is refused with `sign_in_waiting` while a bank sign-in is open. The me
 
 ## When a sign-in does not finish
 
-**A real bank with `v0.0.4`:** when its connection was removed or has ended, do not connect it again. Totals can then be too high or too low: see [Status](../README.md#status). The bank is no longer read, and its posted purchases stay counted. Leave it like that until a later version allows a new connection.
+**A real bank with `v0.0.5`:** when its connection was removed or has ended, do not connect it again. Totals can then be too high or too low: see [Status](../README.md#status). The bank is no longer read, and its posted purchases stay counted. Leave it like that until a later version allows a new connection.
 
 **First look whether it worked.** The server can finish a sign-in without the command.
 
@@ -190,7 +190,7 @@ After the accounts you see:
 
 ## Add an account of a connected bank
 
-**With `v0.0.4`, do this only with the practice bank, not with a real one:** see [Status](../README.md#status).
+**With `v0.0.5`, do this only with the practice bank, not with a real one:** see [Status](../README.md#status).
 
 A repair cannot add an account yet ([#328](https://github.com/quiet-node/bagang/issues/328)). Do not connect the bank a second time. The way today is to remove the connection and connect again.
 
