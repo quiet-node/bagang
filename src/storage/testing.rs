@@ -255,38 +255,41 @@ pub(crate) fn add_account(
     super::AccountId(conn.last_insert_rowid())
 }
 
-/// Sets when the bank's account list last named `account`.
-pub(crate) fn set_last_listed(path: &Path, account: super::AccountId, at: jiff::Timestamp) {
-    let changed = Connection::open(path)
-        .unwrap()
-        .execute(
-            "UPDATE accounts SET last_listed_at = ?1 WHERE id = ?2",
-            [at.as_millisecond(), account.0],
-        )
-        .unwrap();
-    assert_eq!(changed, 1);
+/// Stores that the lists of `connection` have left out `account` since `since`, and that the newest one came at `answered`.
+pub(crate) fn set_left_out(
+    path: &Path,
+    connection: super::ConnectionId,
+    account: super::AccountId,
+    since: jiff::Timestamp,
+    answered: jiff::Timestamp,
+) {
+    let conn = Connection::open(path).unwrap();
+    for (update, at, id) in [
+        (
+            "UPDATE accounts SET unlisted_since = ?1 WHERE id = ?2",
+            since,
+            account.0,
+        ),
+        (
+            "UPDATE provider_connections SET list_answered_at = ?1 WHERE id = ?2",
+            answered,
+            connection.0,
+        ),
+    ] {
+        assert_eq!(conn.execute(update, [at.as_millisecond(), id]).unwrap(), 1);
+    }
 }
 
-/// Sets when the engine last tried to read the account list of `connection`.
-pub(crate) fn set_list_tried(path: &Path, connection: super::ConnectionId, at: jiff::Timestamp) {
-    let changed = Connection::open(path)
-        .unwrap()
-        .execute(
-            "UPDATE provider_connections SET list_tried_at = ?1 WHERE id = ?2",
-            [at.as_millisecond(), connection.0],
-        )
-        .unwrap();
-    assert_eq!(changed, 1);
-}
-
-/// When the bank's account list last named `account`, in milliseconds since the Unix epoch.
-pub(crate) fn last_listed(path: &Path, account: super::AccountId) -> Option<i64> {
+/// Since when the lists of its bank leave out `account`, and when the newest list came, in milliseconds since the Unix epoch.
+pub(crate) fn list_times(path: &Path, account: super::AccountId) -> (Option<i64>, Option<i64>) {
     Connection::open(path)
         .unwrap()
         .query_row(
-            "SELECT last_listed_at FROM accounts WHERE id = ?1",
+            "SELECT unlisted_since, list_answered_at FROM accounts
+             LEFT JOIN provider_connections ON provider_connections.id = provider_connection_id
+             WHERE accounts.id = ?1",
             [account.0],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap()
 }

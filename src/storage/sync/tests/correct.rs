@@ -8,8 +8,8 @@ use proptest::{strategy::ValueTree, test_runner::TestRunner};
 use crate::storage::sync::correct::{BankAccount, Corrected, REPLACED_COMPARED, REPORTS_READ};
 
 use crate::storage::testing::{
-    account_rows, add_category, add_closed_account, earlier_connection, journal_feed, last_listed,
-    name_as,
+    account_rows, add_category, add_closed_account, earlier_connection, journal_feed, list_times,
+    name_as, set_left_out,
 };
 
 use crate::storage::{
@@ -1100,22 +1100,19 @@ fn withdrawn() -> (Setup, AccountId) {
     (setup, other)
 }
 
+/// The lists said nothing yet about the feed that an account gets, or gives up, in a correction.
 #[test]
-fn an_account_that_a_correction_gives_a_feed_counts_as_listed_and_one_without_a_feed_does_not() {
+fn a_correction_clears_since_when_the_lists_leave_out_its_accounts() {
     let (setup, second, wrong) = wrong_new();
-    let (batch, joined) = setup
+    for account in [wrong, setup.account] {
+        set_left_out(&setup.path, second, account, now(0), now(3 * 24 * 60));
+    }
+    let (_, joined) = setup
         .correct(second, AGAIN, wrong, Some(setup.account))
         .unwrap();
-    let corrected: i64 = setup
-        .raw()
-        .query_row(
-            "SELECT created_at FROM batches WHERE id = ?1",
-            [batch.unwrap().0],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(last_listed(&setup.path, joined), Some(corrected));
-    assert_eq!(last_listed(&setup.path, wrong), None);
+    for account in [joined, wrong] {
+        assert_eq!(list_times(&setup.path, account).0, None);
+    }
 }
 
 #[test]
@@ -11129,8 +11126,7 @@ fn the_check_of_a_correction_finds_a_category_that_was_there_already() {
 fn the_close_of_an_account_is_not_undone_after_a_correction_moved_its_feed_away() {
     for removed in [false, true] {
         let (setup, second, wrong) = wrong_new();
-        crate::storage::testing::set_last_listed(&setup.path, wrong, now(-2 * 24 * 60));
-        crate::storage::testing::set_list_tried(&setup.path, second, now(0));
+        set_left_out(&setup.path, second, wrong, now(-2 * 24 * 60), now(0));
         let (closed, _) = setup
             .owner(Operation::CloseAccount, move |journal| {
                 journal.close_account(wrong, true)

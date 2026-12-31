@@ -1755,9 +1755,9 @@ fn step_26_keeps_every_refusal_and_its_journal_entries() {
     }
 }
 
-/// Step 27 adds when the bank's list last named an account. An account of a connection starts at the connection's last successful sync, or at the upgrade before the first one, so an upgrade alone never warns about it; an account with no connection has no such time.
+/// Step 27 adds since when the bank's lists leave out an account, and when the newest list came. No list is stored yet, so an upgrade alone never warns about an account.
 #[test]
-fn step_27_fills_last_listed_at_from_the_last_successful_sync() {
+fn step_27_keeps_every_account_and_stores_no_list_time() {
     let (_dir, mut conn) = database();
     run(&mut conn, &before_step(27)).unwrap();
     conn.execute_batch(
@@ -1775,28 +1775,14 @@ fn step_27_fills_last_listed_at_from_the_last_successful_sync() {
         )
     };
     let before = kept(&conn);
-    let start = jiff::Timestamp::now().as_second() * 1000;
     run(&mut conn, STEPS).unwrap();
-    let end = jiff::Timestamp::now().as_millisecond();
     assert_eq!(kept(&conn), before);
-    let listed: Vec<Option<i64>> = conn
-        .prepare("SELECT last_listed_at FROM accounts ORDER BY id")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!((listed[0], listed[1], listed[3]), (Some(5), Some(5), None));
-    let unsynced = listed[2].unwrap();
-    assert!((start..=end).contains(&unsynced), "{unsynced}");
-    assert_eq!(
-        conn.query_row(
-            "SELECT count(*) FROM provider_connections WHERE list_tried_at IS NOT NULL",
+    let times: i64 = conn
+        .query_row(
+            "SELECT (SELECT count(unlisted_since) FROM accounts) + (SELECT count(list_answered_at) FROM provider_connections)",
             [],
-            |row| row.get::<_, i64>(0),
+            |row| row.get(0),
         )
-        .unwrap(),
-        0,
-        "no list was tried yet"
-    );
+        .unwrap();
+    assert_eq!(times, 0);
 }

@@ -5,7 +5,7 @@ use super::{
 use crate::plaid::Environment;
 use crate::secret::Secret;
 use crate::storage::testing::{
-    StoredBatch, add_connection, batches, entries, journal_feed, last_listed, repair_times,
+    StoredBatch, add_connection, batches, entries, journal_feed, list_times, repair_times,
     stored_token,
 };
 use crate::storage::{
@@ -450,10 +450,7 @@ fn a_closed_account_the_owner_names_is_reopened_and_joined_to_the_new_connection
         .unwrap();
     assert_eq!(connected.accounts, [from_removed, unjoined]);
     for account in [from_removed, unjoined] {
-        assert_eq!(
-            last_listed(&setup.path, account),
-            Some(at(6).as_millisecond())
-        );
+        assert_eq!(list_times(&setup.path, account), (None, None));
     }
     let connection = connected.connection.0;
     assert_eq!(
@@ -1195,18 +1192,4 @@ fn finishing_a_repair_makes_the_bank_poll_due_whatever_the_clock_says() {
     let id = setup.repairing(connection);
     assert_eq!(setup.finish_repair(id), RepairEnd::Finished);
     assert_eq!(poll_next_try(&setup), at(0), "no later than its last run");
-}
-
-/// The bank named each account at the connect, so a new account starts as listed then.
-#[test]
-fn a_new_account_of_a_connect_counts_as_listed_at_the_connect() {
-    let setup = setup();
-    let id = setup.answering();
-    let connected = setup
-        .finish(id, vec![plaid_account("account-checking-1", None, None)])
-        .unwrap();
-    assert_eq!(
-        last_listed(&setup.path, connected.accounts[0]),
-        Some(at(6).as_millisecond())
-    );
 }

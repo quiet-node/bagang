@@ -190,13 +190,7 @@ async fn sync_and_note_consent(
     {
         let item = provider_item.clone();
         note_consent(database, client, id, item, &token, report.repaired_at, now).await;
-        let item = provider_item.clone();
-        note_listed(database, client, id, item, &token, now).await;
-        // Last, so that the accounts are judged only once the list's answer is stored.
-        let tried = database.record_list_tried(id, provider_item, now).await;
-        if let Err(reason) = stored(tried) {
-            tracing::warn!(op = "bank_sync", reason = %reason, "the time of an account list read could not be recorded");
-        }
+        note_listed(database, client, id, provider_item, &token, now).await;
     }
     report
 }
@@ -224,7 +218,7 @@ async fn live_token(
     }
 }
 
-/// Reads the connection's account list once and stores that the bank lists each account it names at `now`, so the status can warn about an account the bank no longer shares; a closed account it names is opened again (ADR-0013 decision 8). The poll makes this one call after each sync of the connection. A failed read or write, or a list of another connection, is logged and changes nothing else.
+/// Reads the connection's account list once and stores which of its accounts the bank names at `now`, so the status can warn about an account the bank no longer shares; a closed account it names is opened again (ADR-0013 decision 8). The poll makes this one call after each sync of the connection. Plaid answers `NO_ACCOUNTS` instead of an empty list. Any other failed read, a failed write, or a list of another connection, is logged and changes nothing else.
 async fn note_listed(
     database: &Database,
     client: &PlaidClient,
@@ -233,8 +227,15 @@ async fn note_listed(
     token: &Secret,
     now: Timestamp,
 ) {
-    let listed = match client.accounts(token).await {
-        Ok(listed) if listed.item_id == provider_item => listed,
+    let accounts = match client.accounts(token).await {
+        Ok(listed) if listed.item_id == provider_item => listed
+            .accounts
+            .into_iter()
+            .map(|account| account.account_id)
+            .collect(),
+        Err(PlaidError::Refused {
+            code: Some(code), ..
+        }) if code.as_str() == "NO_ACCOUNTS" => Vec::new(),
         Ok(_) => {
             tracing::warn!(
                 op = "bank_sync",
@@ -247,11 +248,6 @@ async fn note_listed(
             return;
         }
     };
-    let accounts = listed
-        .accounts
-        .into_iter()
-        .map(|account| account.account_id)
-        .collect();
     let reply = database
         .record_listed(connection, provider_item, accounts, now)
         .await;

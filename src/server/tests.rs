@@ -1057,7 +1057,7 @@ async fn the_owner_route_closes_an_unlisted_account_only_while_plaid_keys_are_st
     use crate::sign_in::SignIns;
     use crate::storage::{self, Opened, testing};
     use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
 
     let fake = serve(vec![]).await;
     for (client, status, answer) in [
@@ -1080,8 +1080,8 @@ async fn the_owner_route_closes_an_unlisted_account_only_while_plaid_keys_are_st
                 [now.as_millisecond()],
             )
             .unwrap();
-        testing::set_list_tried(&path, connection, now);
-        testing::set_last_listed(&path, account, now - jiff::SignedDuration::from_hours(25));
+        let since = now - jiff::SignedDuration::from_hours(25);
+        testing::set_left_out(&path, connection, account, since, now);
         let bank = Arc::new(Bank::new(client));
         let sign_ins = Arc::new(SignIns::new(
             Arc::clone(&database),
@@ -1091,10 +1091,12 @@ async fn the_owner_route_closes_an_unlisted_account_only_while_plaid_keys_are_st
         let (address, serving) = owner_server(&database, data.path(), &bank, &sign_ins).await;
         let body = serde_json::json!({ "id": account }).to_string();
         let mut stream = sent(address, "/owner/close_account", &body).await;
-        // The server ends the connection after its answer once the client sends no more.
-        stream.shutdown().await.unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
+        let mut response = Vec::new();
+        // The server keeps the connection open, and the answer ends with its JSON object.
+        while !response.ends_with(b"}") {
+            assert_ne!(stream.read_buf(&mut response).await.unwrap(), 0);
+        }
+        let response = String::from_utf8(response).unwrap();
         assert!(
             response.starts_with(&format!("HTTP/1.1 {status} ")) && response.contains(answer),
             "{response}"

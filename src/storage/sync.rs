@@ -368,22 +368,7 @@ impl Database {
         )
     }
 
-    /// Stores when the engine last tried to read the account list of a connection, so that a list that is old only because nothing read it is not taken as news about an account (ADR-0013 decision 8). It is bookkeeping, and is refused to the same connections, as in [`Self::record_consent_expiry`].
-    pub(crate) fn record_list_tried(
-        &self,
-        connection: ConnectionId,
-        provider_item: String,
-        tried: Timestamp,
-    ) -> Reply<Result<(), StorageError>> {
-        self.record_reported(
-            "UPDATE provider_connections SET list_tried_at = ?1 WHERE id = ?2 AND provider_item = ?3 AND removed_at IS NULL",
-            connection,
-            provider_item,
-            Some(tried.as_millisecond()),
-        )
-    }
-
-    /// Stores `now` as the time the bank last listed each account of a connection whose provider's identifier is in `listed`, and opens the closed ones among them again, in one batch with the engine as actor (ADR-0013 decision 8). The time is bookkeeping with no journal entry, and is refused to the same connections as in [`Self::record_consent_expiry`]. Returns the batch, or `None` when no account was opened.
+    /// Stores that the bank answered at `now` with a list of the accounts of a connection whose provider's identifiers are in `listed`, and opens the closed ones among them again, in one batch with the engine as actor (ADR-0013 decision 8). An account that the list names has no `unlisted_since`; one that it leaves out keeps the time of the first list that did, or gets `now` when that time is ahead of it, because the clock was set back. The times are bookkeeping with no journal entry, and are refused to the same connections as in [`Self::record_consent_expiry`]. Returns the batch, or `None` when no account was opened.
     pub(crate) fn record_listed(
         &self,
         connection: ConnectionId,
@@ -404,13 +389,20 @@ impl Database {
                 &batch,
                 |journal| journal.open_listed(connection, &provider_item, &listed),
                 |tx| {
-                    tx.execute(
-                        "UPDATE accounts SET last_listed_at = ?1
-                         WHERE provider_connection_id = ?2 AND provider_account IN (SELECT value FROM json_each(?4))
-                             AND EXISTS (SELECT 1 FROM provider_connections
-                                 WHERE id = ?2 AND provider_item = ?3 AND removed_at IS NULL)",
-                        params![now.as_millisecond(), connection.0, provider_item, listed],
+                    let answered = tx.execute(
+                        "UPDATE provider_connections SET list_answered_at = ?1
+                         WHERE id = ?2 AND provider_item = ?3 AND removed_at IS NULL",
+                        params![now.as_millisecond(), connection.0, provider_item],
                     )?;
+                    if answered == 1 {
+                        tx.execute(
+                            "UPDATE accounts SET unlisted_since = CASE
+                                 WHEN provider_account IN (SELECT value FROM json_each(?3)) THEN NULL
+                                 ELSE min(coalesce(unlisted_since, ?1), ?1) END
+                             WHERE provider_connection_id = ?2",
+                            params![now.as_millisecond(), connection.0, listed],
+                        )?;
+                    }
                     Ok(())
                 },
             );

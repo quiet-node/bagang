@@ -75,7 +75,7 @@ impl Journal<'_> {
         )
     }
 
-    /// Opens or closes `account`, and gives it the feed `feed`, a connection and the provider's identifier for the account, or none. An account with a feed counts as listed by the bank now. Journals each field that changes.
+    /// Opens or closes `account`, and gives it the feed `feed`, a connection and the provider's identifier for the account, or none. The bank shares the account of a new feed, so no list has left it out. Journals each field that changes.
     pub(super) fn set_feed(
         &mut self,
         account: AccountId,
@@ -91,12 +91,11 @@ impl Journal<'_> {
             .map(|(connection, account)| (connection.0, account))
             .unzip();
         self.tx.execute(
-            "UPDATE accounts SET closed = ?1, provider_connection_id = ?2, provider_account = ?3, last_listed_at = ?4 WHERE id = ?5",
+            "UPDATE accounts SET closed = ?1, provider_connection_id = ?2, provider_account = ?3, unlisted_since = NULL WHERE id = ?4",
             params![
                 closed,
                 connection,
                 provider_account,
-                connection.map(|_| self.now),
                 account.0
             ],
         )?;
@@ -174,7 +173,7 @@ impl Journal<'_> {
             .map_err(|error| StorageError::Internal(Box::new(error)))?;
         let reader = Reader { conn: self.tx };
         let live = reader.live_connections(keys_stored, now)?;
-        let unlisted = reader.unlisted_accounts(&live, now)?;
+        let unlisted = reader.unlisted_accounts(&live)?;
         Ok(unlisted.iter().any(|(unlisted, _)| *unlisted == account))
     }
 
