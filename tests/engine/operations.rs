@@ -340,9 +340,9 @@ fn the_overview_help_says_which_banks_each_notice_names() {
     let help = stdout(&output);
     for said in [
         "While a bank is still loading its history, still_loading names its connection",
-        "When a connected bank whose history is complete is no longer read, not_updating names its connection",
+        "When a connected bank whose history is complete is not read as planned, not_updating names its connection",
         "It does the same when Plaid itself has not reached the bank in the last 48 hours, even when the syncs succeed.",
-        "A bank that is still loading stays in still_loading when it is no longer read, and its warning then says why.",
+        "A bank that is still loading stays in still_loading when it is not read as planned, and its warning then says why.",
         "While a refused bank transaction is still open, refused gives the number per connection and reason",
         "A refused transaction, also a refund or a deposit, can be missing from the totals or counted with an earlier amount and date, so the totals can be too low or too high.",
     ] {
