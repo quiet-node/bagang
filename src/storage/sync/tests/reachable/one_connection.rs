@@ -1,15 +1,20 @@
-//! One bank that is connected once and never removed (issue #575). Each count, amount, day and account has one right value: what the bank said last. It is compared without a bound and without an exception. The owner sorts purchases in between, because a purchase that comes back is matched by its category too, but only the fixed tests compare categories.
+//! One bank that is connected once and never removed (issue #575). Each count, amount, day and account has one right value: what the bank said last. It is compared without a bound and without an exception. An agent sorts purchases in between and takes a category back, and each purchase is compared too: one that the bank did not withdraw or replace since it was sorted has the category set last, and any other has none or one that the history gives it. A history that meets the open fault #614 in its one form ends there. The exact rules for equal purchases that share a place are in the fixed tests.
 use super::*;
 use crate::storage::testing::StoredTransaction;
+use crate::storage::{Actor, BatchId};
 use prop::sample::Index;
+use proptest::test_runner::{Config, TestRunner};
+use std::cell::Cell;
 use std::collections::HashMap;
 
-/// What the bank or the owner does.
+/// What the bank, the owner or the agent does.
 #[derive(Clone, Debug)]
 enum Deed {
     Update(Vec<Said>),
-    /// The owner sorts one of the posted purchases into one of the categories.
+    /// The agent sorts one of the posted purchases into one of the categories.
     Sort(Index, usize),
+    /// The last sorting that was not taken back yet is taken back.
+    Undo,
     /// The owner says that one of the bank's two accounts belongs to another stored account, or to a new one.
     Correct(usize, usize),
 }
@@ -40,6 +45,35 @@ struct Facts {
 struct Purchase {
     facts: Facts,
     reported: bool,
+    /// The categories the purchase showed or was given, and those of the pending purchase it replaced.
+    had: BTreeSet<i64>,
+    /// Each transaction it was on: how many sortings there were when it last came there after another purchase, or was first seen there, and whether it had then the account, amount and day of the purchase there just before.
+    on: BTreeMap<TransactionId, (usize, bool)>,
+    /// The category it showed before the first sorting and after each one that stands, the last one last. It is empty for a purchase that nobody sorted since the bank last withdrew or replaced it. A purchase that took over a sorted transaction has the category from before here too, once that sorting is taken back.
+    sorted: Vec<(Option<BatchId>, Option<i64>)>,
+}
+
+/// A stored account, an amount and a day.
+type Place = (AccountId, i64, &'static str);
+
+/// A sorting that was not taken back.
+struct Call {
+    batch: BatchId,
+    transaction: TransactionId,
+    category: i64,
+    /// Whether it gave the transaction its first category.
+    first: bool,
+    /// How many sortings there were before it.
+    before: usize,
+}
+
+/// The categories of a purchase that is gone from a stored account as it was.
+struct Gone {
+    account: AccountId,
+    side: usize,
+    amount: i64,
+    day: &'static str,
+    had: BTreeSet<i64>,
 }
 
 fn facts() -> impl Strategy<Value = Facts> {
@@ -65,10 +99,11 @@ fn deed() -> impl Strategy<Value = Deed> {
         5 => prop::collection::vec(said, 1..4).prop_map(Deed::Update),
         2 => (any::<Index>(), 0..3_usize).prop_map(|(row, category)| Deed::Sort(row, category)),
         1 => (0..2_usize, 0..4_usize).prop_map(|(side, to)| Deed::Correct(side, to)),
+        1 => Just(Deed::Undo),
     ]
 }
 
-/// The bank and its owner, with what they said and did.
+/// The bank and its owner, with what they and the agent said and did.
 struct Once {
     world: World,
     categories: [i64; 3],
@@ -77,6 +112,17 @@ struct Once {
     said: BTreeMap<String, Purchase>,
     /// How often each purchase got a new identifier.
     renamed: [usize; 4],
+    /// The key that sorts.
+    agent: Actor,
+    /// The sortings that were not taken back, in order.
+    calls: Vec<Call>,
+    /// The account, amount and day of the purchase last seen on each transaction, and its identifier.
+    last_on: BTreeMap<TransactionId, (Place, String)>,
+    gone: Vec<Gone>,
+    /// Each sorting: the transaction and the category. One that set nothing or was taken back is `None`.
+    set_on: Vec<Option<(TransactionId, i64)>>,
+    /// How many sortings there were when the bank last withdrew each identifier.
+    left: BTreeMap<String, usize>,
 }
 
 impl Once {
@@ -90,17 +136,30 @@ impl Once {
         let path = &world.setup.path;
         let categories = ["Food", "Rent", "Fun"].map(|name| add_spending_category(path, name));
         let holders = world.banks[0].holders;
+        let (_, key) = world
+            .setup
+            .owner(Operation::CreateKey, |journal| {
+                journal.create_key("claude", KeyKind::Full, &[1; 32])
+            })
+            .unwrap();
         Self {
             world,
             categories,
             holders,
             said: BTreeMap::new(),
             renamed: [0; 4],
+            agent: Actor::Agent(key),
+            calls: Vec::new(),
+            last_on: BTreeMap::new(),
+            gone: Vec::new(),
+            set_on: Vec::new(),
+            left: BTreeMap::new(),
         }
     }
 
     fn act(&mut self, deed: Deed) {
         self.world.minute += 1;
+        self.remember();
         match deed {
             Deed::Update(words) => self.update(words),
             Deed::Sort(row, category) => {
@@ -109,11 +168,52 @@ impl Once {
                     self.sort(row.get(&names), self.categories[category]);
                 }
             }
+            Deed::Undo => self.undo(),
             Deed::Correct(side, to) => {
                 let to = self.world.accounts.get(to).copied();
                 self.correct(side, to.filter(|to| *to != self.holders[side]));
             }
         }
+    }
+
+    /// Notes where each reported purchase is, and the category it shows, which the check accepted.
+    fn remember(&mut self) {
+        let held = self.held();
+        let (holders, sortings) = (self.holders, self.set_on.len());
+        let shown: Vec<(String, TransactionId, Option<i64>)> = self
+            .said
+            .iter()
+            .filter(|(_, one)| one.reported)
+            .filter_map(|(name, _)| {
+                let row = held.get(name)?;
+                Some((name.clone(), row.id, row.category))
+            })
+            .collect();
+        for (name, row, category) in shown {
+            let one = &self.said[&name];
+            let place = (holders[one.facts.side], one.facts.amount, one.facts.day);
+            let before = self.last_on.insert(row, (place, name.clone()));
+            let followed = before.as_ref().is_some_and(|(at, _)| *at == place);
+            let one = self.said.get_mut(&name).unwrap();
+            // A purchase that comes to the transaction after another one was on it is new there.
+            if before.is_none_or(|(_, on)| on != name) {
+                one.on.insert(row, (sortings, followed));
+            }
+            // The check accepted the category, so the purchase had it.
+            one.had.extend(category);
+        }
+    }
+
+    /// Whether the history gives the purchase `name` the category: it had it, or a purchase with its account, amount and day that is gone had it.
+    fn gives(&self, name: &str, category: i64) -> bool {
+        let one = &self.said[name];
+        let account = self.holders[one.facts.side];
+        let of_the_place = self.gone.iter().any(|gone| {
+            (gone.account == account || self.holders[gone.side] == account)
+                && (gone.amount, gone.day) == (one.facts.amount, one.facts.day)
+                && gone.had.contains(&category)
+        });
+        one.had.contains(&category) || of_the_place
     }
 
     /// The owner says that the bank's account `side` belongs to the stored account `to`, or to a new one. It is refused only when the other account of the bank belongs to `to`: the two are two at the bank (ADR-0006 decision 14).
@@ -142,6 +242,17 @@ impl Once {
         self.holders[side] = account;
     }
 
+    /// Notes that the purchase `facts` with the categories `had` is gone as it was.
+    fn lose(&mut self, facts: Facts, had: BTreeSet<i64>) {
+        self.gone.push(Gone {
+            account: self.holders[facts.side],
+            side: facts.side,
+            amount: facts.amount,
+            day: facts.day,
+            had,
+        });
+    }
+
     /// Sends one update, which says one thing of each purchase.
     fn update(&mut self, words: Vec<Said>) {
         let (mut sent, mut withdrawn) = (Vec::new(), Vec::new());
@@ -162,6 +273,15 @@ impl Once {
                 Said::Withdraw(_) => withdrawn.push(known),
                 Said::Both(_, facts) => {
                     sent.push(facts.sent(&known, None));
+                    // It is gone in the account the update says, too (ADR-0006 decision 6).
+                    let had = self.said.get(&known).map(|one| one.had.clone());
+                    self.lose(facts, had.unwrap_or_default());
+                    // It is the last the bank said of the purchase on its transaction.
+                    let reported = self.said.get(&known).is_some_and(|one| one.reported);
+                    if let Some(row) = self.held().get(&known).filter(|_| reported) {
+                        let place = (self.holders[facts.side], facts.amount, facts.day);
+                        self.last_on.insert(row.id, (place, known.clone()));
+                    }
                     withdrawn.push(known);
                 }
                 Said::Post(_, facts) => {
@@ -182,13 +302,45 @@ impl Once {
             }
         }
         for name in &withdrawn {
+            // A purchase that is gone already does not leave again.
+            if self.said.get(name).is_some_and(|one| one.reported) || !self.left.contains_key(name)
+            {
+                self.left.insert(name.clone(), self.set_on.len());
+            }
             if let Some(purchase) = self.said.get_mut(name) {
+                let was = purchase
+                    .reported
+                    .then(|| (purchase.facts, purchase.had.clone()));
                 purchase.reported = false;
+                purchase.sorted.clear();
+                if let Some((facts, had)) = was {
+                    self.lose(facts, had);
+                }
             }
         }
         for (name, facts) in arrived {
+            // A posted purchase that the bank names in the place of a pending one may take over its category (ADR-0006 decision 10).
+            let replaced = sent
+                .iter()
+                .find(|one| one.transaction_id == name)
+                .and_then(|one| one.pending_transaction_id.as_ref());
+            let replaced = replaced.and_then(|earlier| self.said.get(earlier));
+            let mut had = replaced.map(|one| one.had.clone()).unwrap_or_default();
+            let (mut on, mut sorted) = (BTreeMap::new(), Vec::new());
+            if let Some(one) = self.said.remove(&name) {
+                had.extend(one.had);
+                on = one.on;
+                sorted = one.sorted;
+            }
             let reported = true;
-            self.said.insert(name, Purchase { facts, reported });
+            let one = Purchase {
+                facts,
+                reported,
+                had,
+                on,
+                sorted,
+            };
+            self.said.insert(name, one);
         }
         let withdrawn: Vec<&str> = withdrawn.iter().map(String::as_str).collect();
         let changes = update(sent, vec![], &withdrawn, &format!("c{}", self.world.minute));
@@ -209,22 +361,78 @@ impl Once {
         said.filter(|(_, purchase)| purchase.reported && !purchase.facts.pending)
     }
 
-    /// The owner gives the purchase `name` its first category, or changes the one it has.
+    /// The agent gives the purchase `name` its first category, or changes the one it has.
     fn sort(&mut self, name: &str, category: i64) {
-        let setup = &self.world.setup;
         let row = &self.held()[name];
-        let transaction = row.id;
+        let (transaction, before) = (row.id, row.category);
         let to = CategoryId(category);
-        match row.category.map(CategoryId) {
-            None => setup.owner(Operation::Classify, move |journal| {
+        let setup = &self.world.setup;
+        let (batch, ()) = match before.map(CategoryId) {
+            None => setup.by(self.agent, Operation::Classify, move |journal| {
                 journal.classify(transaction, to, None).map(|_| ())
             }),
-            Some(from) => setup.owner(Operation::Correct, move |journal| {
+            Some(from) => setup.by(self.agent, Operation::Correct, move |journal| {
                 let changed = journal.correct_transaction(transaction, from, to);
                 changed.map(|_| ())
             }),
         }
         .unwrap();
+        let sortings = self.set_on.len();
+        // The same category again has no batch to take back, and sets nothing.
+        let set = batch.map(|_| (transaction, category));
+        self.set_on.push(set);
+        let one = self.said.get_mut(name).unwrap();
+        one.had.insert(category);
+        if one.sorted.is_empty() {
+            one.sorted.push((None, before));
+        }
+        if let Some(batch) = batch {
+            one.sorted.push((Some(batch), Some(category)));
+            self.calls.push(Call {
+                batch,
+                transaction,
+                category,
+                first: before.is_none(),
+                before: sortings,
+            });
+        }
+    }
+
+    /// The agent takes the last sorting back. Each purchase that it sorted by that batch shows the category from before. So does a purchase that took the transaction of the batch over afterwards with the same account, amount and day: what the agent set there before. Any other purchase on that transaction is no longer held to what it showed.
+    fn undo(&mut self) {
+        let Some(call) = self.calls.pop() else {
+            return;
+        };
+        let held = self.held();
+        let batch = call.batch;
+        self.set_on[call.before] = None;
+        let setup = &self.world.setup;
+        setup
+            .by(self.agent, Operation::Undo, move |journal| {
+                journal.undo(batch).map(|_| ())
+            })
+            .unwrap();
+        // What the transaction had before, as far as the sortings say it.
+        let mut earlier = self.calls.iter().rev();
+        let earlier = earlier.find(|one| one.transaction == call.transaction);
+        let from_before = if call.first {
+            Some(None)
+        } else {
+            earlier.map(|one| Some(one.category))
+        };
+        for (name, one) in &mut self.said {
+            if one.sorted.last().is_some_and(|(by, _)| *by == Some(batch)) {
+                one.sorted.pop();
+            } else if held.get(name).is_some_and(|row| row.id == call.transaction) {
+                one.sorted.clear();
+                let on = one.on.get(&call.transaction);
+                let took_over =
+                    on.is_some_and(|&(since, followed)| since > call.before && followed);
+                if let Some(category) = from_before.filter(|_| took_over) {
+                    one.sorted.push((None, category));
+                }
+            }
+        }
     }
 
     /// The stored transaction that the bank reports under each identifier.
@@ -232,13 +440,34 @@ impl Once {
         let path = &self.world.setup.path;
         let stored = transactions(path).into_iter().map(|row| (row.id, row));
         let stored: HashMap<TransactionId, StoredTransaction> = stored.collect();
-        let live = links(path).into_iter().filter(|link| !link.removed);
-        live.map(|link| (link.identifier, stored[&link.transaction].clone()))
+        // Only the links of the bank: a file import links its transactions too.
+        let raw = self.world.setup.raw();
+        let mut live = raw
+            .prepare(
+                "SELECT source_identifier, transaction_id FROM transaction_links
+                 WHERE provider_connection_id IS NOT NULL AND removed_at IS NULL ORDER BY id",
+            )
+            .unwrap();
+        live.query_map([], |row| Ok((row.get(0)?, TransactionId(row.get(1)?))))
+            .unwrap()
+            .map(|link| {
+                let (identifier, transaction): (String, TransactionId) = link.unwrap();
+                (identifier, stored[&transaction].clone())
+            })
             .collect()
     }
 
-    /// Compares what is counted, and the lines of the overview, with what the bank and the owner said last.
-    fn check(&self) -> Result<(), TestCaseError> {
+    /// Whether this is the open fault #614, which shows a wrong category and leaves every count and total right: the purchase `name` comes back and shows the category that was set on `transaction`, its own again, for another purchase after the bank last withdrew `name`. The history ends at this step, and this goes away when #614 is repaired.
+    fn is_fault_614(&self, name: &str, transaction: TransactionId, category: i64) -> bool {
+        let Some(&since) = self.left.get(name) else {
+            return false;
+        };
+        let mut meanwhile = self.set_on[since..].iter().flatten();
+        meanwhile.any(|set| *set == (transaction, category))
+    }
+
+    /// Compares what is counted, and the lines of the overview, with what the bank, the owner and the agent said last. Returns whether the history ends at this step, because of #614.
+    fn check(&self) -> Result<bool, TestCaseError> {
         let setup = &self.world.setup;
         let holders = self.holders;
         let mut expected: Vec<(i64, i64, &str)> = self
@@ -256,11 +485,30 @@ impl Once {
         prop_assert_eq!(&counted, &expected, "account, amount and day");
 
         let held = self.held();
+        let mut ends = false;
         for (name, one) in self.said.iter().filter(|(_, one)| one.reported) {
             let row = held.get(name);
             let row = row.map(|row| (row.account.0, row.amount, row.posted_date.as_str()));
             let facts = (holders[one.facts.side].0, one.facts.amount, one.facts.day);
             prop_assert_eq!(row, Some(facts), "{}", name);
+        }
+        for (name, one) in self.said.iter().filter(|(_, one)| one.reported) {
+            let shown = held[name].category;
+            if let Some((_, last)) = one.sorted.last() {
+                prop_assert_eq!(shown, *last, "the category set last on {}", name);
+                continue;
+            }
+            let Some(category) = shown else { continue };
+            if !self.gives(name, category) {
+                prop_assert!(
+                    self.is_fault_614(name, held[name].id, category),
+                    "a category from nowhere on {}: {}",
+                    name,
+                    category
+                );
+                // The rest of this step is compared too.
+                ends = true;
+            }
         }
         let totals = setup
             .database
@@ -280,7 +528,7 @@ impl Once {
             (pending.iter().sum(), u64::try_from(pending.len()).unwrap()),
             "the pending line"
         );
-        Ok(())
+        Ok(ends)
     }
 }
 
@@ -297,19 +545,34 @@ impl Facts {
     }
 }
 
-proptest! {
-    #![proptest_config(crate::proptest_cases::config(48))]
-
-    #[test]
-    fn a_bank_connected_once_counts_exactly_what_it_said_last(
-        deeds in prop::collection::vec(deed(), 4..16),
-    ) {
+#[test]
+fn a_bank_connected_once_counts_exactly_what_it_said_last() {
+    let config = Config {
+        source_file: Some(file!()),
+        ..crate::proptest_cases::config(48)
+    };
+    let (cases, ended) = (config.cases, Cell::new(0));
+    let histories = prop::collection::vec(deed(), 4..16);
+    let result = TestRunner::new(config).run(&histories, |deeds| {
         let mut once = Once::new();
         for deed in deeds {
             once.act(deed);
-            once.check()?;
+            if once.check()? {
+                ended.set(ended.get() + 1);
+                break;
+            }
         }
+        Ok(())
+    });
+    if let Err(error) = result {
+        panic!("{error}");
     }
+    // A history that ends early is compared less. Six runs of 1,700 cases ended 17 of 10,200 (0.17 %), so the limit is 1 %, and 2 more for a run with few cases.
+    assert!(
+        ended.get() <= 2 + cases / 100,
+        "{} of {cases} histories ended at #614",
+        ended.get()
+    );
 }
 
 /// A posted purchase in one of the bank's accounts.
@@ -322,7 +585,7 @@ fn bought(side: usize, amount: i64, day: &'static str) -> Facts {
     }
 }
 
-/// The bank reports `first`, which the owner sorts, and says `then`. Returns whether the purchase `0-0`, which nobody sorted, has the category of `first` after that.
+/// The bank reports `first`, which the agent sorts, and says `then`. Returns whether the purchase `0-0`, which nobody sorted, has the category of `first` after that.
 fn takes_the_category(first: Said, then: [Said; 2]) -> bool {
     let mut once = Once::new();
     once.act(Deed::Update(vec![first]));
@@ -516,6 +779,7 @@ fn found(fault: &str) -> String {
     let mut once = Once::new();
     let both = vec![Said::Report(0, facts), Said::Report(1, facts)];
     once.act(Deed::Update(both));
+    once.sort("0-0", once.categories[0]);
     once.check().unwrap();
     assert_eq!(once.world.setup.raw().execute(fault, []).unwrap(), 1);
     once.check().unwrap_err().to_string()
@@ -528,7 +792,378 @@ fn a_purchase_that_is_not_counted_is_found() {
 }
 
 #[test]
+fn a_category_that_is_replaced_is_found() {
+    let why = found(
+        "UPDATE transactions SET category_id = (SELECT id FROM categories WHERE name = 'Rent')
+         WHERE id = 1",
+    );
+    assert!(why.contains("the category set last"), "{why}");
+}
+
+/// A category that no purchase of the history had.
+#[test]
+fn a_category_from_nowhere_is_found() {
+    let why = found(
+        "UPDATE transactions SET category_id = (SELECT id FROM categories WHERE name = 'Fun'),
+             category_set_by_batch_id = (SELECT category_set_by_batch_id FROM transactions WHERE id = 1)
+         WHERE id = 2",
+    );
+    assert!(why.contains("a category from nowhere"), "{why}");
+}
+
+#[test]
+fn an_undo_gives_the_category_from_before() {
+    let mut once = Once::new();
+    let facts = bought(0, 500, "2026-12-01");
+    once.act(Deed::Update(vec![Said::Report(0, facts)]));
+    let [food, rent, _] = once.categories;
+    once.sort("0-0", food);
+    once.sort("0-0", rent);
+    for before in [Some(food), None] {
+        once.act(Deed::Undo);
+        once.check().unwrap();
+        assert_eq!(once.held()["0-0"].category, before);
+    }
+}
+
+#[test]
 fn a_purchase_with_another_amount_is_found() {
     let why = found("UPDATE transactions SET amount = 501 WHERE id = 1");
     assert!(why.contains("account, amount and day"), "{why}");
+}
+
+/// The other account of the bank withdrew all that it reported in the stored account. A withdrawn report counts too: the bank account leaves for a new one.
+#[test]
+fn a_bank_account_leaves_the_one_where_the_other_withdrew_all_it_reported_for_a_new_one() {
+    let mut once = Once::new();
+    let [first, second] = once.holders;
+    for side in [1, 0] {
+        let sent = Said::Report(1, bought(side, 500, "2026-12-01"));
+        once.act(Deed::Update(vec![sent]));
+    }
+    once.correct(0, None);
+    once.correct(1, Some(first));
+    let sent = Said::Report(2, bought(1, 600, "2026-12-01"));
+    once.act(Deed::Update(vec![sent]));
+    once.correct(1, Some(second));
+    once.correct(0, Some(first));
+    let gone = vec![Said::Withdraw(1), Said::Withdraw(2)];
+    once.act(Deed::Update(gone));
+    once.check().unwrap();
+    once.correct(0, None);
+    assert!(![first, second].contains(&once.holders[0]), "a new one");
+    once.check().unwrap();
+}
+
+/// A purchase comes back and shows the category that was set on the one that held its transaction meanwhile, so the history ends there (issue #614). Returns that history and the transaction. `1-0` never left.
+fn came_back() -> (Once, TransactionId) {
+    let at = |side| bought(side, 500, "2026-12-01");
+    let mut once = Once::new();
+    let [food, rent, _] = once.categories;
+    once.act(Deed::Update(vec![Said::Report(2, at(1))]));
+    once.act(Deed::Update(vec![
+        Said::Report(0, at(1)),
+        Said::Withdraw(2),
+    ]));
+    once.sort("0-0", food);
+    let other = bought(0, 600, "2026-12-02");
+    once.act(Deed::Update(vec![Said::Report(3, other)]));
+    once.sort("3-0", rent);
+    let unsorted = bought(0, 700, "2026-12-02");
+    once.act(Deed::Update(vec![Said::Report(1, unsorted)]));
+    let back = vec![Said::Withdraw(0), Said::Report(2, at(0))];
+    once.act(Deed::Update(back));
+    assert!(once.check().unwrap(), "the history ends");
+    let row = once.held()["2-0"].id;
+    (once, row)
+}
+
+/// Only that category, set on that transaction, ends the history: not one that was set on another transaction, not one that nobody set, and nothing on a purchase that did not come back.
+#[test]
+fn another_wrong_category_in_the_history_of_614_is_found() {
+    let (once, row) = came_back();
+    for category in ["Rent", "Fun"] {
+        set_category(&once, row, category);
+        let why = once.check().unwrap_err().to_string();
+        assert!(why.contains("a category from nowhere"), "{category}: {why}");
+    }
+    set_category(&once, row, "Food");
+    let never_gone = once.held()["1-0"].id;
+    set_category(&once, never_gone, "Food");
+    let why = once.check().unwrap_err().to_string();
+    assert!(why.contains("a category from nowhere on 1-0"), "{why}");
+}
+
+/// The step that ends a history is still compared whole: a total that is wrong there is found, and so is a wrong category on a later purchase.
+#[test]
+fn a_wrong_total_in_the_step_that_ends_a_history_is_found() {
+    let (once, _) = came_back();
+    let raw = once.world.setup.raw();
+    let changed = raw.execute(
+        "UPDATE categories SET kind = 'income' WHERE name = 'Rent'",
+        [],
+    );
+    assert_eq!(changed.unwrap(), 1);
+    let why = once.check().unwrap_err().to_string();
+    assert!(why.contains("the total of the overview"), "{why}");
+
+    let (once, _) = came_back();
+    let sorted = once.held()["3-0"].id;
+    set_category(&once, sorted, "Fun");
+    let why = once.check().unwrap_err().to_string();
+    assert!(why.contains("the category set last on 3-0"), "{why}");
+}
+
+/// A sorting with the category that is there already sets nothing, so nothing is left of it once the earlier one is taken back.
+#[test]
+fn a_category_that_was_set_twice_and_taken_back_is_found_on_the_purchase_that_came_back() {
+    let at = |side| bought(side, 500, "2026-12-01");
+    let mut once = Once::new();
+    once.act(Deed::Update(vec![Said::Report(2, at(1))]));
+    once.act(Deed::Update(vec![
+        Said::Report(0, at(1)),
+        Said::Withdraw(2),
+    ]));
+    once.sort("0-0", once.categories[0]);
+    once.sort("0-0", once.categories[0]);
+    once.act(Deed::Undo);
+    let back = vec![Said::Withdraw(0), Said::Report(2, at(0))];
+    once.act(Deed::Update(back));
+    assert!(!once.check().unwrap());
+    let row = once.held()["2-0"].id;
+    set_category(&once, row, "Food");
+    let why = once.check().unwrap_err().to_string();
+    assert!(why.contains("a category from nowhere"), "{why}");
+}
+
+/// The purchase that comes back to a transaction it was on before took it over from the one that was sorted there, so taking the last sorting back gives it what was set there before.
+#[test]
+fn an_undo_is_checked_on_a_purchase_that_came_back_to_its_transaction() {
+    let facts = bought(0, 500, "2026-12-01");
+    let mut once = Once::new();
+    let [food, rent, _] = once.categories;
+    once.act(Deed::Update(vec![Said::Report(0, facts)]));
+    once.act(Deed::Update(vec![Said::Withdraw(0)]));
+    once.act(Deed::Update(vec![Said::Report(1, facts)]));
+    once.sort("1-0", rent);
+    once.sort("1-0", food);
+    once.act(Deed::Update(vec![Said::Withdraw(1)]));
+    once.act(Deed::Update(vec![Said::Report(0, facts)]));
+    once.check().unwrap();
+    once.act(Deed::Undo);
+    once.check().unwrap();
+    let row = once.held()["0-0"].id;
+    assert_eq!(once.held()["0-0"].category, Some(rent));
+    set_category(&once, row, "Food");
+    let why = once.check().unwrap_err().to_string();
+    assert!(why.contains("the category set last"), "{why}");
+}
+
+/// The message of the check after `fault`, a change of the row of `2-0`, which took a sorted transaction over, once the last sorting is taken back.
+fn found_after_undo(fault: &str) -> String {
+    let bought = |amount| bought(0, amount, "2026-12-01");
+    let mut once = Once::new();
+    let [food, rent, _] = once.categories;
+    once.act(Deed::Update(vec![Said::Report(0, bought(500))]));
+    once.sort("0-0", rent);
+    once.sort("0-0", food);
+    once.act(Deed::Update(vec![Said::Both(0, bought(500))]));
+    once.act(Deed::Update(vec![Said::Report(2, bought(500))]));
+    once.act(Deed::Update(vec![Said::Report(2, bought(600))]));
+    once.act(Deed::Undo);
+    once.check().unwrap();
+    let row = &once.held()["2-0"];
+    assert_eq!(row.category, Some(rent));
+    let fault = format!("UPDATE transactions SET {fault} WHERE id = {}", row.id.0);
+    assert_eq!(once.world.setup.raw().execute(&fault, []).unwrap(), 1);
+    once.check().unwrap_err().to_string()
+}
+
+/// A purchase that took a sorted transaction over shows what the agent set there before once the last sorting is taken back: not the category taken back, not none, and not another one.
+#[test]
+fn an_undo_is_checked_on_the_purchase_that_took_the_transaction_over() {
+    for fault in [
+        "category_id = (SELECT id FROM categories WHERE name = 'Food')",
+        "category_id = NULL, category_set_by_batch_id = NULL",
+        "category_id = (SELECT id FROM categories WHERE name = 'Fun')",
+    ] {
+        let why = found_after_undo(fault);
+        assert!(why.contains("the category set last"), "{fault}: {why}");
+    }
+}
+
+/// Histories that random runs found: updates, then the sorting of one purchase, then updates. In each, a purchase comes back and shows the category set on the one that held its transaction meanwhile (issue #614).
+#[test]
+fn the_histories_in_which_a_purchase_came_back_with_another_category_stay_checked() {
+    use Said::{Both, Post, Report, Withdraw};
+    let (a, b) = (bought(0, 500, "2026-12-01"), bought(1, 500, "2026-12-01"));
+    let later = bought(0, 500, "2026-12-02");
+    let more = bought(0, 600, "2026-12-01");
+    let pending = Facts { pending: true, ..a };
+    let histories = [
+        (
+            vec![vec![Report(2, b)], vec![Report(0, b), Withdraw(2)]],
+            "0-0",
+            vec![vec![Withdraw(0), Report(2, a)]],
+        ),
+        (
+            vec![vec![Both(0, a)], vec![Post(1, a)]],
+            "1-1",
+            vec![vec![Withdraw(1), Report(0, more)]],
+        ),
+        (
+            vec![vec![Both(1, a)], vec![Report(2, a)]],
+            "2-0",
+            vec![vec![Post(2, a), Report(1, b)]],
+        ),
+        (
+            vec![vec![Both(2, a)], vec![Report(3, a)]],
+            "3-0",
+            vec![vec![Withdraw(3)], vec![Report(2, b)]],
+        ),
+        (
+            vec![
+                vec![Both(0, a)],
+                vec![Report(3, a)],
+                vec![Report(1, pending)],
+            ],
+            "3-0",
+            vec![vec![Withdraw(3), Report(0, b)]],
+        ),
+        (
+            vec![vec![Both(1, a)], vec![Report(2, a)]],
+            "2-0",
+            vec![vec![Report(2, a)], vec![Report(1, b), Post(2, a)]],
+        ),
+        (
+            vec![vec![Both(1, b)], vec![Report(2, b)]],
+            "2-0",
+            vec![vec![Withdraw(1)], vec![Withdraw(2), Report(1, a)]],
+        ),
+        (
+            vec![vec![Both(2, a)], vec![Report(1, a)]],
+            "1-0",
+            vec![vec![Post(1, later)], vec![Both(2, a)], vec![Report(2, b)]],
+        ),
+    ];
+    for (before, sorted, after) in histories {
+        let mut once = Once::new();
+        for words in before {
+            once.act(Deed::Update(words));
+            once.check().unwrap();
+        }
+        once.sort(sorted, once.categories[0]);
+        let ended = after.into_iter().any(|words| {
+            once.act(Deed::Update(words));
+            once.check().unwrap()
+        });
+        assert!(ended, "{sorted}");
+    }
+}
+
+/// Rent was set on the transaction only before the bank last withdrew `0-0`, so it is not #614 when `0-0` shows it.
+#[test]
+fn a_category_set_before_the_last_withdrawal_is_not_the_fault_614() {
+    let at = |amount| bought(0, amount, "2026-12-01");
+    let mut once = Once::new();
+    let [food, rent, _] = once.categories;
+    let step = |once: &mut Once, words| {
+        once.act(Deed::Update(words));
+        assert!(!once.check().unwrap(), "the history goes on");
+    };
+    step(&mut once, vec![Said::Report(0, at(500))]);
+    step(&mut once, vec![Said::Withdraw(0)]);
+    step(&mut once, vec![Said::Report(1, at(500))]);
+    let row = once.held()["1-0"].id;
+    once.sort("1-0", rent);
+    once.sort("1-0", food);
+    step(&mut once, vec![Said::Withdraw(1)]);
+    step(&mut once, vec![Said::Report(0, at(500))]);
+    assert_eq!(once.held()["0-0"].id, row);
+    step(&mut once, vec![Said::Withdraw(0)]);
+    step(&mut once, vec![Said::Report(0, at(600))]);
+    assert_eq!(once.held()["0-0"].id, row);
+    set_category(&once, row, "Rent");
+    let why = once.check().unwrap_err().to_string();
+    assert!(why.contains("a category from nowhere"), "{why}");
+}
+
+/// Writes the category `name` on `transaction`, as a fault of the program would.
+fn set_category(once: &Once, transaction: TransactionId, name: &str) {
+    let fault = "UPDATE transactions SET category_id = (SELECT id FROM categories WHERE name = ?1),
+             category_set_by_batch_id = (SELECT max(id) FROM batches)
+         WHERE id = ?2";
+    let raw = once.world.setup.raw();
+    let changed = raw.execute(fault, rusqlite::params![name, transaction.0]);
+    assert_eq!(changed.unwrap(), 1);
+}
+
+/// The sorted purchase moves to the other account before the bank replaces it, and the one that takes its transaction over moves back. Taking the last sorting back gives what was set there before.
+#[test]
+fn an_undo_after_a_move_and_a_new_identifier_gives_the_category_from_before() {
+    let at = |side| bought(side, 500, "2026-12-01");
+    let mut once = Once::new();
+    let [food, rent, _] = once.categories;
+    once.act(Deed::Update(vec![Said::Report(3, at(0))]));
+    once.sort("3-0", rent);
+    once.sort("3-0", food);
+    for said in [
+        Said::Report(3, at(1)),
+        Said::Post(3, at(1)),
+        Said::Report(3, at(0)),
+    ] {
+        once.act(Deed::Update(vec![said]));
+        once.check().unwrap();
+    }
+    once.act(Deed::Undo);
+    once.check().unwrap();
+    assert_eq!(once.held()["3-1"].category, Some(rent));
+}
+
+/// The sorted purchase changes its amount, and a new one with the new amount takes its transaction over: it has the facts that were there right before, not those of the time of the sorting.
+#[test]
+fn a_takeover_is_judged_by_the_facts_right_before_it() {
+    let at = |amount| bought(0, amount, "2026-12-01");
+    let mut once = Once::new();
+    let [food, rent, _] = once.categories;
+    once.act(Deed::Update(vec![Said::Report(3, at(500))]));
+    once.sort("3-0", rent);
+    once.sort("3-0", food);
+    let row = once.held()["3-0"].id;
+    once.act(Deed::Update(vec![Said::Report(3, at(600))]));
+    once.act(Deed::Update(vec![
+        Said::Withdraw(3),
+        Said::Report(1, at(600)),
+    ]));
+    assert_eq!(once.held()["1-0"].id, row, "it takes the transaction over");
+    once.act(Deed::Undo);
+    once.check().unwrap();
+    assert_eq!(once.held()["1-0"].category, Some(rent));
+    set_category(&once, row, "Food");
+    let why = once.check().unwrap_err().to_string();
+    assert!(why.contains("the category set last"), "{why}");
+}
+
+/// The bank sends the sorted purchase in the other account and withdraws it in the same update. That is the last it said of it, so a new one with those facts takes the transaction over, and taking the last sorting back gives what was set there before.
+#[test]
+fn an_undo_after_a_purchase_was_sent_and_withdrawn_in_another_account_gives_the_category_from_before()
+ {
+    let at = |side, amount| bought(side, amount, "2026-12-01");
+    let mut once = Once::new();
+    let [food, rent, _] = once.categories;
+    once.act(Deed::Update(vec![Said::Report(0, at(1, 500))]));
+    once.sort("0-0", rent);
+    once.sort("0-0", food);
+    let updates = [
+        Said::Both(0, at(0, 500)),
+        Said::Report(2, at(0, 500)),
+        Said::Report(2, at(0, 600)),
+    ];
+    for said in updates {
+        once.act(Deed::Update(vec![said]));
+        once.check().unwrap();
+    }
+    once.act(Deed::Undo);
+    once.check().unwrap();
+    assert_eq!(once.held()["2-0"].category, Some(rent));
 }
