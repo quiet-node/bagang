@@ -45,8 +45,26 @@ struct Purchase {
     reported: bool,
     /// The categories the purchase showed or was given.
     had: BTreeSet<i64>,
+    /// Each transaction it was on: how many sortings there were when it was first seen there, and the account, amount and day it had then.
+    on: BTreeMap<TransactionId, (usize, Place)>,
     /// The category it showed before the first sorting and after each one that stands, the last one last. It is empty for a purchase that nobody sorted since the bank last withdrew or replaced it.
     sorted: Vec<(Option<BatchId>, Option<i64>)>,
+}
+
+/// A stored account, an amount and a day.
+type Place = (AccountId, i64, &'static str);
+
+/// A sorting that was not taken back.
+struct Call {
+    batch: BatchId,
+    transaction: TransactionId,
+    category: i64,
+    /// Whether it gave the transaction its first category.
+    first: bool,
+    /// How many sortings there were before it.
+    before: usize,
+    /// What the sorted purchase was.
+    place: Place,
 }
 
 /// The categories of a purchase that is gone from a stored account as it was.
@@ -96,8 +114,8 @@ struct Once {
     renamed: [usize; 4],
     /// The key that sorts.
     agent: Actor,
-    /// Each sorting that was not taken back: its batch and the transaction it changed.
-    batches: Vec<(BatchId, TransactionId)>,
+    /// The sortings that were not taken back, in order.
+    calls: Vec<Call>,
     gone: Vec<Gone>,
     /// Each sorting: the transaction, the purchase and the category.
     set_on: Vec<(TransactionId, String, i64)>,
@@ -129,7 +147,7 @@ impl Once {
             said: BTreeMap::new(),
             renamed: [0; 4],
             agent: Actor::Agent(key),
-            batches: Vec::new(),
+            calls: Vec::new(),
             gone: Vec::new(),
             set_on: Vec::new(),
             left: BTreeMap::new(),
@@ -155,12 +173,22 @@ impl Once {
         }
     }
 
-    /// Notes the category that each reported purchase shows, which the check accepted.
+    /// Where the reported purchase `facts` is.
+    fn place(&self, facts: Facts) -> Place {
+        (self.holders[facts.side], facts.amount, facts.day)
+    }
+
+    /// Notes where each reported purchase is, and the category it shows, which the check accepted.
     fn remember(&mut self) {
         let held = self.held();
+        let (holders, sortings) = (self.holders, self.set_on.len());
         for (name, one) in &mut self.said {
-            let shown = held.get(name).and_then(|row| row.category);
-            one.had.extend(shown.filter(|_| one.reported));
+            if let Some(row) = held.get(name).filter(|_| one.reported) {
+                let facts = one.facts;
+                let place = (holders[facts.side], facts.amount, facts.day);
+                one.had.extend(row.category);
+                one.on.entry(row.id).or_insert((sortings, place));
+            }
         }
     }
 
@@ -244,7 +272,11 @@ impl Once {
             }
         }
         for name in &withdrawn {
-            self.left.insert(name.clone(), self.set_on.len());
+            // A purchase that is gone already does not leave again.
+            if self.said.get(name).is_some_and(|one| one.reported) || !self.left.contains_key(name)
+            {
+                self.left.insert(name.clone(), self.set_on.len());
+            }
             if let Some(purchase) = self.said.get_mut(name) {
                 let was = purchase
                     .reported
@@ -264,9 +296,10 @@ impl Once {
                 .and_then(|one| one.pending_transaction_id.as_ref());
             let replaced = replaced.and_then(|earlier| self.said.get(earlier));
             let mut had = replaced.map(|one| one.had.clone()).unwrap_or_default();
-            let mut sorted = Vec::new();
+            let (mut on, mut sorted) = (BTreeMap::new(), Vec::new());
             if let Some(one) = self.said.remove(&name) {
                 had.extend(one.had);
+                on = one.on;
                 sorted = one.sorted;
             }
             let reported = true;
@@ -274,6 +307,7 @@ impl Once {
                 facts,
                 reported,
                 had,
+                on,
                 sorted,
             };
             self.said.insert(name, one);
@@ -313,6 +347,8 @@ impl Once {
             }),
         }
         .unwrap();
+        let sortings = self.set_on.len();
+        let place = self.place(self.said[name].facts);
         self.set_on.push((transaction, name.to_owned(), category));
         // The same category again changes nothing and has no batch to take back.
         let one = self.said.get_mut(name).unwrap();
@@ -322,27 +358,50 @@ impl Once {
         }
         if let Some(batch) = batch {
             one.sorted.push((Some(batch), Some(category)));
-            self.batches.push((batch, transaction));
+            self.calls.push(Call {
+                batch,
+                transaction,
+                category,
+                first: before.is_none(),
+                before: sortings,
+                place,
+            });
         }
     }
 
-    /// The agent takes the last sorting back. Each purchase that it sorted by that batch shows the category from before. A purchase that only has the transaction of the batch is no longer held to what it showed: the batch takes its category back from under it.
+    /// The agent takes the last sorting back. Each purchase that it sorted by that batch shows the category from before. So does a purchase that took the transaction of the batch over afterwards with the same account, amount and day: what the agent set there before. Any other purchase on that transaction is no longer held to what it showed.
     fn undo(&mut self) {
-        let Some((batch, transaction)) = self.batches.pop() else {
+        let Some(call) = self.calls.pop() else {
             return;
         };
         let held = self.held();
+        let batch = call.batch;
         let setup = &self.world.setup;
         setup
             .by(self.agent, Operation::Undo, move |journal| {
                 journal.undo(batch).map(|_| ())
             })
             .unwrap();
+        // What the transaction had before, as far as the sortings say it.
+        let mut earlier = self.calls.iter().rev();
+        let earlier = earlier.find(|one| one.transaction == call.transaction);
+        let from_before = if call.first {
+            Some(None)
+        } else {
+            earlier.map(|one| Some(one.category))
+        };
         for (name, one) in &mut self.said {
             if one.sorted.last().is_some_and(|(by, _)| *by == Some(batch)) {
                 one.sorted.pop();
-            } else if held.get(name).is_some_and(|row| row.id == transaction) {
+            } else if held.get(name).is_some_and(|row| row.id == call.transaction) {
                 one.sorted.clear();
+                let took_over = one
+                    .on
+                    .get(&call.transaction)
+                    .is_some_and(|&(since, place)| since > call.before && place == call.place);
+                if let Some(category) = from_before.filter(|_| took_over) {
+                    one.sorted.push((None, category));
+                }
             }
         }
     }
@@ -776,4 +835,127 @@ fn a_purchase_that_comes_back_is_exempt_only_for_the_category_of_its_transaction
         let why = once.check().unwrap_err().to_string();
         assert!(why.contains("a category from nowhere"), "{name}: {why}");
     }
+}
+
+/// The message of the check after `fault`, a change of the row of `2-0`, which took a sorted transaction over, once the last sorting is taken back.
+fn found_after_undo(fault: &str) -> String {
+    let bought = |amount| bought(0, amount, "2026-12-01");
+    let mut once = Once::new();
+    let [food, rent, _] = once.categories;
+    once.act(Deed::Update(vec![Said::Report(0, bought(500))]));
+    once.sort("0-0", rent);
+    once.sort("0-0", food);
+    once.act(Deed::Update(vec![Said::Both(0, bought(500))]));
+    once.act(Deed::Update(vec![Said::Report(2, bought(500))]));
+    once.act(Deed::Update(vec![Said::Report(2, bought(600))]));
+    once.act(Deed::Undo);
+    once.check().unwrap();
+    let row = &once.held()["2-0"];
+    assert_eq!(row.category, Some(rent));
+    let fault = format!("UPDATE transactions SET {fault} WHERE id = {}", row.id.0);
+    assert_eq!(once.world.setup.raw().execute(&fault, []).unwrap(), 1);
+    once.check().unwrap_err().to_string()
+}
+
+/// A purchase that took a sorted transaction over shows what the agent set there before once the last sorting is taken back: not the category taken back, not none, and not another one.
+#[test]
+fn an_undo_is_checked_on_the_purchase_that_took_the_transaction_over() {
+    for fault in [
+        "category_id = (SELECT id FROM categories WHERE name = 'Food')",
+        "category_id = NULL, category_set_by_batch_id = NULL",
+        "category_id = (SELECT id FROM categories WHERE name = 'Fun')",
+    ] {
+        let why = found_after_undo(fault);
+        assert!(why.contains("the category set last"), "{fault}: {why}");
+    }
+}
+
+/// Histories that random runs found: updates, then the sorting of one purchase, then updates. In each, a purchase comes back and shows the category set on the one that held its transaction meanwhile (issue #614).
+#[test]
+fn the_histories_in_which_a_purchase_came_back_with_another_category_stay_checked() {
+    use Said::{Both, Post, Report, Withdraw};
+    let (a, b) = (bought(0, 500, "2026-12-01"), bought(1, 500, "2026-12-01"));
+    let later = bought(0, 500, "2026-12-02");
+    let more = bought(0, 600, "2026-12-01");
+    let pending = Facts { pending: true, ..a };
+    let histories = [
+        (
+            vec![vec![Report(2, b)], vec![Report(0, b), Withdraw(2)]],
+            "0-0",
+            vec![vec![Withdraw(0), Report(2, a)]],
+        ),
+        (
+            vec![vec![Both(0, a)], vec![Post(1, a)]],
+            "1-1",
+            vec![vec![Withdraw(1), Report(0, more)]],
+        ),
+        (
+            vec![vec![Both(1, a)], vec![Report(2, a)]],
+            "2-0",
+            vec![vec![Post(2, a), Report(1, b)]],
+        ),
+        (
+            vec![vec![Both(2, a)], vec![Report(3, a)]],
+            "3-0",
+            vec![vec![Withdraw(3)], vec![Report(2, b)]],
+        ),
+        (
+            vec![
+                vec![Both(0, a)],
+                vec![Report(3, a)],
+                vec![Report(1, pending)],
+            ],
+            "3-0",
+            vec![vec![Withdraw(3), Report(0, b)]],
+        ),
+        (
+            vec![vec![Both(1, a)], vec![Report(2, a)]],
+            "2-0",
+            vec![vec![Report(2, a)], vec![Report(1, b), Post(2, a)]],
+        ),
+        (
+            vec![vec![Both(1, b)], vec![Report(2, b)]],
+            "2-0",
+            vec![vec![Withdraw(1)], vec![Withdraw(2), Report(1, a)]],
+        ),
+        (
+            vec![vec![Both(2, a)], vec![Report(1, a)]],
+            "1-0",
+            vec![vec![Post(1, later)], vec![Both(2, a)], vec![Report(2, b)]],
+        ),
+    ];
+    for (before, sorted, after) in histories {
+        let mut once = Once::new();
+        for words in before {
+            once.act(Deed::Update(words));
+            once.check().unwrap();
+        }
+        once.sort(sorted, once.categories[0]);
+        for words in after {
+            once.act(Deed::Update(words));
+            once.check().unwrap();
+        }
+    }
+}
+
+/// A purchase that came back and is withdrawn once more is exempt no longer for what was set before that.
+#[test]
+fn the_exemption_ends_when_a_purchase_that_came_back_is_withdrawn_again() {
+    let at = |side| bought(side, 500, "2026-12-01");
+    let mut once = Once::new();
+    let food = once.categories[0];
+    once.act(Deed::Update(vec![Said::Report(2, at(1))]));
+    once.act(Deed::Update(vec![
+        Said::Report(0, at(1)),
+        Said::Withdraw(2),
+    ]));
+    once.sort("0-0", food);
+    let back = vec![Said::Withdraw(0), Said::Report(2, at(0))];
+    once.act(Deed::Update(back));
+    let row = once.held()["2-0"].id;
+    assert!(once.set_meanwhile("2-0", row, food));
+    once.act(Deed::Update(vec![Said::Withdraw(2)]));
+    once.act(Deed::Update(vec![Said::Report(2, at(0))]));
+    once.check().unwrap();
+    assert!(!once.set_meanwhile("2-0", row, food));
 }
