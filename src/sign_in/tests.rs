@@ -3792,3 +3792,5 @@ async fn a_sign_in_that_ends_on_plaid_s_page_at_the_trial_limit_keeps_that_code(
         "TRIAL_CONNECTION_LIMIT"
     );
 }
+
+// Measurement of the loaded rerun.

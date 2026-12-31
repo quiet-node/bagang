@@ -1951,3 +1951,5 @@ async fn bank_accounts_asks_nothing_when_the_engine_cannot_be_reached() {
     assert_eq!(code, std::process::ExitCode::from(3));
     assert!(prompts.is_empty());
 }
+
+// Measurement of the loaded rerun.
