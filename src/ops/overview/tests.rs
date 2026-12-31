@@ -349,7 +349,7 @@ impl Setup {
         self.read(march(None)).await
     }
 
-    /// The answer to `request` as an agent receives it, after a check that sync status lists the same refused transactions.
+    /// The answer to `request` as an agent receives it, after a check that sync status lists the same refused transactions, but for those not in US dollars: of these the overview counts by date, and never more than sync status does.
     async fn read(&self, request: OverviewRequest) -> serde_json::Value {
         let read = overview(
             &self.database,
@@ -371,7 +371,22 @@ impl Setup {
         .await
         .unwrap();
         let status = serde_json::to_value(&status).unwrap();
-        assert_eq!(read["refused"], status["refused"]);
+        let split = |answer: &serde_json::Value| -> (Vec<_>, Vec<_>) {
+            let refused = answer["refused"].as_array().unwrap().iter().cloned();
+            refused.partition(|count| count["reason"] == "not_usd")
+        };
+        let (foreign, others) = split(&read);
+        let (all_foreign, all_others) = split(&status);
+        assert_eq!(others, all_others);
+        for mut listed in foreign {
+            let all = all_foreign
+                .iter()
+                .find(|all| all["connection"] == listed["connection"])
+                .unwrap();
+            assert!(listed["count"].as_u64() <= all["count"].as_u64());
+            listed["count"] = all["count"].clone();
+            assert_eq!(&listed, all);
+        }
         read
     }
 
@@ -1174,6 +1189,68 @@ async fn every_page_and_every_period_lists_the_refused_transactions() {
             answer["refused"],
             serde_json::json!([refused_entry(setup.bank, "unreadable", 1)])
         );
+    }
+}
+
+/// A hotel bill in euros is in no total of any period. The overview counts it only where its posted date is in the period or not known, while a refusal for another reason is counted in every period (ADR-0025 decision 27).
+#[tokio::test]
+async fn the_overview_counts_a_skipped_currency_only_in_its_period_or_without_a_date() {
+    let setup = setup();
+    setup
+        .sync(
+            setup.bank,
+            "item-1",
+            vec![purchase("t-1", 2000)],
+            History::Complete,
+        )
+        .await;
+    let before = setup.march().await;
+    let foreign = |id: &str, day: Option<&str>| Refusal {
+        account_id: None,
+        amount_text: None,
+        date: day.map(|day| day.parse().unwrap()),
+        ..refusal(id, Refused::NotUsd)
+    };
+    let refused = vec![
+        foreign("f-1", Some("2026-02-28")),
+        foreign("f-2", Some("2026-03-01")),
+        foreign("f-3", Some("2026-03-31")),
+        foreign("f-4", Some("2026-04-01")),
+        foreign("f-5", Some("2026-04-02")),
+        foreign("f-6", None),
+        refusal("r-1", Refused::Unreadable),
+    ];
+    setup
+        .sync_refusing(setup.bank, "item-1", Vec::new(), &[], refused)
+        .await;
+    let listed = |count: u64| {
+        serde_json::json!([
+            {
+                "connection": setup.bank.0,
+                "reason": "not_usd",
+                "count": count,
+                "warning": "These bank transactions are not in US dollars, so Bagang does not take them in and no total includes them. Say so when you give the totals. If one was taken in as US dollars before, that earlier amount is still counted. One leaves this count when the bank removes it or sends it in US dollars.",
+            },
+            refused_entry(setup.bank, "unreadable", 1),
+        ])
+    };
+    let mut march = setup.march().await;
+    assert_eq!(march["refused"], listed(3));
+    march["refused"] = before["refused"].clone();
+    assert_eq!(march, before, "no total changes");
+    for (from, to, count) in [
+        ("2026-04-01", "2026-04-01", 2),
+        ("2020-01-01", "2020-12-31", 1),
+        ("2026-01-01", "2026-12-31", 6),
+    ] {
+        let read = setup
+            .read(OverviewRequest {
+                from: from.parse().unwrap(),
+                to: to.parse().unwrap(),
+                cursor: None,
+            })
+            .await;
+        assert_eq!(read["refused"], listed(count), "{from} to {to}");
     }
 }
 

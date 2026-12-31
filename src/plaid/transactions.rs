@@ -1,6 +1,6 @@
 //! Fetching transaction changes: every page of one update, held together (ADR-0013 decisions 3, 9, and 10).
 //!
-//! Plaid's sign rule is the engine's, positive means money left the account, so an amount is stored as received (ADR-0023 decision 23). Each amount is read from its JSON text, never through a floating-point number. A transaction that is not in US dollars is skipped and counted (ADR-0023 decision 25). An amount that is not exact cents, and a transaction missing a field the engine uses, are refused, never rounded or guessed, and each refusal keeps what could be read of it so the sync can store it (ADR-0023 decisions 24 and 36).
+//! Plaid's sign rule is the engine's, positive means money left the account, so an amount is stored as received (ADR-0023 decision 23). Each amount is read from its JSON text, never through a floating-point number. A transaction that is not in US dollars is refused and counted as skipped, and its refusal keeps its identifier and date only (ADR-0023 decision 25). An amount that is not exact cents, and a transaction missing a field the engine uses, are refused, never rounded or guessed, and each refusal keeps what could be read of it so the sync can store it (ADR-0023 decisions 24 and 36).
 
 use super::{PlaidClient, PlaidError};
 use crate::bank_text::BankText;
@@ -39,12 +39,12 @@ pub(crate) struct Removed {
     pub(crate) transaction_id: String,
 }
 
-/// The transactions an update skipped, by kind (ADR-0013 decision 10).
+/// The transactions an update skipped, by kind (ADR-0013 decision 10). Each one is also a [`Refusal`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Skipped {
     /// Not in US dollars.
     pub(crate) not_usd: usize,
-    /// Missing a field the engine uses, or holding an amount that is not exact cents: each one is also a [`Refusal`].
+    /// Missing a field the engine uses, or holding an amount that is not exact cents.
     pub(crate) unreadable: usize,
 }
 
@@ -59,7 +59,7 @@ pub(crate) enum Refused {
     NotUsd,
 }
 
-/// A transaction the engine refused, with what could be read of it and no description (ADR-0023 decision 36).
+/// A transaction the engine refused, with what could be read of it and no description (ADR-0023 decision 36). One that is not in US dollars holds no account and no amount.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Refusal {
     pub(crate) transaction_id: Option<String>,
@@ -234,7 +234,7 @@ fn text_field(raw: Option<&RawValue>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-/// Whether a transaction that could not be read whole is plainly in another currency: its currency is missing, null, or text other than US dollars. Such a transaction is not stored (ADR-0023 decision 25).
+/// Whether a transaction that could not be read whole is plainly in another currency: its currency is missing, null, or text other than US dollars. Such a transaction is refused as not in US dollars (ADR-0023 decision 25).
 fn plainly_not_usd(fields: &WireFields<'_>) -> bool {
     match fields.iso_currency_code {
         None => true,
@@ -242,9 +242,13 @@ fn plainly_not_usd(fields: &WireFields<'_>) -> bool {
     }
 }
 
-/// Keeps what can be read of a refused transaction: never its description.
+/// Keeps what can be read of a refused transaction: never its description, and only the identifier and the date of one that is not in US dollars.
 fn refusal(raw: &RawValue, reason: Refused) -> Refusal {
-    let fields = read_fields(raw).unwrap_or_default();
+    let mut fields = read_fields(raw).unwrap_or_default();
+    if reason == Refused::NotUsd {
+        fields.account_id = None;
+        fields.amount = None;
+    }
     let amount_text = fields.amount.map(RawValue::get).filter(|text| {
         (1..=AMOUNT_TEXT_MAX).contains(&text.len())
             && text
@@ -265,7 +269,7 @@ fn drop_refusals(refused: &mut Vec<Refusal>, decided: impl Fn(&str) -> bool) {
     refused.retain(|refusal| !refusal.transaction_id.as_deref().is_some_and(&decided));
 }
 
-/// Reads the transactions of one list of a page, counting those it skips and keeping those it refuses. A readable copy drops the refusals of its identifier before it.
+/// Reads the transactions of one list of a page, counting and keeping those it refuses. A readable copy drops the refusals of its identifier before it.
 fn read_list(
     raws: &[&RawValue],
     skipped: &mut Skipped,
@@ -278,9 +282,11 @@ fn read_list(
                 drop_refusals(refused, |id| id == transaction.transaction_id);
                 kept.push(transaction);
             }
-            Read::Refused(Refused::NotUsd) => skipped.not_usd += 1,
             Read::Refused(reason) => {
-                skipped.unreadable += 1;
+                match reason {
+                    Refused::NotUsd => skipped.not_usd += 1,
+                    Refused::MoreThanTwoDecimals | Refused::Unreadable => skipped.unreadable += 1,
+                }
                 refused.push(refusal(raw, reason));
             }
         }
@@ -326,7 +332,7 @@ fn read_page(body: &[u8]) -> Result<Page, PlaidError> {
 impl Update {
     /// Joins the pages into the changes to apply. `known` tells whether the connection holds an account.
     ///
-    /// A page says one thing about an identifier: its removal, or else its last copy, a modified copy being later than an added one (ADR-0006 decision 14). The last page that removes the identifier or sends it for a known account decides, and what other pages remove or send for a known account is dropped (ADR-0006 decision 6). A copy the engine refuses, for its amount, for a field it cannot read, or for its unknown account, changes nothing that is stored, so between pages, not inside one page, it decides nothing: it is kept beside the decision when it is later, and dropped when it is earlier (ADR-0023 decision 36).
+    /// A page says one thing about an identifier: its removal, or else its last copy, a modified copy being later than an added one (ADR-0006 decision 14). The last page that removes the identifier or sends it for a known account decides, and what other pages remove or send for a known account is dropped (ADR-0006 decision 6). A copy the engine refuses, for its amount, for a field it cannot read, for its currency, or for its unknown account, changes nothing that is stored, so between pages, not inside one page, it decides nothing: it is kept beside the decision when it is later, and dropped when it is earlier (ADR-0023 decision 36).
     ///
     /// Beside the changes, returns the last copy for a known account of each identifier that the update sends and leaves removed, in the order in which these copies were overruled.
     pub(crate) fn join(self, known: impl Fn(&str) -> bool) -> (Changes, Vec<Transaction>) {

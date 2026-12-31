@@ -5,6 +5,7 @@ use super::sync::{ConnectionId, RefusalId};
 use super::{Reader, StorageError};
 use crate::money::Cents;
 use crate::plaid::Refused;
+use jiff::civil::Date;
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 
@@ -39,6 +40,14 @@ impl Reason {
             _ => Err(StorageError::Internal(
                 "a refused transaction holds an unknown reason".into(),
             )),
+        }
+    }
+
+    /// The plain warning given with each count of this reason.
+    fn warning(self) -> &'static str {
+        match self {
+            Self::NotUsd => NOT_IN_US_DOLLARS,
+            Self::MoreThanTwoDecimals | Self::Unreadable | Self::UnknownAccount => NOT_TAKEN_IN,
         }
     }
 }
@@ -100,8 +109,11 @@ pub(crate) struct RefusedCount {
     pub(crate) warning: &'static str,
 }
 
-/// The plain warning sync status gives with each count.
-const WARNING: &str = "Bagang could not take in a copy of these transactions that the bank sent. Each can be missing from the totals or counted with an earlier amount and date, so totals can be lower or higher than the bank reports. One leaves this list only when the bank later sends a copy that Bagang can take in, or removes the transaction.";
+/// The warning for a copy that Bagang could not take in.
+const NOT_TAKEN_IN: &str = "Bagang could not take in a copy of these transactions that the bank sent. Each can be missing from the totals or counted with an earlier amount and date, so totals can be lower or higher than the bank reports. One leaves this list only when the bank later sends a copy that Bagang can take in, or removes the transaction.";
+
+/// The warning for transactions that are not in US dollars.
+const NOT_IN_US_DOLLARS: &str = "These bank transactions are not in US dollars, so Bagang does not take them in and no total includes them. Say so when you give the totals. If one was taken in as US dollars before, that earlier amount is still counted. One leaves this count when the bank removes it or sends it in US dollars.";
 
 impl Journal<'_> {
     /// Resolves the open refusal of `identifier` from `connection`, if there is one, and journals it.
@@ -173,15 +185,22 @@ impl Journal<'_> {
 }
 
 impl Reader<'_> {
-    /// The refused transactions still open, counted per connection and reason, removed connections included.
-    pub(crate) fn refused_counts(&self) -> Result<Vec<RefusedCount>, StorageError> {
+    /// The refused transactions still open, counted per connection and reason, removed connections included. With a `period`, first and last day included, one that is not in US dollars counts only when its posted date is in the period or not known; every other reason counts whatever the period (ADR-0025 decision 27). Reads every refusal once.
+    pub(crate) fn refused_counts(
+        &self,
+        period: Option<(Date, Date)>,
+    ) -> Result<Vec<RefusedCount>, StorageError> {
+        let (from, to) = period
+            .map(|(from, to)| (from.to_string(), to.to_string()))
+            .unzip();
         let mut statement = self.conn.prepare(
             "SELECT provider_connection_id, reason, count(*) FROM refused_transactions
              WHERE resolution IS NULL
+                 AND (?1 IS NULL OR reason <> 'not_usd' OR posted_date IS NULL OR posted_date BETWEEN ?1 AND ?2)
              GROUP BY provider_connection_id, reason
              ORDER BY provider_connection_id, reason",
         )?;
-        let rows = statement.query_map([], |row| {
+        let rows = statement.query_map(params![from, to], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
@@ -191,12 +210,13 @@ impl Reader<'_> {
         let mut counts = Vec::new();
         for row in rows {
             let (connection, reason, count) = row?;
+            let reason = Reason::from_stored(&reason)?;
             counts.push(RefusedCount {
                 connection: ConnectionId(connection),
-                reason: Reason::from_stored(&reason)?,
+                reason,
                 count: u64::try_from(count)
                     .map_err(|error| StorageError::Internal(Box::new(error)))?,
-                warning: WARNING,
+                warning: reason.warning(),
             });
         }
         Ok(counts)

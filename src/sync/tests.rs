@@ -216,9 +216,9 @@ async fn a_correction_updates_the_transaction_and_a_removal_ends_its_link() {
     assert!(links(setup.path())[1].removed);
 }
 
-/// A later copy that is not in US dollars is skipped, so the refusal stays open. The warning is then still true: it says nothing about the bank's latest copy, and the transaction stays listed until a copy is taken in or the bank removes it. A copy that is refused again replaces the open refusal with a new one (ADR-0023 decisions 25 and 36).
+/// A later copy that is not in US dollars is the bank's latest word, so it replaces the open refusal and the transaction is listed once, with the reason and the warning of that copy. The report counts it as skipped only (ADR-0023 decisions 25 and 36).
 #[tokio::test]
-async fn a_refusal_stays_listed_with_a_true_warning_after_a_later_copy_that_is_not_in_us_dollars() {
+async fn a_later_copy_that_is_not_in_us_dollars_replaces_the_refusal_and_its_warning() {
     let setup = setup();
     let correction = fixture("sync/correction.json");
     let refused = correction.replace("72.12", "12.345");
@@ -246,9 +246,9 @@ async fn a_refusal_stays_listed_with_a_true_warning_after_a_later_copy_that_is_n
         serde_json::to_value(&status).unwrap()["refused"],
         serde_json::json!([{
             "connection": setup.connection,
-            "reason": "more_than_two_decimals",
+            "reason": "not_usd",
             "count": 1,
-            "warning": "Bagang could not take in a copy of these transactions that the bank sent. Each can be missing from the totals or counted with an earlier amount and date, so totals can be lower or higher than the bank reports. One leaves this list only when the bank later sends a copy that Bagang can take in, or removes the transaction."
+            "warning": "These bank transactions are not in US dollars, so Bagang does not take them in and no total includes them. Say so when you give the totals. If one was taken in as US dollars before, that earlier amount is still counted. One leaves this count when the bank removes it or sends it in US dollars."
         }])
     );
 }
