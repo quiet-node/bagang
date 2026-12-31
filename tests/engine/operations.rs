@@ -345,6 +345,7 @@ fn the_overview_help_says_which_banks_each_notice_names() {
         "A bank that is still loading stays in still_loading when it is not read as planned, and its warning then says why.",
         "While a refused bank transaction is still open, refused gives the number per connection and reason",
         "A refused transaction, also a refund or a deposit, can be missing from the totals or counted with an earlier amount and date, so the totals can be too low or too high.",
+        "The reason not_usd counts transactions that are not in US dollars, which no total includes, except for the earlier amount of one taken in as US dollars before, and only those posted in the period or on an unknown date, or whose earlier amount was posted in the period",
     ] {
         assert!(help.contains(said), "{said}: {help}");
     }

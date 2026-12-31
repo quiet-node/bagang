@@ -149,19 +149,41 @@ fn an_amount_that_is_not_exact_cents_is_skipped_and_counted_never_rounded() {
     }
 }
 
+/// A transaction in another currency, with no currency code, or with an unofficial one only is refused as not in US dollars. The refusal keeps its identifier and its date, and neither its amount nor its account (ADR-0023 decisions 25 and 36).
 #[test]
-fn a_transaction_not_in_us_dollars_is_skipped_and_counted() {
+fn a_transaction_not_in_us_dollars_is_refused_with_its_identifier_and_date_only() {
+    let missing = page_with("12.34", "null").replace(r#""iso_currency_code": null, "#, "");
+    let unofficial = page_with("12.34", "null").replace(
+        r#""unofficial_currency_code": null"#,
+        r#""unofficial_currency_code": "BTC""#,
+    );
+    let mut bodies = vec![missing, unofficial];
     for currency in [r#""EUR""#, r#""usd""#, "null"] {
-        let page = read_page(page_with("12.345", currency).as_bytes()).unwrap();
-        assert!(page.added.is_empty(), "{currency}");
+        bodies.push(page_with("12.345", currency));
+    }
+    for body in bodies {
+        let page = read_page(body.as_bytes()).unwrap();
+        assert!(page.added.is_empty(), "{body}");
+        assert_eq!(page.refused, [not_usd(Some(date(2026, 12, 1)))], "{body}");
         assert_eq!(
             page.skipped,
             Skipped {
                 not_usd: 1,
                 unreadable: 0
             },
-            "{currency}"
+            "{body}"
         );
+    }
+}
+
+/// The refusal of the transaction of [`page_with`] when it is not in US dollars.
+fn not_usd(date: Option<jiff::civil::Date>) -> Refusal {
+    Refusal {
+        transaction_id: Some("transaction-9".to_owned()),
+        account_id: None,
+        amount_text: None,
+        date,
+        reason: Refused::NotUsd,
     }
 }
 
@@ -256,28 +278,28 @@ fn a_refused_transaction_keeps_what_could_be_read_of_it() {
     assert!(!printed.contains("SHOP"), "{printed}");
 }
 
-/// A transaction whose currency cannot be read is refused, while one plainly in another currency stays skipped and is not kept (ADR-0023 decision 25).
+/// A transaction whose currency cannot be read is refused as unreadable, while one plainly in another currency is refused as not in US dollars, also when its date cannot be read (ADR-0023 decision 25).
 #[test]
-fn a_currency_that_cannot_be_read_is_refused_and_another_currency_is_skipped() {
+fn a_currency_that_cannot_be_read_is_unreadable_and_another_currency_is_not_in_us_dollars() {
     let page = read_page(page_with("12.34", "7").as_bytes()).unwrap();
     assert_eq!(page.refused.len(), 1);
     assert_eq!(page.refused[0].reason, Refused::Unreadable);
     let unreadable_euros = page_with("12.34", r#""EUR""#).replace("2026-12-01", "01/12/2026");
     let page = read_page(unreadable_euros.as_bytes()).unwrap();
-    assert!(page.refused.is_empty());
+    assert_eq!(page.refused, [not_usd(None)]);
     assert_eq!(page.skipped.not_usd, 1);
 }
 
-/// A transaction with a field of the wrong type stays skipped when its currency is missing, null or another currency, and is refused when its currency is US dollars (ADR-0023 decision 25).
+/// A transaction with a field of the wrong type is refused as not in US dollars when its currency is missing, null or another currency, and as unreadable when its currency is US dollars (ADR-0023 decision 25).
 #[test]
-fn a_malformed_transaction_is_skipped_in_another_or_no_currency_and_refused_in_us_dollars() {
+fn a_malformed_transaction_is_not_in_us_dollars_in_another_or_no_currency_and_else_unreadable() {
     let malformed = |currency: &str| {
         page_with("12.34", currency).replace(r#""pending": false"#, r#""pending": "no""#)
     };
     let missing = malformed("null").replace(r#""iso_currency_code": null, "#, "");
     for body in [malformed(r#""EUR""#), malformed("null"), missing] {
         let page = read_page(body.as_bytes()).unwrap();
-        assert!(page.refused.is_empty(), "{body}");
+        assert_eq!(page.refused, [not_usd(Some(date(2026, 12, 1)))], "{body}");
         assert_eq!(page.skipped.not_usd, 1, "{body}");
     }
     let page = read_page(malformed(r#""USD""#).as_bytes()).unwrap();

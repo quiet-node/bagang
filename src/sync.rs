@@ -26,7 +26,7 @@ pub(crate) enum Outcome {
     /// The update was applied.
     Synced {
         applied: Applied,
-        /// Transactions the client skipped: not in US dollars, or unreadable.
+        /// Transactions the client refused: not in US dollars, or unreadable.
         skipped: Skipped,
         history: History,
     },

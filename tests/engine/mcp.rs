@@ -482,6 +482,10 @@ fn both_tools_that_list_refused_transactions_say_that_the_totals_can_be_too_low_
                 "{name}: {words}: {description}"
             );
         }
+        assert!(
+            description.contains("reason `not_usd`"),
+            "{name}: {description}"
+        );
     }
 }
 
