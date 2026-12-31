@@ -8,18 +8,18 @@ The name comes from the three-span bag in the Vietnamese folk tale of the starfr
 
 ## Status
 
-Bagang is in early development. **With `v0.0.4`, you can connect one real bank,** after you practiced with Plaid's Sandbox. Releases below 1.0.0 are pre-releases ([ADR-0022](docs/decisions/0022-release-pipeline.md)).
+Bagang is in early development. **With `v0.0.5`, you can connect one real bank,** after you practiced with Plaid's Sandbox. Releases below 1.0.0 are pre-releases ([ADR-0022](docs/decisions/0022-release-pipeline.md)).
 
 Plaid is the service that reads your bank for Bagang, and the Sandbox is its practice bank. On Plaid's Trial plan, each real connection uses one of ten that are never given back, and the plan is open only to new Plaid teams in the US and Canada. Accounts and purchases come only from Plaid: importing a file from your bank is switched off.
 
-**Two limits hold for a real bank with `v0.0.4`:**
+**Two limits hold for a real bank with `v0.0.5`:**
 
-- **Connect one bank, once, with every account you want counted.** You choose the accounts when you sign in. The purchases of an account you leave out, or open later, are missing from the totals. The same can happen when the bank replaces an account or a card with a new one. When the bank sends such purchases, `bagang sync-status --owner` counts them under `refused`, with the reason `unknown_account`. `v0.0.4` cannot add them afterwards. In versions after `v0.0.4`, an account that you connected and that the bank's lists have left out for more than 24 hours gets a `not_listed_warning`, unless its connection has a `not_updating_warning`.
+- **Connect one bank, once, with every account you want counted.** You choose the accounts when you sign in. The purchases of an account you leave out, or open later, are missing from the totals. The same can happen when the bank replaces an account or a card with a new one. When the bank sends such purchases, `bagang sync-status --owner` counts them under `refused`, with the reason `unknown_account`. `v0.0.5` cannot add them afterwards. From `v0.0.5` on, an account that you connected and that the bank's lists have left out for more than 24 hours gets a `not_listed_warning`, unless its connection has a `not_updating_warning`.
 - **Do not remove that bank and connect it again.** Totals can then be too high or too low. When the bank stops working, [repair](#8-repair-or-remove-a-connection) it and leave every account ticked: that is safe.
 
 The reason for both: Bagang cannot yet decide in every case which of your accounts a bank's account is ([#375](https://github.com/quiet-node/bagang/issues/375)). From `v0.0.4` on, `bagang bank accounts` [shows that decision and corrects a wrong one](#8-repair-or-remove-a-connection). The two limits stay all the same.
 
-`v0.0.2` and older cannot connect any bank. `bagang status` shows your version: if it is older than `v0.0.4`, [upgrade](#upgrade) first.
+`v0.0.2` and older cannot connect any bank. `bagang status` shows your version: if it is older than `v0.0.5`, [upgrade](#upgrade) first.
 
 ## Install
 
@@ -37,8 +37,8 @@ curl -fsSL https://raw.githubusercontent.com/quiet-node/bagang/main/install.sh |
 You see lines like these:
 
 ```text
-bagang install: downloading bagang-v0.0.4-aarch64-apple-darwin
-bagang install: installed v0.0.4 as /Users/you/.local/bin/bagang
+bagang install: downloading bagang-v0.0.5-aarch64-apple-darwin
+bagang install: installed v0.0.5 as /Users/you/.local/bin/bagang
 bagang install: the server is started and starts again at each login.
 bagang install: check it with: bagang status
 ```
@@ -65,7 +65,7 @@ To take Bagang off again, see [Remove](#remove).
 
 ## From install to a connected bank
 
-Eight steps, all with Plaid's practice bank. They need `v0.0.4` or later.
+Eight steps, all with Plaid's practice bank. They need `v0.0.5` or later.
 
 Type each command in a terminal, under your own account. Each step says what you see when it worked. When you see something else, read it: it says what is wrong, in plain words or in a line with `"ok":false`, a `message`, and often a `hint` that says what to do. The examples below are made up. Longer explanations are in the [owner's guide](docs/owner-guide.md).
 
@@ -80,7 +80,7 @@ bagang status
 You see the version, and the time of the last backup:
 
 ```json
-{"ok":true,"data":{"version":"0.0.4","database_newer":null,"backups":{"last_backup_at":"2026-12-24T10:53:15.742Z","last_failure":null,"before_upgrade":null}}}
+{"ok":true,"data":{"version":"0.0.5","database_newer":null,"backups":{"last_backup_at":"2026-12-24T10:53:15.742Z","last_failure":null,"before_upgrade":null}}}
 ```
 
 `null` means that there is nothing to report. Bagang shows every time in UTC, which the `Z` at the end means.
@@ -194,7 +194,7 @@ You see one long line. For each account it holds a part like this one:
 | `needs_repair` | `true` means the bank wants you to sign in again: see step 8. |
 | `provider_reached_at` | When Plaid last reached the bank, whether or not there was anything new. `null` means Plaid has not said, so it is not known. |
 | `not_updating_warning` | Why the data can be old, or `null`: no Plaid keys are stored, the bank needs a new sign-in, no read has worked in the last 24 hours, or Plaid itself has not reached the bank in the last 48 hours. Totals can then be too low, or, while older purchases are still coming in, too low or too high. |
-| `not_listed_warning` | In versions after `v0.0.4`, and beside the account's own `id`, not in `connection`: a warning that the bank's lists have left this account out for more than 24 hours, or `null`. Its new purchases and refunds can be missing, and totals can be too low or too high. While the connection has a `not_updating_warning`, it is `null`, because the list itself can then be old. See [What sync-status shows](docs/owner-guide.md#what-sync-status-shows). |
+| `not_listed_warning` | From `v0.0.5` on, and beside the account's own `id`, not in `connection`: a warning that the bank's lists have left this account out for more than 24 hours, or `null`. Its new purchases and refunds can be missing, and totals can be too low or too high. While the connection has a `not_updating_warning`, it is `null`, because the list itself can then be old. See [What sync-status shows](docs/owner-guide.md#what-sync-status-shows). |
 
 After the first import, the engine reads the bank about every 4 hours. The other fields are in [What sync-status shows](docs/owner-guide.md#what-sync-status-shows).
 
@@ -295,7 +295,7 @@ More is in the owner's guide: [Folders and files](docs/owner-guide.md#folders-an
 
 ## Production: your first real bank
 
-Do this only with `v0.0.4` or later, and after the eight steps above worked for you in the Sandbox. These steps were compared with Plaid's pages on 2026-12-24. Plaid changes its pages, so read them again if you see something else.
+Do this only with `v0.0.5` or later, and after the eight steps above worked for you in the Sandbox. These steps were compared with Plaid's pages on 2026-12-24. Plaid changes its pages, so read them again if you see something else.
 
 Know this first:
 
@@ -334,7 +334,9 @@ Run `bagang bank keys` as in step 3, and answer `production`. Give the same `cli
 
 Before your first real sign-in, open [Link customization](https://dashboard.plaid.com/link/data-transparency-v5) in Plaid's Dashboard. Under **Data Transparency Messaging**, choose at least one use case, then publish the change. Plaid says that new customers in the US and Canada must do this to connect a real bank ([Plaid's page about it](https://plaid.com/docs/link/customization/)).
 
-Then run `bagang bank connect` as in step 4, and sign in with your real bank login on the page it opens. **Tick every account you want counted:** `v0.0.4` cannot add one later. Some banks, for example Chase, send you to their own website to sign in. Bagang has not been tried with such a bank yet. Then look at the first sync, as in step 5.
+Before you sign in, Plaid shows a page on which you agree to share your data. The reason named there comes from that use case setting in your own Plaid Dashboard. The page also lists contact details, because Plaid makes them [part of what it asks for with transactions](https://plaid.com/docs/link/data-transparency-messaging-migration-guide/); Bagang never requests them from Plaid.
+
+Then run `bagang bank connect` as in step 4, and sign in with your real bank login on the page it opens. **Tick every account you want counted:** `v0.0.5` cannot add one later. Some banks, for example Chase, send you to their own website to sign in. Bagang has been tried with Plaid's practice bank of that kind, not with a real one. Then look at the first sync, as in step 5.
 
 - **If it fails,** read [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish) before you try again. A second try can use one more of the ten. Plaid shows how many you have used on its [Dashboard homepage](https://dashboard.plaid.com/overview).
 - **Never connect the same bank twice.** A second sign-in can break the first connection. Bagang refuses it when Plaid says that it is the same bank.
@@ -346,7 +348,7 @@ Then create the agent key for real data in this window, as in step 6. A key of t
 
 ### Upgrade
 
-In a new window, where you did not run the `export` line for the practice server, run the [install](#install) command again. For a given version, end it with `| sh -s -- v0.0.4` instead of `| sh`. Do not go back to an older version: once a newer one has upgraded the database, an older one only shows the status and restores a backup. It replaces the program, but a server that is running keeps the old one, so the script prints the command that restarts it. Run that command: until then, the other `bagang` commands answer `version_mismatch`. Stop a practice server with Ctrl+C and start it again too.
+In a new window, where you did not run the `export` line for the practice server, run the [install](#install) command again. For a given version, end it with `| sh -s -- v0.0.5` instead of `| sh`. Do not go back to an older version: once a newer one has upgraded the database, an older one only shows the status and restores a backup. It replaces the program, but a server that is running keeps the old one, so the script prints the command that restarts it. Run that command: until then, the other `bagang` commands answer `version_mismatch`. Stop a practice server with Ctrl+C and start it again too.
 
 ### Remove
 
