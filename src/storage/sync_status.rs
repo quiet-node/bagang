@@ -11,7 +11,7 @@ use rusqlite::{OptionalExtension, Row, params};
 pub(crate) struct AccountStatus {
     #[serde(flatten)]
     pub(crate) account: Account,
-    /// In words, that the bank's list has not named this open account for more than 24 hours, so its new purchases can be missing. The overview gives the same warning. None while the account's connection has a warning of its own.
+    /// In words, that the bank's list has not named this open account for more than 24 hours, so its new purchases and refunds can be missing. The overview gives the same warning. None while the account's connection has a warning of its own.
     pub(crate) not_listed_warning: Option<&'static str>,
     pub(crate) connection: Option<ConnectionStatus>,
     /// The newest posted date among the account's counted transactions, or none when it has none.
@@ -32,7 +32,7 @@ pub(crate) struct ConnectionStatus {
     pub(crate) needs_repair: bool,
     /// When Plaid last reached the bank, as Plaid reports it. `None` while Plaid has reported no time: how current the bank's data is at Plaid is then not known, and no warning says so.
     pub(crate) provider_reached_at: Option<Timestamp>,
-    /// In words, why the connection is not read as planned or what Plaid holds of it is old, so totals can be too low. The overview gives the same warning, in its notice of a load while the history is not complete. A removed connection has none.
+    /// In words, why the connection is not read as planned or what Plaid holds of it is old, so totals can be too low, or, while the history is not complete, too low or too high. The overview gives the same warning, in its notice of a load while the history is not complete. A removed connection has none.
     pub(crate) not_updating_warning: Option<&'static str>,
     /// When the bank's consent for the connection ends, for a bank whose consent expires (ADR-0013 decision 6).
     pub(crate) consent_expires_at: Option<Timestamp>,
@@ -56,7 +56,7 @@ pub(crate) struct RemovableConnection {
     pub(crate) removed: bool,
 }
 
-/// A connection that is not removed and whose provider has not yet sent the whole history, so totals can be too low (ADR-0004 decision 8).
+/// A connection that is not removed and whose provider has not yet sent the whole history, so totals can be too low or too high (ADR-0004 decision 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct LoadingConnection {
     pub(crate) connection: ConnectionId,
@@ -89,10 +89,10 @@ pub(crate) struct Notices {
 }
 
 /// The warning for a load that still runs.
-const LOADING: &str = "This bank is still sending its history, so the totals can still be too low. Say so when you give them.";
+const LOADING: &str = "This bank is still sending its history, so the totals can still be too low or too high. Say so when you give them.";
 
 /// The warning for a load whose last sync failed.
-const LOAD_FAILED: &str = "This bank has not sent its whole history and its last sync failed, so the totals can be too low until a sync succeeds and the history is complete. Say so when you give them. Accounts and sync status shows the error.";
+const LOAD_FAILED: &str = "This bank has not sent its whole history and its last sync failed, so the totals can be too low or too high until a sync succeeds and the history is complete. Say so when you give them. Accounts and sync status shows the error.";
 
 /// The warning for a connection while no Plaid keys are stored.
 const NO_KEYS: &str = "No Plaid keys are stored, so this bank is not read and the totals can be too low. Say so when you give them. The owner stores the keys with bagang bank keys.";
@@ -106,11 +106,16 @@ const NOT_SYNCED: &str = "This bank has had no successful sync in the last 24 ho
 /// The warning for a connection whose bank Plaid itself last reached further away than [`REACHED_FOR`].
 const NOT_REACHED: &str = "Plaid has reported no successful update from this bank in the last 48 hours, so the totals can be too low even when the syncs with Plaid succeed. Say so when you give them.";
 
-/// The warning for an account that the bank's list last named further away than [`LISTED_FOR`]. Plaid leaves an account out for each of the three reasons, and does not say which.
-const NOT_LISTED: &str = "The bank has not listed this account for more than 24 hours, so its new purchases can be missing and the totals can be too low. Say so when you give them. The account may be unticked, closed or replaced at the bank.";
+/// The warning for an account that the bank's list last named further away than [`LISTED_FOR`]. Plaid leaves an account out for each of the three reasons, and does not say which. A refund that does not arrive leaves the total too high.
+const NOT_LISTED: &str = "The bank has not listed this account for more than 24 hours, so its new purchases and refunds can be missing and the totals can be too low or too high. Say so when you give them. The account may be unticked, closed or replaced at the bank.";
 
 /// How long an account counts as shared by the bank after its list named it.
 const LISTED_FOR: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
+
+/// The same reasons for a bank whose history is not complete: a refund that has not arrived yet also makes a total too high.
+const LOADING_NO_KEYS: &str = "No Plaid keys are stored, so this bank is not read and the totals can be too low or too high. Say so when you give them. The owner stores the keys with bagang bank keys.";
+const LOADING_SIGN_IN_NEEDED: &str = "This bank needs the owner to sign in again, so it is tried only every 4 hours and the totals can be too low or too high. Say so when you give them. The owner signs in again with bagang bank repair and the number of the connection.";
+const LOADING_NOT_SYNCED: &str = "This bank has had no successful sync in the last 24 hours, so the totals can be too low or too high. Say so when you give them. Accounts and sync status shows any error.";
 
 /// How long a connection counts as read after a successful sync.
 const CURRENT_FOR: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
@@ -118,20 +123,22 @@ const CURRENT_FOR: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
 /// How long Plaid's own data counts as current after Plaid last reached the bank. Plaid checks some banks only once a day, so a limit of 24 hours would warn about a bank that is read as planned.
 const REACHED_FOR: jiff::SignedDuration = jiff::SignedDuration::from_hours(48);
 
-/// Why a connection's data can be old at `now`, or `None` when nothing says so. `since` is its last successful sync, or the time it was made before the first one. It is judged by its age and not by a stored error, which can be missing when the failure could not be stored. A time further ahead of `now` than [`CURRENT_FOR`] means the clock was set back, so its age is unknown and it counts as old. `reached` is when Plaid last reached the bank, judged in the same way by [`REACHED_FOR`]; `None` means that it is not known, or not to be judged, and gives no reason.
+/// Why a connection's data can be old at `now`, or `None` when nothing says so. `since` is its last successful sync, or the time it was made before the first one. It is judged by its age and not by a stored error, which can be missing when the failure could not be stored. A time further ahead of `now` than [`CURRENT_FOR`] means the clock was set back, so its age is unknown and it counts as old. `reached` is when Plaid last reached the bank, judged in the same way by [`REACHED_FOR`]; `None` means that it is not known, or not to be judged, and gives no reason. A bank that is `loading` gets the words for a history that is not complete.
 fn stopped(
     keys_stored: bool,
     needs_repair: bool,
     since: Timestamp,
     reached: Option<Timestamp>,
     now: Timestamp,
+    loading: bool,
 ) -> Option<&'static str> {
+    let worded = |complete, unfinished| Some(if loading { unfinished } else { complete });
     if !keys_stored {
-        Some(NO_KEYS)
+        worded(NO_KEYS, LOADING_NO_KEYS)
     } else if needs_repair {
-        Some(SIGN_IN_NEEDED)
+        worded(SIGN_IN_NEEDED, LOADING_SIGN_IN_NEEDED)
     } else if now.duration_since(since).abs() > CURRENT_FOR {
-        Some(NOT_SYNCED)
+        worded(NOT_SYNCED, LOADING_NOT_SYNCED)
     } else if reached.is_some_and(|reached| now.duration_since(reached).abs() > REACHED_FOR) {
         Some(NOT_REACHED)
     } else {
@@ -283,6 +290,7 @@ impl Reader<'_> {
                     last_ok_at.unwrap_or(made_at),
                     reached,
                     now,
+                    !complete,
                 ),
             });
         }

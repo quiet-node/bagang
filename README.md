@@ -189,12 +189,12 @@ You see one long line. For each account it holds a part like this one:
 |---|---|
 | `id` | The number of the connection. Step 8 needs it. It is not the account's own `id`. |
 | `last_ok_at` | When the bank was last read. `null` means not yet. |
-| `initial_import_running` | `true` while older purchases are still coming in. Totals can be too low until it is `false`. |
+| `initial_import_running` | `true` while older purchases are still coming in. Totals can be too low or too high until it is `false`. |
 | `error` | Why the last read failed or that the bank wants you to sign in again, or `null`. The engine tries again by itself after 15 minutes, or after 4 hours while `needs_repair` is `true`. |
 | `needs_repair` | `true` means the bank wants you to sign in again: see step 8. |
 | `provider_reached_at` | When Plaid last reached the bank, whether or not there was anything new. `null` means Plaid has not said, so it is not known. |
-| `not_updating_warning` | Why the data can be old, or `null`: no Plaid keys are stored, the bank needs a new sign-in, no read has worked in the last 24 hours, or Plaid itself has not reached the bank in the last 48 hours. Totals can then be too low. |
-| `not_listed_warning` | In versions after `v0.0.4`, and beside the account's own `id`, not in `connection`: a warning that the bank has not listed this account for more than 24 hours, or `null`. Its new purchases can be missing. See [What sync-status shows](docs/owner-guide.md#what-sync-status-shows). |
+| `not_updating_warning` | Why the data can be old, or `null`: no Plaid keys are stored, the bank needs a new sign-in, no read has worked in the last 24 hours, or Plaid itself has not reached the bank in the last 48 hours. Totals can then be too low, or, while older purchases are still coming in, too low or too high. |
+| `not_listed_warning` | In versions after `v0.0.4`, and beside the account's own `id`, not in `connection`: a warning that the bank has not listed this account for more than 24 hours, or `null`. Its new purchases and refunds can be missing, and totals can be too low or too high. See [What sync-status shows](docs/owner-guide.md#what-sync-status-shows). |
 
 After the first import, the engine reads the bank about every 4 hours. The other fields are in [What sync-status shows](docs/owner-guide.md#what-sync-status-shows).
 
@@ -233,7 +233,7 @@ You see your newest purchases, at most 50, each with its date, its `amount` in c
 bagang overview --from 2026-12-01 --to 2026-12-31
 ```
 
-These totals can be too low while `still_loading` or `not_updating` names a bank or an account, and too low or too high while `refused` counts bank transactions that Bagang refused. The `warning` there says why. Purchases that are not in US dollars are in no total: `refused` counts them with the reason `not_usd` when they were posted in the period or their date is not known. When a purchase was taken in as US dollars and the bank changes its currency later, its earlier amount is still counted, and `refused` counts it in the period of that amount too.
+These totals can be too low or too high while `still_loading` names a bank, `not_updating` names an account, or `refused` counts bank transactions that Bagang refused, and too low while `not_updating` names a bank. The `warning` there says why. Purchases that are not in US dollars are in no total: `refused` counts them with the reason `not_usd` when they were posted in the period or their date is not known. When a purchase was taken in as US dollars and the bank changes its currency later, its earlier amount is still counted, and `refused` counts it in the period of that amount too.
 
 To set up your agent, see [For agents](#for-agents). `bagang key list` lists the keys without showing them, and `bagang key remove 1` stops the key with the `id` 1. A restore on a new machine can make a removed key work again: see [Restore a backup](docs/owner-guide.md#restore-a-backup).
 

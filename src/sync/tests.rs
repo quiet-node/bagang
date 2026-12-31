@@ -2428,7 +2428,7 @@ async fn a_reached_time_that_cannot_be_saved_is_logged_and_leaves_the_sync_and_t
 }
 
 /// The warning for an account that the bank's list has not named for more than 24 hours.
-const NOT_LISTED: &str = "The bank has not listed this account for more than 24 hours, so its new purchases can be missing and the totals can be too low. Say so when you give them. The account may be unticked, closed or replaced at the bank.";
+const NOT_LISTED: &str = "The bank has not listed this account for more than 24 hours, so its new purchases and refunds can be missing and the totals can be too low or too high. Say so when you give them. The account may be unticked, closed or replaced at the bank.";
 
 /// Minutes in 24 hours.
 const DAY: i64 = 24 * 60;

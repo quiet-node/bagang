@@ -473,10 +473,34 @@ fn the_skill_tells_the_agent_that_an_accounts_name_institution_and_last_digits_a
 #[test]
 fn the_skill_tells_the_agent_to_pass_on_what_can_make_the_totals_too_low() {
     for said in [
-        "While `still_loading` or `not_updating` is not empty, the totals can be too low, and while `refused` is not empty, they can be too low or too high: always pass on each `warning` in them with the totals.",
+        "While `still_loading` or `refused` is not empty, the totals can be too low or too high, and while `not_updating` is not empty, they can be too low, or, when it names an `account`, too low or too high: always pass on each `warning` in them with the totals.",
         "If an account `needs_repair`, or has a `not_updating_warning`, a `not_listed_warning` or a `consent_warning`, tell the owner.",
     ] {
         assert!(SKILL.contains(said), "the Skill does not say: {said}");
+    }
+}
+
+#[test]
+fn the_readme_and_the_records_say_an_incomplete_history_can_put_the_totals_either_way() {
+    for (text, said) in [
+        (
+            include_str!("../../README.md"),
+            "older purchases are still coming in. Totals can be too low or too high until it is `false`.",
+        ),
+        (
+            include_str!("../../README.md"),
+            "These totals can be too low or too high while `still_loading` names a bank",
+        ),
+        (
+            include_str!("../../docs/decisions/0004-rule-based-classification.md"),
+            "and warns that the totals can still be too low or too high.",
+        ),
+        (
+            include_str!("../../docs/decisions/0025-operation-contract.md"),
+            "and a warning that the totals can still be too low or too high.",
+        ),
+    ] {
+        assert!(text.contains(said), "not said: {said}");
     }
 }
 
