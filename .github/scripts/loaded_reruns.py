@@ -13,16 +13,17 @@ When no such file changed, the script ends at once. Otherwise it builds the
 tests, starts two busy loops for each CPU core, and runs rounds. One round runs
 the tests of each file once, in one process per file with THREADS test threads,
 pinned to the first two cores where `taskset` exists, so that it shares those
-cores with the loops. Up to RUNS rounds run, and no round starts TIME_LIMIT
-seconds or more after the first one began; fewer than RUNS rounds print a warning
-and do not fail the check. Property tests run only PROPERTY_CASES cases each. A
+cores with the loops. Up to RUNS rounds run. No round starts when, as long as the
+longest one so far, it would end more than TIME_LIMIT seconds after the first one
+began. Fewer than RUNS rounds print a warning, and fewer than MIN_ROUNDS fail the
+check: split such a change into smaller pull requests. Property tests run only PROPERTY_CASES cases each. A
 failure names the test and the round, and leaves its file out of later rounds. With --select-only, the script prints the selected files and runs
 nothing, so that a caller can skip the build when there are none.
 
 Environment: CARGO names the cargo program, `cargo` by default.
 
 Exit codes: 0 when every run passed or no file was selected, 1 when a run
-failed, 2 when the check could not run.
+failed or fewer than MIN_ROUNDS rounds fit, 2 when the check could not run.
 """
 
 import os
@@ -35,14 +36,19 @@ import time
 from fail_before_pass import CheckError, git, say
 
 RUNS = 20
+# E08 failed 12 of 70 loaded runs, so 10 rounds catch such a fault in 85 of 100 cases and 20 in 98.
+MIN_ROUNDS = 10
 THREADS = 8
 # The job stops after 30 minutes, and a correct change must end before that.
 TIME_LIMIT = 15 * 60
 PROPERTY_CASES = "8"
 KEYWORDS = re.compile(r"tokio::time|thread::sleep|\bInstant\b|\breqwest\b|\bTcpListener\b")
 TEST_ATTRIBUTE = re.compile(r"#\s*\[\s*(?:\w+\s*::\s*)*test\s*[(\]]")
-# A `path` attribute, also inside `cfg_attr`, as a `git grep -E` pattern.
-PATH_ATTRIBUTE = r"#!?\[[[:space:]]*path[[:space:]]*=|cfg_attr.*[(, ]path[[:space:]]*="
+# A `path` attribute, also inside `cfg_attr`, with any blanks, line breaks, and comments between its parts.
+GAP = r"(?:\s|//[^\n]*\n|/\*.*?\*/)*"
+PATH_ATTRIBUTE = re.compile(rf"#{GAP}!?{GAP}\[{GAP}(?:cfg_attr\b[^\]]*?[(,]{GAP})?path{GAP}=", re.DOTALL)
+TARGET = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
+RESULT = re.compile(r"test result: \w+\. (\d+) passed; \d+ failed; (\d+) ignored")
 MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 TEST_PATH = re.compile(r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*(?:::(?:r#)?[A-Za-z_][A-Za-z0-9_]*)*")
 CARGO = os.environ.get("CARGO", "cargo")
@@ -57,7 +63,7 @@ def target_of(path):
         target, modules = ("--bins",), []
     elif parts[0] == "src":
         target, modules = ("--lib",), parts[1:]
-    elif parts[0] == "tests":
+    elif parts[0] == "tests" and TARGET.fullmatch(parts[1]):
         target, modules = ("--test", parts[1]), [] if parts[2:] == ["main"] else parts[2:]
     else:
         return None
@@ -80,6 +86,16 @@ def changed_files(merge_base, head):
             yield paths[-1], None if status == "A" else paths[0]
 
 
+def refuse_path_attributes(head):
+    """Raise CheckError for a `path` attribute in `src` or `tests`, which breaks the link between a file and its module."""
+    found = subprocess.run(["git", "grep", "-lzw", "path", head, "--", "src", "tests"], capture_output=True, text=True, errors="replace")
+    if found.returncode not in (0, 1):
+        raise CheckError(f"git grep failed: {found.stderr}")
+    for name in filter(None, found.stdout.split("\0")):
+        if name.endswith(".rs") and PATH_ATTRIBUTE.search(git(".", "show", name)):
+            raise CheckError(f"write no #[path] attribute, because the tests of a file are found by its path: {name}")
+
+
 def selected_files(base, head):
     """Return {path: (whether it holds a test, its target)} for each changed timing-sensitive file."""
     merge_base = git(".", "merge-base", base, head).strip()
@@ -91,13 +107,12 @@ def selected_files(base, head):
             target = target_of(path)
             if target is None and (path.startswith(("src/", "tests/")) or not path.isascii()):
                 raise CheckError(f"the module path of this file is not plain ASCII: {path}")
+            folder = path.rsplit("/", path.count("/") - 1)[0]
+            if path.startswith("tests/") and path.count("/") > 1 and not git(".", "ls-tree", "--name-only", head, f"{folder}/main.rs"):
+                raise CheckError(f"{folder} has no main.rs, so no test target holds this file: {path}")
             selected[path] = (bool(TEST_ATTRIBUTE.search(source)), target)
     if selected:
-        found = subprocess.run(
-            ["git", "grep", "-lE", PATH_ATTRIBUTE, head, "--", "src", "tests"], capture_output=True, text=True, errors="replace"
-        )
-        if found.returncode != 1:
-            raise CheckError(f"a #[path] attribute breaks the link between a file and its module: {found.stdout or found.stderr}")
+        refuse_path_attributes(head)
     return selected
 
 
@@ -150,14 +165,14 @@ def pinned(command):
 
 
 def run_once(target, names):
-    """Run the tests in one process and return (passed, output, ran)."""
+    """Run the tests in one process and return (passed, output)."""
     command = [CARGO, "test", "--locked", *target, "--", "--exact", *names, f"--test-threads={THREADS}", "--color", "never"]
     result = subprocess.run(
         pinned(command), capture_output=True, text=True, encoding="utf-8", errors="replace",
         env={**os.environ, "PROPTEST_CASES": PROPERTY_CASES},
     )
     output = result.stdout + result.stderr
-    return result.returncode == 0, output, re.search(r"\b[1-9]\d* passed", output) is not None
+    return result.returncode == 0, output
 
 
 def run_round(number, groups):
@@ -165,34 +180,45 @@ def run_round(number, groups):
     done, all_passed = [], True
     for path, (target, names) in groups.items():
         started = time.monotonic()
-        passed, output, ran = run_once(target, names)
+        passed, output = run_once(target, names)
         if not passed:
             say("| ", output)
             failed = [name for name in names if re.search(rf"^test {re.escape(name)}(?: - should panic)? \.\.\. FAILED", output, re.M)]
             print(f"::error::{', '.join(failed) or 'A test of ' + path} failed in round {number} of {RUNS} under CPU load.")
             done.append(path)
             all_passed = False
-        elif not ran:
-            print(f"::warning::{path}: ran no test (they may be ignored), so it is not rerun.")
+            continue
+        result = RESULT.search(output)
+        count, ignored = (int(result[1]), int(result[2])) if result else (0, 0)
+        if ignored and number == 1:
+            print(f"::warning::{path}: {ignored} test(s) are ignored, so they are not rerun.")
+        if not count:
+            print(f"::warning::{path}: ran no test, so it is not rerun.")
             done.append(path)
         else:
-            print(f"Round {number}: {path}: {len(names)} test(s) passed in {time.monotonic() - started:.0f} s.")
+            print(f"Round {number}: {path}: {count} test(s) passed in {time.monotonic() - started:.0f} s.")
     return done, all_passed
 
 
 def rerun(groups):
-    """Run up to RUNS rounds within TIME_LIMIT and return whether every run passed."""
+    """Run up to RUNS rounds within TIME_LIMIT and return whether enough rounds ran and every run passed."""
     left = dict(groups)
-    rounds, all_passed = 0, True
+    rounds, longest, all_passed = 0, 0, True
     started = time.monotonic()
-    while left and rounds < RUNS and (not rounds or time.monotonic() - started < TIME_LIMIT):
+    while left and rounds < RUNS and (not rounds or time.monotonic() - started + longest <= TIME_LIMIT):
         rounds += 1
+        before = time.monotonic()
         done, passed = run_round(rounds, left)
+        longest = max(longest, time.monotonic() - before)
         all_passed = all_passed and passed
         for path in done:
             del left[path]
+    minutes = TIME_LIMIT // 60
+    if left and rounds < MIN_ROUNDS:
+        print(f"::error::Only {rounds} of {RUNS} rounds fit in {minutes} minutes, fewer than {MIN_ROUNDS}: split the change into smaller pull requests.")
+        return False
     if left and rounds < RUNS:
-        print(f"::warning::{rounds} of {RUNS} rounds ran: no round starts after {TIME_LIMIT // 60} minutes.")
+        print(f"::warning::{rounds} of {RUNS} rounds ran: no further round fits in {minutes} minutes.")
     elif left:
         print(f"{rounds} of {RUNS} rounds ran.")
     return all_passed
@@ -206,10 +232,19 @@ def main(argv):
         print(__doc__)
         return 2
     try:
-        selected = selected_files(*args)
+        return check(*args, select_only)
     except CheckError as error:
         say("::error::The loaded rerun could not read the change: ", str(error), sys.stderr)
-        return 2
+    except RuntimeError as error:
+        say("::error::The loaded rerun could not run: ", str(error))
+    except OSError as error:
+        say("::error::The loaded rerun could not start a program: ", str(error), sys.stderr)
+    return 2
+
+
+def check(base, head, select_only):
+    """Select the files of the change and, unless select_only, rerun their tests. Return the exit code."""
+    selected = selected_files(base, head)
     # Every path is checked by target_of or printed as inert text.
     if select_only:
         for path in selected:
@@ -219,11 +254,7 @@ def main(argv):
         print("The change touches no timing-sensitive file. Nothing to rerun.")
         return 0
     say("Timing-sensitive files the change touches: ", ", ".join(selected))
-    try:
-        groups = tests_of(selected)
-    except RuntimeError as error:
-        say("::error::The loaded rerun could not run: ", str(error))
-        return 2
+    groups = tests_of(selected)
     load = start_load()
     try:
         passed = rerun(groups)

@@ -14,6 +14,7 @@ import importlib
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -45,7 +46,7 @@ with open("runs.log", "a") as log:
 sys.stdout.write(os.environ.get("PRINTS", ""))
 count = sum(json.loads(line)[1] == names for line in open("runs.log"))
 if os.environ.get("FAIL_TEST") in names and count == int(os.environ["FAIL_AT"]):
-    print("test " + os.environ["FAIL_TEST"] + " ... FAILED")
+    print("test " + os.environ["FAIL_TEST"] + os.environ.get("SUFFIX", "") + " ... FAILED")
     sys.exit(101)
 print("test result: ok. " + os.environ.get("RESULT", str(len(names)) + " passed; 0 failed; 0 ignored"))
 """
@@ -76,6 +77,7 @@ LISTED = {
     "--lib": ["a::tests::waits", "a::other::tests::more", "ab::tests::not_of_a", "plain::adds", "b::t", "c::t"],
     "--test engine": ["flows::adds", "start::adds"],
     "--test one": ["adds"],
+    "--bins": ["starts"],
 }
 
 A = ("--lib", ("a::tests::waits", "a::other::tests::more"))
@@ -108,6 +110,20 @@ CASES = [
     ("a failed test list stops the check", {"src/a/tests.rs": CHANGED}, {"LIST_FAILS": "::error::forged"}, 2, {}, "| ::error::forged"),
     ("a failure names the test and the run", {"src/a/tests.rs": CHANGED}, {"FAIL_TEST": "a::tests::waits", "FAIL_AT": "7"}, 1, {TESTS_OF_A: 7}, "a::tests::waits failed in round 7 of 20"),
     ("what a failing test prints starts no GitHub command", {"src/a/tests.rs": CHANGED}, {"FAIL_TEST": "a::tests::waits", "FAIL_AT": "1", "PRINTS": "::error::forged\r::error::again\n"}, 1, {TESTS_OF_A: 1}, "| ::error::forged\n| ::error::again"),
+    ("the binary's main file picks the binaries", {"src/main.rs": "// Instant\n"}, {}, 0, {("--bins", ("starts",)): 20}, "passed"),
+    ("a failing should_panic test is named", {"src/a/tests.rs": CHANGED}, {"FAIL_TEST": "a::tests::waits", "FAIL_AT": "1", "SUFFIX": " - should panic"}, 1, {TESTS_OF_A: 1}, "::error::a::tests::waits failed"),
+    ("an ignored test is named as not rerun", {"src/a.rs": "// Instant\nmod tests;\n"}, {"RESULT": "1 passed; 0 failed; 1 ignored"}, 0, {A: 20}, "::warning::src/a.rs: 1 test(s) are ignored"),
+    ("a folder under tests without main.rs is refused", {"tests/common/mod.rs": "// Instant\n"}, {}, 2, {}, "tests/common has no main.rs"),
+    ("a file under src/bin has no target", {"src/bin/tool.rs": "// Instant\n"}, {}, 0, {}, "Holds no test: src/bin/tool.rs"),
+    ("a path attribute under tests is refused", {"src/a/tests.rs": CHANGED, "tests/engine/g.rs": '#[path = "h.rs"]\nmod g;\n'}, {}, 2, {}, "#[path]"),
+    ("an inner path attribute is refused", {"src/a/tests.rs": CHANGED, "src/f.rs": '#![path = "g.rs"]\n'}, {}, 2, {}, "#[path]"),
+    ("a path attribute over several lines is refused", {"src/a/tests.rs": CHANGED, "src/f.rs": '#[\n    path\n    = "g.rs"\n]\nmod f;\n'}, {}, 2, {}, "#[path]"),
+    ("a path attribute with comments is refused", {"src/a/tests.rs": CHANGED, "src/f.rs": '#/* a */[ // b\n path /* c */ = "g.rs"]\nmod f;\n'}, {}, 2, {}, "#[path]"),
+    ("a plain variable called path is no attribute", {"src/a/tests.rs": CHANGED, "src/f.rs": 'fn f() {\n    let path = "g.rs";\n}\n'}, {}, 0, {TESTS_OF_A: 20}, "passed"),
+    ("a module name with a dash is refused", {"src/a-b.rs": "// Instant\n"}, {}, 2, {}, "not plain ASCII"),
+    ("a name that is not ASCII outside src and tests is refused", {"n\u00e9.rs": "// Instant\n"}, {}, 2, {}, "not plain ASCII"),
+    ("an added line that looks like a file header hides nothing", {"src/a/tests.rs": TIMED + "/*\n++ /dev/null\n*/\n"}, {}, 0, {TESTS_OF_A: 20}, "passed"),
+    ("an attribute that turns diffs off hides nothing", {"src/a/tests.rs": CHANGED, ".gitattributes": "*.rs -diff\n"}, {}, 0, {TESTS_OF_A: 20}, "passed"),
     ("tests that are all ignored are not rerun", {"src/a/tests.rs": CHANGED}, {"RESULT": "0 passed; 0 failed; 1 ignored"}, 0, {TESTS_OF_A: 1}, "ran no test"),
 ]
 
@@ -126,7 +142,7 @@ def write(folder, files):
         path.write_text(text, encoding="utf-8", newline="")
 
 
-def run_case(files, environment, base="main", flags=()):
+def run_case(files, environment, base="main", flags=(), path=None):
     """Return the exit code, standard output, standard error, and the processes started."""
     with tempfile.TemporaryDirectory() as folder:
         cargo = Path(folder, "cargo")
@@ -142,6 +158,9 @@ def run_case(files, environment, base="main", flags=()):
         write(repo, files)
         git(repo, "add", "-A")
         git(repo, "commit", "--allow-empty", "-m", "change")
+        # A stand-in program on the path is put there only for the check, not for the setup above.
+        if path:
+            environment = {**environment, "PATH": path + os.pathsep + os.environ["PATH"]}
         result = subprocess.run(
             [sys.executable, "-B", str(CHECK), *flags, base, "change"],
             cwd=repo, capture_output=True, text=True, encoding="utf-8",
@@ -160,7 +179,8 @@ def run_timed(seconds, failing=""):
     def run_once(target, names):
         clock[0] += seconds
         started.append(names[0])
-        return names[0] != failing, f"test {names[0]} ... FAILED\n" if names[0] == failing else "", True
+        result = f"test {names[0]} ... FAILED\n" if names[0] in failing else "test result: ok. 1 passed; 0 failed; 0 ignored\n"
+        return names[0] not in failing, result
 
     check = importlib.import_module("loaded_reruns")
     check.selected_files = lambda base, head: {"src/a.rs": None, "src/b.rs": None}
@@ -196,17 +216,36 @@ def main():
         code, out, err, _ = run_case({"::error::x.rs": "// Instant\n"}, {}, flags=flags)
         forged = [line for line in (out + err).splitlines() if line.startswith("::")]
         report(f"a file name starts no GitHub command {flags}", 0, code, out + err, code == 0 and not forged and "x.rs" in out)
+    for folder in ("::error::forged", "-x", "a*"):
+        for flags in (("--select-only",), ()):
+            code, out, err, entries = run_case({f"tests/{folder}/main.rs": "// Instant\n"}, {}, flags=flags)
+            forged = [line for line in (out + err).splitlines() if line.startswith("::") and not line.startswith("::error::The loaded rerun")]
+            report(f"a folder under tests named {folder} is refused {flags}", 2, code, out + err, code == 2 and not forged and not entries)
+    code, out, err, _ = run_case({"src/a/tests.rs": CHANGED}, {"CARGO": "/nonexistent/cargo"})
+    report("a missing cargo program is no failed run", 2, code, out + err, code == 2 and "could not start" in out + err and "failed in round" not in out + err)
+    broken = '#!/bin/sh\nfor a in "$@"; do [ "$a" = merge-base ] && { echo fatal >&2; echo "::error::forged" >&2; exit 128; }; done\nexec {} "$@"\n'
+    with tempfile.TemporaryDirectory() as folder:
+        stand_in = Path(folder, "git")
+        stand_in.write_text(broken.replace("{}", shutil.which("git")))
+        stand_in.chmod(0o755)
+        code, out, err, _ = run_case({}, {}, path=folder)
+    report("git error text starts no GitHub command", 2, code, out + err, code == 2 and "| ::error::forged" in err)
     code, out, err, _ = run_case({}, {}, base="0" * 40)
     report("unknown base commit", 2, code, out + err, code == 2 and "could not read the change" in err)
-    for name, seconds, failing, expected, runs, text, warned in (
-        ("no round starts after the time limit", 100, "", 0, {"a::t": 5, "b::t": 5}, "5 of 20 rounds", True),
-        ("one round runs however long it takes", 1000, "", 0, {"a::t": 1, "b::t": 1}, "1 of 20 rounds", True),
-        ("all rounds in time warn of nothing", 1, "", 0, {"a::t": 20, "b::t": 20}, "20 of 20 rounds", False),
-        ("a failed file does not stop the rounds of the others", 1, "a::t", 1, {"a::t": 1, "b::t": 20}, "a::t", False),
+    for name, seconds, failing, expected, rounds, text, mark in (
+        ("ten rounds pass with a warning", 45, "", 0, (10, 10), "10 of 20 rounds", "::warning::"),
+        ("nine rounds are too few", 50, "", 1, (9, 9), "split the change into smaller pull requests", "::error::"),
+        ("one round runs however long it takes", 1000, "", 1, (1, 1), "Only 1 of 20 rounds", "::error::"),
+        ("no round starts that would end after the time limit", 40, "", 0, (11, 11), "11 of 20 rounds", "::warning::"),
+        ("all rounds in time warn of nothing", 1, "", 0, (20, 20), "20 of 20 rounds", None),
+        ("a failed file does not stop the rounds of the others", 1, "a::t", 1, (1, 20), "::error::a::t failed", "::error::"),
+        ("files that all failed are not also too few rounds", 1, "a::t b::t", 1, (1, 1), "::error::b::t failed", "::error::"),
     ):
         code, out, started = run_timed(seconds, failing)
-        warning = any(line.startswith("::warning::") for line in out.splitlines())
-        report(name, expected, code, out, code == expected and started == runs and text in out and warning == warned)
+        marks = {line[: line.index("::", 2) + 2] for line in out.splitlines() if line.startswith("::")}
+        passed = code == expected and started == dict(zip(("a::t", "b::t"), rounds)) and text in out
+        passed = passed and marks == ({mark} if mark else set()) and ("fewer than" not in out or not failing)
+        report(name, expected, code, out, passed)
     print(f"{sum(results)} of {len(results)} cases passed.")
     return 0 if all(results) else 1
 
