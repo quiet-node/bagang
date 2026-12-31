@@ -234,6 +234,11 @@ def main():
         stub.chmod(0o755)
         code, output, _ = run_case(None, {"PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}"})
         report("a git error starts no GitHub command", 2, code, output, code == 2 and "| ::error::forged" in output)
+    with tempfile.TemporaryDirectory() as home:
+        (Path(home) / ".gitconfig").write_text("[safe]\n\tdirectory = *\n")
+        another_owner = {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1", "HOME": home}
+        code, output, runs = run_case(BASE_SOURCE.replace("< 5", "< 6"), another_owner)
+        report("a checkout of another user that safe.directory allows is read", 0, code, output, code == 0 and runs == waits)
     code, output, _ = run_case(None, {}, base="0" * 40)
     report("unknown base commit", 2, code, output, code == 2)
     print(f"{total - failures} of {total} cases passed.")

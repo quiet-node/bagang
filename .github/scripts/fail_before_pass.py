@@ -280,13 +280,11 @@ def diff_command(*args):
 
 
 def diff_environment():
-    """Return the environment for a diff: no git setting or diff variable of the user or the system."""
-    env = {
-        name: value
-        for name, value in os.environ.items()
-        if not name.startswith("GIT_CONFIG") and name not in ("GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF")
-    }
-    return {**env, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    """Return the environment for a diff, without the variables that change what it prints.
+
+    The git configuration stays, because it can hold the safe.directory entry that a checkout needs.
+    """
+    return {name: value for name, value in os.environ.items() if name not in ("GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF")}
 
 
 def shown(cwd, command, target_dir=None):
