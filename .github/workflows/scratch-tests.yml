@@ -1,9 +1,11 @@
 name: Scratch tests
 
 # Runs chosen unit tests or engine tests on a pushed commit plus a patch, for a developer or a reviewer who does not want to compile on their own machine. It is started by hand only, is no required check and judges no pull request. THE LOG OF A RUN IS PUBLIC, the patch included in what the tests print: never a real name, key or bank datum.
-run-name: scratch tests ${{ inputs.token }}
+run-name: scratch tests ${{ inputs.token || 'proof' }}
 
 on:
+  push:
+    branches: [chore/628-scratch-tests]
   workflow_dispatch:
     inputs:
       commit:
@@ -55,18 +57,18 @@ jobs:
       # The inputs reach a shell only through the environment, so their text is never read as a command.
       - name: Check the form of the inputs
         env:
-          COMMIT: ${{ inputs.commit }}
-          FILTERS: ${{ inputs.filters }}
-          SUITE: ${{ inputs.suite }}
-          TOKEN: ${{ inputs.token }}
+          COMMIT: ${{ inputs.commit || github.sha }}
+          FILTERS: ${{ inputs.filters || 'skill::' }}
+          SUITE: ${{ inputs.suite || 'engine' }}
+          TOKEN: ${{ inputs.token || 'proof' }}
         run: bash "$RUNNER_TEMP/scratch-tests.sh" check
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.commit }}
+          ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
       - name: Apply the patch
         env:
-          PATCH: ${{ inputs.patch }}
+          PATCH: ${{ inputs.patch || 'H4sIAAAAAAAAAwMAAAAAAAAAAAA=' }}
         run: bash "$RUNNER_TEMP/scratch-tests.sh" apply
       - name: Install the pinned compiler
         run: rustup toolchain install
@@ -82,6 +84,6 @@ jobs:
       # The last line of this step, `scratch-result: <word>`, tells the caller what happened.
       - name: Run the tests
         env:
-          FILTERS: ${{ inputs.filters }}
-          SUITE: ${{ inputs.suite }}
+          FILTERS: ${{ inputs.filters || 'skill::' }}
+          SUITE: ${{ inputs.suite || 'engine' }}
         run: bash "$RUNNER_TEMP/scratch-tests.sh" run
