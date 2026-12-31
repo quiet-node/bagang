@@ -1,0 +1,87 @@
+name: Scratch tests
+
+# Runs chosen unit tests or engine tests on a pushed commit plus a patch, for a developer or a reviewer who does not want to compile on their own machine. It is started by hand only, is no required check and judges no pull request. THE LOG OF A RUN IS PUBLIC, the patch included in what the tests print: never a real name, key or bank datum.
+run-name: scratch tests ${{ inputs.token }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: The full hash of the commit to test
+        required: true
+        type: string
+      patch:
+        description: The output of git diff --binary against that commit, gzip then base64; may be empty
+        required: false
+        type: string
+      filters:
+        description: Test name parts, separated by spaces
+        required: true
+        type: string
+      suite:
+        description: lib for the unit tests, engine for the tests in tests/engine
+        required: false
+        type: choice
+        options:
+          - lib
+          - engine
+        default: lib
+      token:
+        description: Letters and digits by which the caller finds its run
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# The patched code of a run must not be able to write a cache that a required check restores, so no step of this workflow gets a token that can save one.
+cache-mode: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  scratch:
+    name: scratch tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # The script is taken from the ref the run was started on and kept outside the checkout, so the commit under test and its patch do not choose it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Keep the script
+        run: cp .github/scripts/scratch-tests.sh "$RUNNER_TEMP/scratch-tests.sh"
+      # The inputs reach a shell only through the environment, so their text is never read as a command.
+      - name: Check the form of the inputs
+        env:
+          COMMIT: ${{ inputs.commit }}
+          FILTERS: ${{ inputs.filters }}
+          SUITE: ${{ inputs.suite }}
+          TOKEN: ${{ inputs.token }}
+        run: bash "$RUNNER_TEMP/scratch-tests.sh" check
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Apply the patch
+        env:
+          PATCH: ${{ inputs.patch }}
+        run: bash "$RUNNER_TEMP/scratch-tests.sh" apply
+      - name: Install the pinned compiler
+        run: rustup toolchain install
+      # Restored and never saved: a build of patched code must not reach a cache that a required check uses. The key and the paths are those of the Linux job `test` of ci.yml.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      # The last line of this step, `scratch-result: <word>`, tells the caller what happened.
+      - name: Run the tests
+        env:
+          FILTERS: ${{ inputs.filters }}
+          SUITE: ${{ inputs.suite }}
+        run: bash "$RUNNER_TEMP/scratch-tests.sh" run
