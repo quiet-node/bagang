@@ -568,7 +568,12 @@ fn a_bank_connected_once_counts_exactly_what_it_said_last() {
     if let Err(error) = result {
         panic!("{error}");
     }
-    eprintln!("ended={} cases={cases}", ended.get());
+    // A history that ends early is compared less. Six runs of 1,700 cases ended 17 of 10,200 (0.17 %), so the limit is 1 %, and 2 more for a run with few cases.
+    assert!(
+        ended.get() <= 2 + cases / 100,
+        "{} of {cases} histories ended at #614",
+        ended.get()
+    );
 }
 
 /// A posted purchase in one of the bank's accounts.
