@@ -28,6 +28,8 @@ import shutil
 import subprocess
 import sys
 
+from fail_before_pass import inert
+
 RUNS = 20
 KEYWORDS = re.compile(r"tokio::time|thread::sleep|\bInstant\b|\breqwest\b|\bTcpListener\b")
 TEST_ATTRIBUTE = re.compile(r"^\s*#\[(?:[A-Za-z_]+::)*test(?:[(\]])")
@@ -37,10 +39,13 @@ CARGO = os.environ.get("CARGO", "cargo")
 
 
 def git(*args):
-    """Run git and return its standard output, raising when git fails."""
-    return subprocess.run(
-        ["git", *args], capture_output=True, text=True, check=True, encoding="utf-8", errors="replace"
-    ).stdout
+    """Run git and return its standard output, raising when git fails.
+
+    Line endings stay as git printed them, so line numbers are those of git. GIT_DIFF_OPTS is left
+    out of the environment, because it overrides the number of context lines a diff is asked for.
+    """
+    env = {name: value for name, value in os.environ.items() if name != "GIT_DIFF_OPTS"}
+    return subprocess.run(["git", *args], capture_output=True, check=True, env=env).stdout.decode("utf-8", "replace")
 
 
 def blank_comments_and_strings(text):
@@ -120,10 +125,14 @@ def matching_brace(code, open_at):
 def timing_sensitive_tests(source):
     """Return {test name: (first line, last line)} of the timing-sensitive tests in source.
 
-    Lines count from 1. The first line is the function's first attribute.
+    Lines count from 1, and only a line feed ends one, as in git. The first line is the
+    function's first attribute.
     """
-    code = blank_comments_and_strings(source)
-    lines = source.split("\n")
+    # A lone carriage return can stand between an attribute and the code before it, so the source
+    # is read with it as a line break. No character moves, so offsets are those of the source.
+    text = source.replace("\r\n", " \n").replace("\r", "\n")
+    code = blank_comments_and_strings(text)
+    lines = text.split("\n")
     starts = [0]
     for index, char in enumerate(code):
         if char == "\n":
@@ -174,7 +183,7 @@ def timing_sensitive_tests(source):
         if any(start < match.start() < stop for start, stop in property_blocks):
             continue
         if KEYWORDS.search(code[match.start() : end + 1]):
-            found[name] = (first, line_of(end))
+            found[name] = tuple(source.count("\n", 0, offset) + 1 for offset in (starts[first - 1], end))
     return found
 
 
@@ -214,7 +223,7 @@ def listed_tests():
         [CARGO, "test", "--locked", "--", "--list"], capture_output=True, text=True, encoding="utf-8", errors="replace"
     )
     if result.returncode != 0:
-        print(result.stdout + result.stderr)
+        print("| " + inert(result.stdout + result.stderr))
         raise RuntimeError("the tests could not be built or listed")
     return [line[: -len(": test")] for line in result.stdout.split("\n") if line.endswith(": test")]
 
@@ -254,7 +263,8 @@ def main(argv):
     try:
         names = selected_tests(base, head)
     except subprocess.CalledProcessError as error:
-        print(f"::error::The loaded rerun could not read the change: {error.stderr or error}")
+        message = (error.stderr or b"").decode("utf-8", "replace") or str(error)
+        print(f"::error::The loaded rerun could not read the change: {inert(message)}")
         return 2
     if select_only:
         print("\n".join(names))
@@ -281,7 +291,7 @@ def main(argv):
             for run in range(1, RUNS + 1):
                 passed, output, ran = run_once(path)
                 if not passed:
-                    print(output)
+                    print("| " + inert(output))
                     print(f"::error::{path} failed on run {run} of {RUNS} under CPU load.")
                     failed.append(path)
                     break

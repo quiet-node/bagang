@@ -251,6 +251,7 @@ UNIT_CASES = [
     ("an added should_panic", fbp.added_should_panic("+#[should_panic]\n+fn x() {}\n"), ["#[should_panic]"]),
     ("an added should_panic in cfg_attr", fbp.added_should_panic("+#[cfg_attr(test, should_panic)]\n"), ["#[cfg_attr(test, should_panic)]"]),
     ("an added should_panic in a cfg_attr over several lines", fbp.added_should_panic("+#[cfg_attr(\n+    test,\n+    should_panic\n+)]\n"), ["should_panic"]),
+    ("an added line that looks like a file header", fbp.added_should_panic("diff --git a/x b/x\n+++ b/should_panic\n@@ -0,0 +1 @@\n+++*/ #[should_panic]\n"), ["++*/ #[should_panic]"]),
     ("a should_panic that was already there", fbp.added_should_panic(" #[should_panic]\n-#[should_panic]\n"), []),
     ("fail then fail, pass then pass", fbp.judge(["fail", "fail"], ["pass", "pass"], False), ""),
     ("a pass on old code with no guard", fbp.judge(["pass", "pass"], ["pass", "pass"], False), "the test passes on the old code and is not listed under Guard tests:"),
@@ -427,6 +428,12 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": IGNORED_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "the old side's verdict is ignored"),
     ("an added should_panic",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
+    ("an added should_panic on a line that looks like a file header",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("#[should_panic]", "/*\n++*/ #[should_panic]")}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
+    ("an added should_panic after a lone carriage return",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("#[test]\n#[should_panic]", "#[test]\r#[should_panic]")}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
+    ("an external diff tool does not hide an added should_panic",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST}], {"PR_BRANCH": "fix/1-add", "GIT_EXTERNAL_DIFF": "true"}, 1, "adds #[should_panic]"),
     ("an added should_panic whose expected message holds a GitHub command is printed as plain text",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("[should_panic]", '[should_panic(expected = "##[error]x")]')}],
      {"PR_BRANCH": "fix/1-add"}, 1, 'Lines: #[should_panic(expected = "#\\#[error]x")]'),
@@ -669,7 +676,7 @@ MERGE_CASES = [
      [{"src/lib.rs": SUB_STUB_LIB, "tests/sub.rs": SUB_TEST_FILE}], [MAIN_MUL], [{"src/lib.rs": MUL + SUB_FIXED_LIB}],
      {"PR_BRANCH": "fix/1-sub"}, 0,
      r"(?=[\s\S]*\| fail/fail \| pass/pass \|)[\s\S]*do not build on the merge base \(([0-9a-f]{40})\)[\s\S]*"
-     r"old side apply, the first commit's changes to other files on the merge base \1: cd \S+ && git diff --binary '([0-9a-f]{40})\^' \2 "
+     r"old side apply, the first commit's changes to other files on the merge base \1: cd \S+ && git diff --no-ext-diff --binary '([0-9a-f]{40})\^' \2 "
      r"[^\n]*\| git apply --3way\n- old side build, the head's test files on the merge base \(\1\) with the first commit's changes \(\2\) applied: "),
     ("a first commit whose new test already passes, then a merge of main that changed a test file",
      [{"src/lib.rs": SUB_RIGHT_LIB, "tests/sub.rs": SUB_TEST_FILE}], [MAIN_MUL], [{"src/lib.rs": MUL + SUB_FIXED_LIB}],
@@ -893,6 +900,22 @@ def commit_all(repo, commits):
         git(repo, "commit", "-q", "-m", "change")
 
 
+def replayed_with_external_diff():
+    """Return the source that apply_first_commit leaves while GIT_EXTERNAL_DIFF names a tool."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo, old = Path(tmp) / "repo", Path(tmp) / "old"
+        repo.mkdir()
+        git(repo, "init", "-q")
+        commit_all(repo, [{"src/lib.rs": "fn a() {}\n"}, {"src/lib.rs": "fn b() {}\n"}])
+        git(repo, "worktree", "add", "-q", "--detach", str(old), "HEAD~1")
+        os.environ["GIT_EXTERNAL_DIFF"] = "true"
+        try:
+            fbp.apply_first_commit(str(repo), "HEAD", str(old))
+        finally:
+            del os.environ["GIT_EXTERNAL_DIFF"]
+        return (old / "src/lib.rs").read_text()
+
+
 def run_case(commits, environment, args=(), base_files=None, timeout=900, main_commits=(), after_merge=()):
     """Build the case in a fresh repository, run the check, and return its exit code and output.
 
@@ -1022,6 +1045,12 @@ def main():
         print(f"{'FAIL' if holds else 'ok':4} refused: {name}")
         if holds:
             failures += 1
+    total += 1
+    replayed = replayed_with_external_diff()
+    print(f"{'ok' if replayed == 'fn b() {}' + chr(10) else 'FAIL':4} an external diff tool does not empty the replayed commit")
+    if replayed != "fn b() {}\n":
+        failures += 1
+        print(repr(replayed))
     for name, commits, environment, expected, text in E2E_CASES:
         total += 1
         code, output = run_case(commits, environment)

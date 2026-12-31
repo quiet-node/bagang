@@ -28,6 +28,7 @@ if "--list" in args:
 path = args[args.index("--exact") + 1]
 with open("runs.log", "a") as log:
     log.write(path + "\\n")
+sys.stdout.write(os.environ.get("PRINTS", ""))
 count = open("runs.log").read().split().count(path)
 if os.environ.get("FAIL_TEST") == path and count == int(os.environ["FAIL_AT"]):
     print("test " + path + " ... FAILED")
@@ -108,6 +109,23 @@ CASES = [
         "a failure names the test and the run",
         with_added(NEW_TIMED), {"FAIL_TEST": "mod_a::tests::new_test", "FAIL_AT": "7"}, 1,
         {"mod_a::tests::new_test": 7}, "mod_a::tests::new_test failed on run 7 of 20",
+    ),
+    (
+        "what a failing test prints starts no GitHub command",
+        with_added(NEW_TIMED), {"FAIL_TEST": "mod_a::tests::new_test", "FAIL_AT": "1", "PRINTS": "::error::forged\r::error::again"}, 1,
+        {"mod_a::tests::new_test": 1}, "| ::error::forged\n| ::error::again",
+    ),
+    (
+        "GIT_DIFF_OPTS does not widen the changed lines",
+        BASE_SOURCE.replace("from_millis(1)", "from_millis(2)"), {"GIT_DIFF_OPTS": "--unified=20"}, 0, {}, "Nothing to rerun",
+    ),
+    (
+        "lone carriage returns do not shift the lines of a test",
+        "//" + " a\r" * 40 + "\n" + BASE_SOURCE.replace("< 5", "< 6"), {}, 0, {"mod_a::tests::waits_for_the_server": 20}, "20 runs passed",
+    ),
+    (
+        "a test attribute after code and a lone carriage return is read",
+        with_added("fn other() {}\r" + NEW_TIMED), {}, 0, {"mod_a::tests::new_test": 20}, "20 runs passed",
     ),
     (
         "a test missing from the list is skipped with a warning",

@@ -143,13 +143,19 @@ def added_should_panic(diff):
     """Return the added lines of a diff that name `should_panic`.
 
     Any added line that holds the word counts, so `#[cfg_attr(test, should_panic)]` and an
-    attribute written over several lines are caught as well as `#[should_panic]`.
+    attribute written over several lines are caught as well as `#[should_panic]`. A line that
+    starts with `+++` names a file only between a `diff --git` line and the first hunk.
     """
-    return [
-        line[1:].strip()
-        for line in diff.split("\n")
-        if line.startswith("+") and not line.startswith("+++") and re.search(r"\bshould_panic\b", line)
-    ]
+    added = []
+    in_file_header = False
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            in_file_header = True
+        elif line.startswith("@@"):
+            in_file_header = False
+        elif not in_file_header and line.startswith("+") and re.search(r"\bshould_panic\b", line):
+            added.append(line[1:].strip())
+    return added
 
 
 def classify(returncode, output):
@@ -259,17 +265,25 @@ def test_command(executable, name):
     return [executable, "--exact", name, "--test-threads=1", "--color", "never"]
 
 
+def git_bytes(cwd, *args):
+    """Run git in cwd and return the bytes of its standard output, raising when git fails."""
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+    if result.returncode != 0:
+        raise CheckError(f"`{' '.join(['git', *args])}` failed: {result.stderr.decode('utf-8', 'replace')}")
+    return result.stdout
+
+
 def git(cwd, *args):
-    """Run git in cwd and return its standard output, raising when git fails."""
-    return run(["git", *args], cwd, check=True).stdout
+    """Run git in cwd and return its standard output, raising when git fails.
+
+    Line endings stay as git printed them, so a lone carriage return in a file does not split a line.
+    """
+    return git_bytes(cwd, *args).decode("utf-8", "replace")
 
 
 def git_fields(cwd, *args):
     """Run git in cwd with its -z option among args and return the fields it prints, each file name exact."""
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
-    if result.returncode != 0:
-        raise CheckError(f"`{' '.join(['git', *args])}` failed: {result.stderr.decode('utf-8', 'replace')}")
-    return os.fsdecode(result.stdout).split("\0")[:-1]
+    return os.fsdecode(git_bytes(cwd, *args)).split("\0")[:-1]
 
 
 def build(cwd, env):
@@ -469,7 +483,7 @@ def first_commit_diff(commit, *options):
     """Return the command that prints the changes commit made to files other than test files."""
     # `tests/**` does not match a link that has the folder's own name.
     excluded = [":(exclude)tests", *(f":(exclude,glob){pattern}" for pattern in TEST_FILES)]
-    return ["git", "diff", *(options or ["--binary"]), f"{commit}^", commit, "--", ".", *excluded]
+    return ["git", "diff", "--no-ext-diff", *(options or ["--binary"]), f"{commit}^", commit, "--", ".", *excluded]
 
 
 def apply_first_commit(repo, commit, directory):
@@ -545,9 +559,9 @@ def main():
                 with open(output, "a", encoding="utf-8") as handle:
                     handle.write(f"labels={labels}\ntriggered=true\n")
             return 0
-        added = added_should_panic(git(repo, "diff", "-U0", f"{merge_base}...{head}", "--", "src", "tests"))
+        added = added_should_panic(git(repo, "diff", "-U0", "--no-ext-diff", f"{merge_base}...{head}", "--", "src", "tests"))
         if added:
-            print("::error::The pull request adds #[should_panic]; it hides the failure that proves the bug. Lines: " + plain("; ".join(added)))
+            print("::error::The pull request adds #[should_panic]; it hides the failure that proves the bug. Lines: " + inert("; ".join(added)))
             return 1
         # The head and the old side build in separate target directories: a test that runs a
         # binary of the crate (CARGO_BIN_EXE_<name>) has the path of that side's binary built in.
