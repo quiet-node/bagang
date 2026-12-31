@@ -251,6 +251,7 @@ UNIT_CASES = [
     ("an added should_panic", fbp.added_should_panic("+#[should_panic]\n+fn x() {}\n"), ["#[should_panic]"]),
     ("an added should_panic in cfg_attr", fbp.added_should_panic("+#[cfg_attr(test, should_panic)]\n"), ["#[cfg_attr(test, should_panic)]"]),
     ("an added should_panic in a cfg_attr over several lines", fbp.added_should_panic("+#[cfg_attr(\n+    test,\n+    should_panic\n+)]\n"), ["should_panic"]),
+    ("an added line that looks like a file header", fbp.added_should_panic("diff --git a/x b/x\n+++ b/should_panic\n@@ -0,0 +1 @@\n+++*/ #[should_panic]\n"), ["++*/ #[should_panic]"]),
     ("a should_panic that was already there", fbp.added_should_panic(" #[should_panic]\n-#[should_panic]\n"), []),
     ("fail then fail, pass then pass", fbp.judge(["fail", "fail"], ["pass", "pass"], False), ""),
     ("a pass on old code with no guard", fbp.judge(["pass", "pass"], ["pass", "pass"], False), "the test passes on the old code and is not listed under Guard tests:"),
@@ -314,6 +315,14 @@ FAILING_TEST = TESTS + "\n#[test]\nfn adds_two_numbers() {\n    assert_eq!(add(2
 PASSING_TEST = TESTS + "\n#[test]\nfn adds_nothing_twice() {\n    assert_eq!(add(2, 0), 2);\n}\n"
 IGNORED_TEST = TESTS + "\n#[test]\n#[ignore]\nfn adds_two_numbers() {\n    assert_eq!(add(2, 3), 5);\n}\n"
 TOKENLESS_TEST = TESTS + '\n#[test]\nfn adds_without_a_token() {\n    assert!(std::env::var_os("GH_TOKEN").is_none() && std::env::var_os("GITHUB_TOKEN").is_none());\n    assert_eq!(add(2, 3), 5);\n}\n'
+# Git settings and variables that each change what a plain `git diff` prints.
+HOSTILE_SETTINGS = {
+    "color.ui": "always", "diff.noprefix": "true", "diff.external": "true", "diff.context": "0",
+    "diff.interHunkContext": "50", "diff.renames": "false",
+}
+HOSTILE_VARIABLES = {"GIT_DIFF_OPTS": "--unified=0", "GIT_EXTERNAL_DIFF": "true"}
+
+
 SHOULD_PANIC_TEST =FAILING_TEST + "\n#[test]\n#[should_panic]\nfn adds_to_a_panic() {\n    assert_eq!(add(1, 1), 3);\n}\n"
 # A new function the old code lacks: the head's tests do not compile there until a stub exists.
 SUB_FIXED_LIB = FIXED_LIB.replace("#[cfg(test)]", "pub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]")
@@ -427,6 +436,18 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": IGNORED_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "the old side's verdict is ignored"),
     ("an added should_panic",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
+    ("an added should_panic on a line that looks like a file header",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("#[should_panic]", "/*\n++*/ #[should_panic]")}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
+    ("an added should_panic after a lone carriage return",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("#[test]\n#[should_panic]", "#[test]\r#[should_panic]")}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
+    ("an attribute that turns diffs off does not hide an added should_panic",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST, ".gitattributes": "*.rs -diff\n"}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
+    ("an added should_panic line with a carriage return starts no GitHub command",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("#[should_panic]", "#[should_panic]\r::error::forged")}],
+     {"PR_BRANCH": "fix/1-add"}, 1, "| ::error::forged"),
+    ("hostile git settings do not hide an added should_panic",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST}],
+     {"PR_BRANCH": "fix/1-add", "GIT_SETTINGS": HOSTILE_SETTINGS, **HOSTILE_VARIABLES}, 1, "adds #[should_panic]"),
     ("an added should_panic whose expected message holds a GitHub command is printed as plain text",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("[should_panic]", '[should_panic(expected = "##[error]x")]')}],
      {"PR_BRANCH": "fix/1-add"}, 1, 'Lines: #[should_panic(expected = "#\\#[error]x")]'),
@@ -669,7 +690,7 @@ MERGE_CASES = [
      [{"src/lib.rs": SUB_STUB_LIB, "tests/sub.rs": SUB_TEST_FILE}], [MAIN_MUL], [{"src/lib.rs": MUL + SUB_FIXED_LIB}],
      {"PR_BRANCH": "fix/1-sub"}, 0,
      r"(?=[\s\S]*\| fail/fail \| pass/pass \|)[\s\S]*do not build on the merge base \(([0-9a-f]{40})\)[\s\S]*"
-     r"old side apply, the first commit's changes to other files on the merge base \1: cd \S+ && git diff --binary '([0-9a-f]{40})\^' \2 "
+     r"old side apply, the first commit's changes to other files on the merge base \1: cd \S+ && git diff --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ --find-renames --diff-algorithm=myers --indent-heuristic --inter-hunk-context=0 --binary --unified=3 '([0-9a-f]{40})\^' \2 "
      r"[^\n]*\| git apply --3way\n- old side build, the head's test files on the merge base \(\1\) with the first commit's changes \(\2\) applied: "),
     ("a first commit whose new test already passes, then a merge of main that changed a test file",
      [{"src/lib.rs": SUB_RIGHT_LIB, "tests/sub.rs": SUB_TEST_FILE}], [MAIN_MUL], [{"src/lib.rs": MUL + SUB_FIXED_LIB}],
@@ -893,6 +914,27 @@ def commit_all(repo, commits):
         git(repo, "commit", "-q", "-m", "change")
 
 
+def replayed_under_hostile_git():
+    """Return the source that apply_first_commit leaves under the hostile settings and variables."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo, old = Path(tmp) / "repo", Path(tmp) / "old"
+        repo.mkdir()
+        git(repo, "init", "-q")
+        commit_all(repo, [{"src/lib.rs": "fn a() {}\n"}, {"src/lib.rs": "fn b() {}\n"}])
+        git(repo, "worktree", "add", "-q", "--detach", str(old), "HEAD~1")
+        for name, value in HOSTILE_SETTINGS.items():
+            git(repo, "config", name, value)
+        os.environ.update(HOSTILE_VARIABLES)
+        try:
+            fbp.apply_first_commit(str(repo), "HEAD", str(old))
+        except fbp.BuildError as error:
+            return str(error)
+        finally:
+            for name in HOSTILE_VARIABLES:
+                del os.environ[name]
+        return (old / "src/lib.rs").read_text()
+
+
 def run_case(commits, environment, args=(), base_files=None, timeout=900, main_commits=(), after_merge=()):
     """Build the case in a fresh repository, run the check, and return its exit code and output.
 
@@ -924,6 +966,10 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
             git(repo, "merge", "-q", "--no-edit", "main")
             commit_all(repo, after_merge)
         head = git(repo, "rev-parse", "HEAD").strip()
+        if "GIT_SETTINGS" in environment:
+            for name, value in environment["GIT_SETTINGS"].items():
+                git(repo, "config", name, value)
+            environment = {key: value for key, value in environment.items() if key != "GIT_SETTINGS"}
         if environment.get("CARGO") == "BAD_CARGO":
             # A cargo that succeeds and prints a line that is not JSON.
             fake = Path(tmp) / "cargo"
@@ -1022,6 +1068,12 @@ def main():
         print(f"{'FAIL' if holds else 'ok':4} refused: {name}")
         if holds:
             failures += 1
+    total += 1
+    replayed = replayed_under_hostile_git()
+    print(f"{'ok' if replayed == 'fn b() {}' + chr(10) else 'FAIL':4} hostile git settings do not change the replayed commit")
+    if replayed != "fn b() {}\n":
+        failures += 1
+        print(repr(replayed))
     for name, commits, environment, expected, text in E2E_CASES:
         total += 1
         code, output = run_case(commits, environment)

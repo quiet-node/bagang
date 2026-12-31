@@ -1,222 +1,132 @@
 #!/usr/bin/env python3
-"""Rerun the timing-sensitive tests that a pull request adds or changes, under CPU load.
+"""Rerun the tests of the timing-sensitive files that a pull request changes, under CPU load.
 
 Usage: loaded_reruns.py [--select-only] BASE HEAD
 
-A test is timing sensitive when its body, with comments and string literals
-removed, names `tokio::time`, `thread::sleep`, `Instant`, `reqwest`, or
-`TcpListener`. It counts as added or changed when a line of its function, its
-attributes included, differs between the merge base of BASE and HEAD and HEAD.
-A test inside a `proptest!` block is a property test and is not rerun here.
+A changed `.rs` file is timing sensitive when its text at HEAD, or at the merge
+base of BASE and HEAD, names `tokio::time`, `thread::sleep`, `Instant`,
+`reqwest`, or `TcpListener`, comments and strings included. No Rust is read: the
+tests of a file are those that the built test binaries report as written in it or
+in its module folder. A selected file with none is named in a warning. This check
+finds unstable tests; it is no defense against somebody who hides one on purpose.
 
-When the change holds no such test, the script ends at once. Otherwise it builds
-the tests, starts two busy loops for each CPU core, and runs each selected test
-RUNS times alone, pinned to the first two cores where `taskset` exists, so that
-it shares those cores with the loops. A failure names the test and the run number. With
---select-only, the script prints the names of the selected tests and runs
-nothing, so that a caller can skip the build when there are none.
+The listing with the file of each test is an experimental output of the test
+harness, allowed by RUSTC_BOOTSTRAP for that call alone. The compiler is pinned,
+and an upgrade that changes the output stops this check with exit code 2.
+
+When no such file changed, the script ends at once. Otherwise it builds the
+tests, starts two busy loops for each CPU core, and runs rounds. One round runs
+the tests of each file once, in one process per file and binary with THREADS
+test threads, pinned to the first two cores where `taskset` exists, so that it
+shares those cores with the loops. Up to RUNS rounds run. No round starts when,
+as long as the longest one so far, it would end more than TIME_LIMIT seconds
+after the first one began. Fewer than RUNS rounds print a warning, and fewer
+than MIN_ROUNDS fail the check: split such a change into smaller pull requests.
+Property tests run only PROPERTY_CASES cases each. A failure names the test and
+the round, and leaves its file out of later rounds. With --select-only, the
+script prints the selected files and runs nothing, so that a caller can skip the
+build when there are none.
 
 Environment: CARGO names the cargo program, `cargo` by default.
 
-Exit codes: 0 when every run passed or no test was selected, 1 when a run
-failed, 2 when the check could not run.
+Exit codes: 0 when every run passed or no file was selected, 1 when a run
+failed or fewer than MIN_ROUNDS rounds fit, 2 when the check could not run.
 """
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
+
+from fail_before_pass import BuildError, CheckError, build, git, say
 
 RUNS = 20
+# E08 failed 12 of 70 loaded runs, so 10 rounds catch such a fault in 85 of 100 cases and 20 in 98.
+MIN_ROUNDS = 10
+THREADS = 8
+# The job stops after 30 minutes, and a correct change must end before that.
+TIME_LIMIT = 15 * 60
+PROPERTY_CASES = "8"
 KEYWORDS = re.compile(r"tokio::time|thread::sleep|\bInstant\b|\breqwest\b|\bTcpListener\b")
-TEST_ATTRIBUTE = re.compile(r"^\s*#\[(?:[A-Za-z_]+::)*test(?:[(\]])")
-HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-CARGO = os.environ.get("CARGO", "cargo")
+RESULT = re.compile(r"test result: \w+\. (\d+) passed")
+CHANGED_OUTPUT = "the compiler changed this experimental output"
 
 
-def git(*args):
-    """Run git and return its standard output, raising when git fails."""
-    return subprocess.run(
-        ["git", *args], capture_output=True, text=True, check=True, encoding="utf-8", errors="replace"
-    ).stdout
+def changed_files(merge_base, head):
+    """Yield (path at head, path at the merge base or None) for each `.rs` file that was added or changed."""
+    fields = git(".", "diff", "--name-status", "-z", "--find-renames", f"{merge_base}..{head}").split("\0")
+    index = 0
+    while index < len(fields) - 1:
+        status = fields[index][0]
+        paths = fields[index + 1 : index + (3 if status in "RC" else 2)]
+        index += 1 + len(paths)
+        if status != "D" and paths[-1].endswith(".rs"):
+            yield paths[-1], None if status == "A" else paths[0]
 
 
-def blank_comments_and_strings(text):
-    """Return text with every comment, string, and character literal blanked to spaces.
-
-    Newlines stay, so line numbers and brace pairs are those of the source.
-    """
-    out = list(text)
-    i = 0
-    size = len(text)
-
-    def blank(start, end):
-        for k in range(start, end):
-            if out[k] != "\n":
-                out[k] = " "
-
-    while i < size:
-        two = text[i : i + 2]
-        if two == "//":
-            end = text.find("\n", i)
-            end = size if end < 0 else end
-            blank(i, end)
-            i = end
-        elif two == "/*":
-            depth = 1
-            j = i + 2
-            while j < size and depth:
-                if text.startswith("/*", j):
-                    depth += 1
-                    j += 2
-                elif text.startswith("*/", j):
-                    depth -= 1
-                    j += 2
-                else:
-                    j += 1
-            blank(i, j)
-            i = j
-        elif text[i] == "r" and re.match(r'r#*"', text[i:]) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            hashes = len(re.match(r"r(#*)", text[i:]).group(1))
-            close = '"' + "#" * hashes
-            end = text.find(close, i + 2 + hashes)
-            end = size if end < 0 else end + len(close)
-            blank(i, end)
-            i = end
-        elif text[i] == '"':
-            j = i + 1
-            while j < size and text[j] != '"':
-                j += 2 if text[j] == "\\" else 1
-            j = min(j + 1, size)
-            blank(i, j)
-            i = j
-        elif text[i] == "'":
-            match = re.match(r"'(?:\\.[^']*|[^\\'])'", text[i:])
-            if match:
-                blank(i, i + match.end())
-                i += match.end()
-            else:
-                i += 1
-        else:
-            i += 1
-    return "".join(out)
+def selected_files(base, head):
+    """Return each changed timing-sensitive file."""
+    merge_base = git(".", "merge-base", base, head).strip()
+    selected = []
+    for path, old_path in changed_files(merge_base, head):
+        source = git(".", "show", f"{head}:{path}")
+        before = git(".", "show", f"{merge_base}:{old_path}") if old_path else ""
+        if KEYWORDS.search(source) or KEYWORDS.search(before):
+            selected.append(path)
+    return selected
 
 
-def matching_brace(code, open_at):
-    """Return the index of the brace that closes the one at open_at, or -1."""
-    depth = 0
-    for k in range(open_at, len(code)):
-        if code[k] == "{":
-            depth += 1
-        elif code[k] == "}":
-            depth -= 1
-            if depth == 0:
-                return k
-    return -1
-
-
-def timing_sensitive_tests(source):
-    """Return {test name: (first line, last line)} of the timing-sensitive tests in source.
-
-    Lines count from 1. The first line is the function's first attribute.
-    """
-    code = blank_comments_and_strings(source)
-    lines = source.split("\n")
-    starts = [0]
-    for index, char in enumerate(code):
-        if char == "\n":
-            starts.append(index + 1)
-
-    def line_of(offset):
-        low, high = 0, len(starts) - 1
-        while low < high:
-            mid = (low + high + 1) // 2
-            if starts[mid] <= offset:
-                low = mid
-            else:
-                high = mid - 1
-        return low + 1
-
-    property_blocks = []
-    for match in re.finditer(r"\bproptest!\s*\{", code):
-        open_at = match.end() - 1
-        property_blocks.append((open_at, matching_brace(code, open_at)))
-
-    found = {}
-    for match in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)", code):
-        name = match.group(1)
-        # The body opens at the first brace outside parentheses; a declaration with no body ends at a semicolon first.
-        brace = -1
-        depth = 0
-        for k in range(match.end(), len(code)):
-            if code[k] == "(":
-                depth += 1
-            elif code[k] == ")":
-                depth -= 1
-            elif depth == 0 and code[k] == ";":
-                break
-            elif depth == 0 and code[k] == "{":
-                brace = k
-                break
-        if brace < 0:
-            continue
-        end = matching_brace(code, brace)
-        if end < 0:
-            continue
-        first = line_of(match.start())
-        while first > 1 and re.match(r"\s*(#\[|#!\[|//)", lines[first - 2]):
-            first -= 1
-        attributes = lines[first - 1 : line_of(match.start()) - 1]
-        if not any(TEST_ATTRIBUTE.match(line) for line in attributes):
-            continue
-        if any(start < match.start() < stop for start, stop in property_blocks):
-            continue
-        if KEYWORDS.search(code[match.start() : end + 1]):
-            found[name] = (first, line_of(end))
-    return found
-
-
-def changed_lines(base, head):
-    """Return {path: set of changed line numbers in head} of the Rust files that differ from the merge base."""
-    diff = git("diff", "-U0", "--no-renames", "--no-ext-diff", f"{base}...{head}", "--", "*.rs")
-    changed = {}
-    path = None
-    for line in diff.split("\n"):
-        if line.startswith("+++ "):
-            path = None if line == "+++ /dev/null" else line[6:]
-            if path is not None:
-                changed[path] = set()
-        elif path is not None:
-            hunk = HUNK.match(line)
-            if hunk:
-                start = int(hunk.group(1))
-                count = 1 if hunk.group(2) is None else int(hunk.group(2))
-                changed[path].update(range(start, start + max(count, 1)))
-    return changed
-
-
-def selected_tests(base, head):
-    """Return the sorted names of the timing-sensitive tests that the change adds or alters."""
-    names = set()
-    for path, lines in changed_lines(base, head).items():
-        tests = timing_sensitive_tests(git("show", f"{head}:{path}"))
-        for name, (first, last) in tests.items():
-            if any(first <= number <= last for number in lines):
-                names.add(name)
-    return sorted(names)
-
-
-def listed_tests():
-    """Return the full path of every test that `cargo test -- --list` finds."""
+def listed_tests(binary):
+    """Return (name, file it is written in, whether it is ignored) for each test of the built binary."""
     result = subprocess.run(
-        [CARGO, "test", "--locked", "--", "--list"], capture_output=True, text=True, encoding="utf-8", errors="replace"
+        [binary, "--list", "--format", "json", "-Z", "unstable-options"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env={**os.environ, "RUSTC_BOOTSTRAP": "1"},
     )
-    if result.returncode != 0:
-        print(result.stdout + result.stderr)
-        raise RuntimeError("the tests could not be built or listed")
-    return [line[: -len(": test")] for line in result.stdout.split("\n") if line.endswith(": test")]
+    tests, total = [], None
+    try:
+        if result.returncode != 0:
+            raise ValueError
+        for line in filter(None, result.stdout.split("\n")):
+            message = json.loads(line)
+            if message["type"] == "test":
+                name, source, ignored = message["name"], message["source_path"], message["ignore"]
+                if source.startswith("/"):
+                    raise ValueError
+                tests.append((name, source, ignored))
+            elif message["event"] == "completed":
+                total = message["total"]
+        if total != len(tests):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError):
+        say("| ", result.stdout[-2000:] + result.stderr[-2000:])
+        raise RuntimeError(f"the tests could not be listed: {CHANGED_OUTPUT}") from None
+    return tests
+
+
+def tests_of(selected):
+    """Build the tests and return {(path, binary): names of the tests written in the file or its module folder}."""
+    binaries = build(".", None)
+    listed = {binary: listed_tests(binary) for _, binary in sorted(binaries.items())}
+    groups = {}
+    for path in selected:
+        parent, _, name = path.rpartition("/")
+        folder = (parent if name in ("lib.rs", "main.rs", "mod.rs") else path[: -len(".rs")]) + "/"
+        found = ignored = 0
+        for binary, tests in listed.items():
+            written = [(name, skip) for name, source, skip in tests if source == path or source.startswith(folder)]
+            found += len(written)
+            names = [name for name, skip in written if not skip]
+            ignored += len(written) - len(names)
+            if names:
+                groups[path, binary] = names
+        if ignored:
+            say(f"::warning::{path}: {ignored} test(s) are ignored, so they are not rerun.")
+        if not found:
+            say("::warning::No test is written in or under this file, so nothing is rerun for it: ", path)
+    return groups
 
 
 def start_load():
@@ -233,14 +143,61 @@ def pinned(command):
     return command
 
 
-def run_once(path):
-    """Run one test alone and return (passed, output, ran)."""
+def run_once(binary, names):
+    """Run the tests in one process and return (passed, output)."""
+    command = [binary, "--exact", *names, f"--test-threads={THREADS}", "--color", "never"]
     result = subprocess.run(
-        pinned([CARGO, "test", "--locked", "--", "--exact", path, "--color", "never"]),
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        pinned(command), capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env={**os.environ, "PROPTEST_CASES": PROPERTY_CASES},
     )
     output = result.stdout + result.stderr
-    return result.returncode == 0, output, "1 passed" in output
+    return result.returncode == 0, output
+
+
+def run_round(number, groups):
+    """Run the tests of each file once. Return the files to leave out of later rounds, and whether all passed."""
+    done, all_passed = [], True
+    for (path, binary), names in groups.items():
+        started = time.monotonic()
+        passed, output = run_once(binary, names)
+        if not passed:
+            say("| ", output)
+            failed = [name for name in names if re.search(rf"^test {re.escape(name)}(?: - should panic)? \.\.\. FAILED", output, re.M)]
+            say("::error::", f"{', '.join(failed) or 'A test of ' + path} failed in round {number} of {RUNS} under CPU load.")
+            done.append((path, binary))
+            all_passed = False
+            continue
+        result = RESULT.search(output)
+        if result and int(result[1]):
+            say(f"Round {number}: ", f"{path}: {result[1]} test(s) passed in {time.monotonic() - started:.0f} s.")
+        else:
+            say("::warning::", f"{path}: ran no test, so it is not rerun.")
+            done.append((path, binary))
+    return done, all_passed
+
+
+def rerun(groups):
+    """Run up to RUNS rounds within TIME_LIMIT and return whether enough rounds ran and every run passed."""
+    left = dict(groups)
+    rounds, longest, all_passed = 0, 0, True
+    started = time.monotonic()
+    while left and rounds < RUNS and (not rounds or time.monotonic() - started + longest <= TIME_LIMIT):
+        rounds += 1
+        before = time.monotonic()
+        done, passed = run_round(rounds, left)
+        longest = max(longest, time.monotonic() - before)
+        all_passed = all_passed and passed
+        for key in done:
+            del left[key]
+    minutes = TIME_LIMIT // 60
+    if left and rounds < MIN_ROUNDS:
+        print(f"::error::Only {rounds} of {RUNS} rounds fit in {minutes} minutes, fewer than {MIN_ROUNDS}: split the change into smaller pull requests.")
+        return False
+    if left and rounds < RUNS:
+        print(f"::warning::{rounds} of {RUNS} rounds ran: no further round fits in {minutes} minutes.")
+    elif left:
+        print(f"{rounds} of {RUNS} rounds ran.")
+    return all_passed
 
 
 def main(argv):
@@ -250,51 +207,41 @@ def main(argv):
     if len(args) != 2:
         print(__doc__)
         return 2
-    base, head = args
     try:
-        names = selected_tests(base, head)
-    except subprocess.CalledProcessError as error:
-        print(f"::error::The loaded rerun could not read the change: {error.stderr or error}")
-        return 2
-    if select_only:
-        print("\n".join(names))
-        return 0
-    if not names:
-        print("The change adds or alters no timing-sensitive test. Nothing to rerun.")
-        return 0
-    print(f"Timing-sensitive tests the change adds or alters: {', '.join(names)}")
-    try:
-        listed = listed_tests()
+        return check(*args, select_only)
+    except CheckError as error:
+        say("::error::The loaded rerun could not read the change: ", str(error), sys.stderr)
     except RuntimeError as error:
-        print(f"::error::The loaded rerun could not run: {error}.")
-        return 2
-    paths = []
-    for name in names:
-        matches = [path for path in listed if path == name or path.endswith("::" + name)]
-        if not matches:
-            print(f"::warning::{name} is not in the test list of this platform, so it is not rerun.")
-        paths.extend(matches)
+        say("::error::The loaded rerun could not run: ", str(error))
+    except BuildError as error:
+        say("| ", str(error))
+        print("::error::The loaded rerun could not build the tests.")
+    except OSError as error:
+        say("::error::The loaded rerun could not start a program: ", str(error), sys.stderr)
+    return 2
+
+
+def check(base, head, select_only):
+    """Select the files of the change and, unless select_only, rerun their tests. Return the exit code."""
+    selected = selected_files(base, head)
+    # Every path is checked by target_of or printed as inert text.
+    if select_only:
+        for path in selected:
+            say("selected: ", path)
+        return 0
+    if not selected:
+        print("The change touches no timing-sensitive file. Nothing to rerun.")
+        return 0
+    say("Timing-sensitive files the change touches: ", ", ".join(selected))
+    groups = tests_of(selected)
     load = start_load()
-    failed = []
     try:
-        for path in paths:
-            for run in range(1, RUNS + 1):
-                passed, output, ran = run_once(path)
-                if not passed:
-                    print(output)
-                    print(f"::error::{path} failed on run {run} of {RUNS} under CPU load.")
-                    failed.append(path)
-                    break
-                if not ran:
-                    print(f"::warning::{path} did not run (it may be ignored), so it is not rerun.")
-                    break
-            else:
-                print(f"{path}: {RUNS} runs passed under CPU load.")
+        passed = rerun(groups)
     finally:
         for process in load:
             process.kill()
             process.wait()
-    return 1 if failed else 0
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
