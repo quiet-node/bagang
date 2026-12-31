@@ -1080,3 +1080,31 @@ fn every_tool_that_can_answer_with_bank_text_carries_the_statement() {
         ["categories_and_rules", "find_transactions", "work_queue"]
     );
 }
+
+#[test]
+fn the_description_of_find_transactions_says_to_read_the_warnings() {
+    let description = Tools::tool_router()
+        .list_all()
+        .into_iter()
+        .find(|tool| tool.name == "find_transactions")
+        .and_then(|tool| tool.description)
+        .unwrap();
+    assert!(
+        description.contains(
+            "Before you give a sum, read the warnings of the overview: purchases can be missing."
+        ),
+        "{description}"
+    );
+}
+
+#[test]
+fn the_description_of_sync_status_names_the_latest_posted_date() {
+    let described = Tools::tool_router().list_all().into_iter().any(|tool| {
+        tool.description.is_some_and(|description| {
+            description.contains(
+                "the newest posted date among its counted transactions (`latest_posted_date`, null when it has none)",
+            )
+        })
+    });
+    assert!(described);
+}

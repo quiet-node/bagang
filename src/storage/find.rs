@@ -94,7 +94,7 @@ fn bound(filter: &Filter) -> Vec<Box<dyn ToSql + '_>> {
 }
 
 /// A stored date, YYYY-MM-DD.
-fn date(text: &str) -> Result<Date, StorageError> {
+pub(super) fn date(text: &str) -> Result<Date, StorageError> {
     text.parse()
         .map_err(|error: jiff::Error| StorageError::Internal(Box::new(error)))
 }
