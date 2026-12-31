@@ -417,9 +417,6 @@ pub(crate) async fn sign_in(
 ) -> Result<SignInView, OpError> {
     owner_only(&caller)?;
     let mut session = read(database, request.id).await?;
-    if let Some(connection) = session.refused_for {
-        return Err(refused_for(database, connection).await);
-    }
     let mut asked = Vec::new();
     if session.state == SignInState::Answering {
         let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
@@ -427,6 +424,9 @@ pub(crate) async fn sign_in(
             Some(found) => asked = found.questions,
             None => session = read(database, request.id).await?,
         }
+    }
+    if let Some(connection) = session.refused_for {
+        return Err(refused_for(database, connection).await);
     }
     Ok(SignInView {
         id: session.id,
@@ -453,23 +453,37 @@ pub(crate) async fn answer_sign_in(
     owner_only(&caller)?;
     let session = read(database, request.id).await?;
     if session.state != SignInState::Answering {
-        return Err(OpError::SignInNotWaiting {
-            id: session.id,
-            state: session.state,
-        });
+        return Err(not_waiting(&session));
     }
     let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
     let Some(asked) = questions(database, &client, request.id, now).await? else {
-        let session = read(database, request.id).await?;
-        return Err(OpError::SignInNotWaiting {
-            id: session.id,
-            state: session.state,
-        });
+        return Err(not_waiting(&read(database, request.id).await?));
     };
-    let accounts = fit(asked.questions, &request.answers)?;
-    match finish(database, &client, request.id, asked.named, accounts, now).await? {
-        Finish::Connected(connected) => Ok(connected),
-        Finish::Refused(connection) => Err(refused_for(database, connection).await),
+    let finished = match fit(asked.questions, &request.answers) {
+        Ok(accounts) => finish(database, &client, request.id, asked.named, accounts, now).await,
+        Err(error) => Err(error),
+    };
+    match finished {
+        Ok(Finish::Connected(connected)) => Ok(connected),
+        Ok(Finish::Refused(connection)) => Err(refused_for(database, connection).await),
+        Err(OpError::SignInAnswersInvalid) => {
+            // The sign-in can have ended while Plaid was asked about the accounts, as when the server finished it first.
+            let session = read(database, request.id).await?;
+            if session.state == SignInState::Answering {
+                Err(OpError::SignInAnswersInvalid)
+            } else {
+                Err(not_waiting(&session))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The error of an answer to `session`, which is not answering.
+fn not_waiting(session: &SignIn) -> OpError {
+    OpError::SignInNotWaiting {
+        id: session.id,
+        state: session.state,
     }
 }
 
@@ -600,7 +614,7 @@ struct Asked {
     named: Option<String>,
 }
 
-/// The questions of the answering connect `id`: each account of the connection it holds, read from Plaid, with its closed matches. `None` when it is not answering, or when Plaid no longer knows the connection: then the sign-in is ended as expired and the connection it held is dropped.
+/// The questions of the answering connect `id`: each account of the connection it holds, read from Plaid, with its closed matches. `None` when it is not answering, also when it ended before Plaid's call failed, or when Plaid no longer knows the connection: then the sign-in is ended as expired and the connection it held is dropped.
 async fn questions(
     database: &Database,
     client: &PlaidClient,
@@ -623,7 +637,13 @@ async fn questions(
                 .map_err(gone)??;
             return Ok(None);
         }
-        Err(error) => return Err(plaid_failure(error, "connect_bank")),
+        Err(error) => {
+            // A failure counts only while the sign-in is answering: the server can have finished it while Plaid was asked.
+            if read(database, id).await?.state != SignInState::Answering {
+                return Ok(None);
+            }
+            return Err(plaid_failure(error, "connect_bank"));
+        }
     };
     if reported.item_id != held.provider_item {
         return Err(OpError::Internal(
