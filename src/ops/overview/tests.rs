@@ -89,7 +89,18 @@ const NO_KEYS: &str = "No Plaid keys are stored, so this bank is not read and th
 const SIGN_IN: &str = "This bank needs the owner to sign in again, so it is tried only every 4 hours and the totals can be too low. Say so when you give them. The owner signs in again with bagang bank repair and the number of the connection.";
 const OLD: &str = "This bank has had no successful sync in the last 24 hours, so the totals can be too low. Say so when you give them. Accounts and sync status shows any error.";
 const NOT_REACHED: &str = "Plaid has reported no successful update from this bank in the last 48 hours, so the totals can be too low even when the syncs with Plaid succeed. Say so when you give them.";
-const STOPPED: [&str; 4] = [NO_KEYS, SIGN_IN, OLD, NOT_REACHED];
+const LOADING_NO_KEYS: &str = "No Plaid keys are stored, so this bank is not read and the totals can be too low or too high. Say so when you give them. The owner stores the keys with bagang bank keys.";
+const LOADING_SIGN_IN: &str = "This bank needs the owner to sign in again, so it is tried only every 4 hours and the totals can be too low or too high. Say so when you give them. The owner signs in again with bagang bank repair and the number of the connection.";
+const LOADING_OLD: &str = "This bank has had no successful sync in the last 24 hours, so the totals can be too low or too high. Say so when you give them. Accounts and sync status shows any error.";
+const STOPPED: [&str; 7] = [
+    NO_KEYS,
+    SIGN_IN,
+    OLD,
+    NOT_REACHED,
+    LOADING_NO_KEYS,
+    LOADING_SIGN_IN,
+    LOADING_OLD,
+];
 
 /// The notice for a bank that has its whole history, last synced at `last_ok_at`, and is not read as planned.
 fn stopped(bank: ConnectionId, last_ok_at: jiff::Timestamp, warning: &str) -> serde_json::Value {
@@ -636,12 +647,26 @@ async fn both_notices_of_an_incomplete_history_say_the_totals_can_be_too_low_or_
 }
 
 #[tokio::test]
+async fn a_stopped_load_says_the_totals_can_be_too_low_or_too_high() {
+    let setup = setup();
+    let [old, _] = setup.notices(true, at(25)).await;
+    setup.need_sign_in(setup.bank).await;
+    let [sign_in, _] = setup.notices(true, at(26)).await;
+    let [no_keys, _] = setup.notices(false, at(26)).await;
+
+    for notice in [old, sign_in, no_keys] {
+        let warning = notice[0]["warning"].as_str().unwrap();
+        assert!(warning.contains("too low or too high"), "{warning}");
+    }
+}
+
+#[tokio::test]
 async fn a_load_stopped_by_an_expired_sign_in_runs_again_after_the_repair() {
     let setup = setup();
     setup.need_sign_in(setup.bank).await;
     assert_eq!(
         setup.still_loading().await,
-        serde_json::json!([stuck(setup.bank, true, SIGN_IN)])
+        serde_json::json!([stuck(setup.bank, true, LOADING_SIGN_IN)])
     );
     setup.sign_in_again(setup.bank).await;
     assert_eq!(
@@ -829,7 +854,7 @@ async fn while_no_keys_are_stored_every_live_bank_is_named_at_once() {
     assert_eq!(
         setup.notices(false, at(1)).await,
         [
-            serde_json::json!([stuck(loading, false, NO_KEYS)]),
+            serde_json::json!([stuck(loading, false, LOADING_NO_KEYS)]),
             serde_json::json!([
                 stopped(setup.bank, at(1), NO_KEYS),
                 stopped(second, at(1), NO_KEYS)
@@ -895,7 +920,7 @@ async fn a_load_that_is_stuck_says_why_in_the_one_notice_it_has() {
     assert_eq!(
         setup.notices(true, at(25)).await,
         [
-            serde_json::json!([stuck(setup.bank, false, OLD)]),
+            serde_json::json!([stuck(setup.bank, false, LOADING_OLD)]),
             none.clone()
         ],
         "25 hours after the connect, before the first sync"
@@ -917,7 +942,7 @@ async fn a_load_that_is_stuck_says_why_in_the_one_notice_it_has() {
     assert_eq!(
         setup.notices(true, at(26)).await,
         [
-            serde_json::json!([stuck(setup.bank, true, OLD)]),
+            serde_json::json!([stuck(setup.bank, true, LOADING_OLD)]),
             none.clone()
         ],
         "25 hours after a sync, and a failure since"
@@ -926,13 +951,16 @@ async fn a_load_that_is_stuck_says_why_in_the_one_notice_it_has() {
     assert_eq!(
         setup.notices(true, at(26)).await,
         [
-            serde_json::json!([stuck(setup.bank, true, SIGN_IN)]),
+            serde_json::json!([stuck(setup.bank, true, LOADING_SIGN_IN)]),
             none.clone()
         ]
     );
     assert_eq!(
         setup.notices(false, at(26)).await,
-        [serde_json::json!([stuck(setup.bank, true, NO_KEYS)]), none]
+        [
+            serde_json::json!([stuck(setup.bank, true, LOADING_NO_KEYS)]),
+            none
+        ]
     );
 }
 

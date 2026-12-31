@@ -339,7 +339,7 @@ fn the_overview_help_says_which_banks_each_notice_names() {
     assert!(output.status.success(), "{output:?}");
     let help = stdout(&output);
     for said in [
-        "While a bank is still loading its history, still_loading names its connection",
+        "While a bank is still loading its history, still_loading names its connection and warns that the totals can still be too low or too high.",
         "When a connected bank whose history is complete is not read as planned, not_updating names its connection",
         "It does the same when Plaid itself has not reached the bank in the last 48 hours, even when the syncs succeed.",
         "A bank that is still loading stays in still_loading when it is not read as planned, and its warning then says why.",

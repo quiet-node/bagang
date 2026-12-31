@@ -193,7 +193,7 @@ You see one long line. For each account it holds a part like this one:
 | `error` | Why the last read failed or that the bank wants you to sign in again, or `null`. The engine tries again by itself after 15 minutes, or after 4 hours while `needs_repair` is `true`. |
 | `needs_repair` | `true` means the bank wants you to sign in again: see step 8. |
 | `provider_reached_at` | When Plaid last reached the bank, whether or not there was anything new. `null` means Plaid has not said, so it is not known. |
-| `not_updating_warning` | Why the data can be old, or `null`: no Plaid keys are stored, the bank needs a new sign-in, no read has worked in the last 24 hours, or Plaid itself has not reached the bank in the last 48 hours. Totals can then be too low. |
+| `not_updating_warning` | Why the data can be old, or `null`: no Plaid keys are stored, the bank needs a new sign-in, no read has worked in the last 24 hours, or Plaid itself has not reached the bank in the last 48 hours. Totals can then be too low, or, while older purchases are still coming in, too low or too high. |
 
 After the first import, the engine reads the bank about every 4 hours. The other fields are in [What sync-status shows](docs/owner-guide.md#what-sync-status-shows).
 
