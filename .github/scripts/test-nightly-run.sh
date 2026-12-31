@@ -81,6 +81,12 @@ run_case() {
   fi
   CALLED="$dir/called" FIXTURE="$2" FIXTURE_RC="$3" INDEX="$((SHARE * PARTS + PART))" JOBS="$((PARTS * SHARES))" SHARES="$SHARES" LIST="$LIST" LIST2="$LIST2" SKIP="$SKIP" HANG="$HANG" PATH="$work/bin:$PATH" bash -c "cd '$dir' && bash '$here/nightly-run.sh'" > "$dir/called.screen" 2>&1
   rc=$?
+  # No report calls a test that ended unfinished, anywhere in its body. A line of the log that ends a test may hold how it is run after the name.
+  local ended
+  ended="$(sed -nE 's/^test (.*) [.][.][.] .*/\1/p' "$2" | sed -E 's/ - (should panic|compile fail|compile)$//; s/$/ had not ended/')"
+  if [ -n "$ended" ]; then
+    expect "$1: the body calls no ended test unfinished" "$(grep -F -- "$ended" "$dir/report/body.md" 2>/dev/null)" ''
+  fi
 }
 
 expect() {
@@ -91,7 +97,7 @@ expect() {
 }
 
 body_has() { grep -qF -- "$1" "$dir/report/body.md" 2>/dev/null && echo yes || echo no; }
-# The lines of one section of the report: those after the line that begins with $1, up to the next non-empty line that is not indented, so a blank line does not end it. The log tail repeats much of the report, so a check that expects a text names the section it means, and a check that expects a text to be absent reads the whole body.
+# The lines of one section of the report: those after the line that begins with $1, up to the next non-empty line that is not indented, so a blank line does not end it. The log tail repeats much of the report, so a check for a text that the tail may repeat names the section it means, and a check that expects a text to be absent reads the whole body.
 section() { awk -v head="$1" 'index($0, head) == 1 { on = 1; next } on && /^[^ ]/ { exit } on' "$dir/report/body.md" 2>/dev/null; }
 section_has() { section "$1" | grep -qF -- "$2" && echo yes || echo no; }
 unfinished_has() { section_has 'Tests of a test program' "$1"; }
@@ -151,7 +157,7 @@ expect "a new test runs in exactly one part" "$(in_exactly_one 8)" ''
 # The whole run of the workflow: its list of jobs and its number of shares, so a change to either that leaves out a test or a case fails here.
 jobs="$(sed -n 's/^        job: \[\(.*\)\]$/\1/p' "$workflow" | tr -d ' ' | tr ',' '\n' | grep -c .)"
 shares="$(sed -n 's/^          SHARES: //p' "$workflow")"
-# Each job has a time limit, so a run with fewer parts would be cut off.
+# Each job has a time limit, so the run keeps at least 8 parts as a margin under it.
 expect "the workflow has at least 8 parts" "$([ "$((jobs / shares))" -ge 8 ] && echo yes || echo no)" yes
 : > "$work/played.txt"
 : > "$work/seeds.txt"
