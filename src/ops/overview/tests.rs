@@ -623,6 +623,19 @@ async fn a_load_whose_last_sync_failed_is_told_apart_until_a_sync_succeeds() {
 }
 
 #[tokio::test]
+async fn both_notices_of_an_incomplete_history_say_the_totals_can_be_too_low_or_too_high() {
+    let setup = setup();
+    let running = setup.still_loading().await;
+    setup.fail(setup.bank).await;
+    let failed = setup.still_loading().await;
+
+    for notice in [running, failed] {
+        let warning = notice[0]["warning"].as_str().unwrap();
+        assert!(warning.contains("too low or too high"), "{warning}");
+    }
+}
+
+#[tokio::test]
 async fn a_load_stopped_by_an_expired_sign_in_runs_again_after_the_repair() {
     let setup = setup();
     setup.need_sign_in(setup.bank).await;
