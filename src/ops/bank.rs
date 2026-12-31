@@ -417,9 +417,6 @@ pub(crate) async fn sign_in(
 ) -> Result<SignInView, OpError> {
     owner_only(&caller)?;
     let mut session = read(database, request.id).await?;
-    if let Some(connection) = session.refused_for {
-        return Err(refused_for(database, connection).await);
-    }
     let mut asked = Vec::new();
     if session.state == SignInState::Answering {
         let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
@@ -427,6 +424,9 @@ pub(crate) async fn sign_in(
             Some(found) => asked = found.questions,
             None => session = read(database, request.id).await?,
         }
+    }
+    if let Some(connection) = session.refused_for {
+        return Err(refused_for(database, connection).await);
     }
     Ok(SignInView {
         id: session.id,
