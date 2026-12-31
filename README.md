@@ -15,7 +15,7 @@ Plaid is the service that reads your bank for Bagang, and the Sandbox is its pra
 **Two limits hold for a real bank with `v0.0.4`:**
 
 - **Connect one bank, once, with every account you want counted.** You choose the accounts when you sign in. The purchases of an account you leave out, or open later, are missing from the totals. The same can happen when the bank replaces an account or a card with a new one. When the bank sends such purchases, `bagang sync-status --owner` counts them under `refused`, with the reason `unknown_account`. `v0.0.4` cannot add them afterwards.
-- **Do not remove that bank and connect it again.** Totals can then be too high or too low. When the bank stops working, [repair](#8-repair-or-remove-a-connection) it: that is safe.
+- **Do not remove that bank and connect it again.** Totals can then be too high or too low. When the bank stops working, [repair](#8-repair-or-remove-a-connection) it and leave every account ticked: that is safe.
 
 The reason for both: Bagang cannot yet decide in every case which of your accounts a bank's account is ([#375](https://github.com/quiet-node/bagang/issues/375)). From `v0.0.4` on, `bagang bank accounts` [shows that decision and corrects a wrong one](#8-repair-or-remove-a-connection). The two limits stay all the same.
 
@@ -264,7 +264,7 @@ bagang restore "/full/path/of/the/backup.db"
 bagang bank repair 1
 ```
 
-You see an address, as in step 4. Open it and sign in. When it worked, you see `"state":"finished"`. The connection is kept, so no new one is used. If it did not finish, see [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish).
+You see an address, as in step 4. Open it and sign in. For a real bank, leave every account ticked. When it worked, you see `"state":"finished"`. Then, for a real bank, compare each account's new purchases with your bank's app, because `bagang account list` does not change when the bank stops sharing an account. The connection is kept, so no new one is used. If it did not finish, see [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish).
 
 **To stop reading a bank for good.** This cannot be undone. Do not use it to connect a real bank again: see [Status](#status). Check first that `echo "$BAGANG_DATA_DIR"` still shows the practice folder: in any other window, this names your real bank. Skip it if you only try the steps:
 
@@ -331,7 +331,9 @@ Run `bagang bank keys` as in step 3, and answer `production`. Give the same `cli
 
 ### P5. Connect the bank
 
-Run `bagang bank connect` as in step 4, and sign in with your real bank login on the page it opens. **Tick every account you want counted:** `v0.0.4` cannot add one later. Some banks, for example Chase, send you to their own website to sign in. Bagang has not been tried with such a bank yet. Then look at the first sync, as in step 5.
+Before your first real sign-in, open [Link customization](https://dashboard.plaid.com/link/data-transparency-v5) in Plaid's Dashboard. Under **Data Transparency Messaging**, choose at least one use case, then publish the change. Plaid says that new customers in the US and Canada must do this to connect a real bank ([Plaid's page about it](https://plaid.com/docs/link/customization/)).
+
+Then run `bagang bank connect` as in step 4, and sign in with your real bank login on the page it opens. **Tick every account you want counted:** `v0.0.4` cannot add one later. Some banks, for example Chase, send you to their own website to sign in. Bagang has not been tried with such a bank yet. Then look at the first sync, as in step 5.
 
 - **If it fails,** read [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish) before you try again. A second try can use one more of the ten. Plaid shows how many you have used on its [Dashboard homepage](https://dashboard.plaid.com/overview).
 - **Never connect the same bank twice.** A second sign-in can break the first connection. Bagang refuses it when Plaid says that it is the same bank.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PreToolUse hook for Bash (ADR-0021 decision 3): before a `git commit` it builds the tree that commit will store in a temporary folder, runs `cargo fmt --check` and `cargo check --all-targets --locked` there, and blocks the commit when either fails.
+# PreToolUse hook for Bash (ADR-0021 decision 3): before a `git commit` it builds the tree that commit will store in a temporary folder, runs `cargo fmt --check` and `cargo check --all-targets --locked` there, and blocks the commit when either fails. The second is skipped when everything that differs from `HEAD` is text that no Rust or TOML file names.
 # The settings set "onFailure": "block", so a crash of this script blocks the command too. The matcher is only a hint, so the script reads the command itself and lets every other command through.
 # It places a commit in three plain forms only: `git commit`, `git -C <dir> commit`, and `cd <dir> && git commit` (or `;`), with nothing else before the commit in the same command, since a command there would run after the checks. It refuses a `git commit` it cannot place, and one whose stored tree it cannot build: a commit that names paths, or uses `-i`, `-o`, `-p`, `--interactive`, or `--pathspec-from-file`.
 # Other commands that create a commit (merge, cherry-pick, revert, pull, am, rebase) are not checked. The hook guards against an honest mistake, not against a command written to evade it; the CI check is the gate that binds.
@@ -371,6 +371,31 @@ if [ "$all" -eq 1 ]; then
   GIT_INDEX_FILE=$tmp/index git add -u || block "\`git add -u\` on a copy of the index failed, so the hook cannot build the tree the commit stores."
 fi
 GIT_INDEX_FILE=$tmp/index git checkout-index -a --prefix="$tree/" || block "\`git checkout-index\` failed, so the hook cannot build the tree the commit stores."
+# Succeeds only when everything that differs from HEAD is text that no Rust or TOML file names, so the tree compiles as HEAD's does. A change that cannot be listed or placed is not one, and without a HEAD it cannot be listed.
+only_text() {
+  local changed path name
+  # A renamed file is listed under both names, and an unusual name is quoted, so it matches no pattern below.
+  changed=$(GIT_INDEX_FILE=$tmp/index git -C "$root" -c core.quotePath=true diff --cached --no-renames --ignore-submodules=none --name-only HEAD) || return 1
+  [ -n "$changed" ] || return 1
+  while IFS= read -r path; do
+    case "$path" in
+      docs/* | .github/* | .claude/* | LICENSE) ;;
+      */*) return 1 ;;
+      *.md) ;;
+      *) return 1 ;;
+    esac
+    # Only these kinds are plain text; anything else, such as a `.gitattributes`, can change what is compiled.
+    case "$path" in
+      *.md | *.yml | *.yaml | *.sh | *.py | *.json | *.txt | LICENSE) ;;
+      *) return 1 ;;
+    esac
+    # A file whose name a Rust or TOML file holds may be compiled, so it builds. A file reached only through a symbolic link, a name put together from pieces or another text file is not found; CI compiles every pull request.
+    name=${path##*/}
+    grep -rqF --include='*.rs' --include='*.toml' -e "$name" "$tree"
+    [ $? -eq 1 ] || return 1
+  done <<<"$changed"
+}
+
 cd "$tree" || exit 1
 # A target folder of its own, so the build of the exported tree never stands in for a build of the working tree.
 export CARGO_TARGET_DIR=$root/target/commit-checks
@@ -385,6 +410,9 @@ ${last//"$tree"/$root}"
 
 if ! out=$(cargo fmt --check 2>&1); then
   fail "cargo fmt --check" "Run \`cargo fmt\` as its own command, stage the result with \`git add\`, then commit again. If the output says a file does not exist, the commit does not store it: stage it with \`git add\`." "$out"
+fi
+if only_text; then
+  exit 0
 fi
 if ! out=$(cargo check --all-targets --locked 2>&1); then
   fail "cargo check --all-targets --locked" "Fix the errors below, stage the fix with \`git add\`, then commit again." "$out"
